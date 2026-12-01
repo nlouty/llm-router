@@ -19,6 +19,11 @@ class ServerSelectionContext:
     auto_model_selection: bool = False
     prefix_cache: float = 0.0
     last_match: int | None = None
+    # Server whose cache entry produced last_match (issue #362): the writer
+    # of the winning scope's argmax entry, or the selected server itself when
+    # no scope won. on_response removes that server's entry — and no other
+    # server's — when the request is a consecutive cache miss.
+    last_match_server_id: int | None = None
     router_result: str | None = None
     session: str | None = None
     # Parsed JSON of ``body`` when the request is a JSON object; populated once

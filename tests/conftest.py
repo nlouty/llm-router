@@ -172,6 +172,10 @@ def fake_prefix_cache_redis():
         def mock_expire(key, seconds):
             return True
 
+        def mock_hdel(key, *fields):
+            store = storage.get(key, {})
+            return sum(1 for field in fields if store.pop(field, None) is not None)
+
         def pipe_hgetall(key):
             queued_reads.append(mock_hgetall(key))
             return True
@@ -184,6 +188,7 @@ def fake_prefix_cache_redis():
         client.hset.side_effect = mock_hset
         client.hgetall.side_effect = mock_hgetall
         client.expire.side_effect = mock_expire
+        client.hdel.side_effect = mock_hdel
 
         # Pipeline mock: writes apply immediately; reads are queued and
         # returned by execute(), so call_count assertions still work.
@@ -191,6 +196,7 @@ def fake_prefix_cache_redis():
         client.pipeline.return_value = pipe
         pipe.hset.side_effect = mock_hset
         pipe.expire.side_effect = mock_expire
+        pipe.hdel.side_effect = mock_hdel
         pipe.hgetall.side_effect = pipe_hgetall
         pipe.execute.side_effect = pipe_execute
 
