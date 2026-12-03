@@ -1,0 +1,455 @@
+"""``Attempt`` — the bookkeeping object of one (ctx, target) attempt (design doc §3.5 / D4).
+
+Today's "general beginning" (``_start_attempt``) and "general ending"
+(``_handle_upstream_response`` / ``_handle_upstream_error`` /
+``_normal_success_response`` / ``_stream_success`` / ``_client_closed_response``
+/ ``_finish_unhandled``) live here once. The three mutually exclusive
+exits — ``settle`` (eager), ``complete_stream`` (streaming hand-off) and
+``abort`` (router-internal exception) — all funnel into ``_release`` +
+``_vip_after_finish`` so workload and VIP accounting cannot be skipped by a
+forgotten ``finally``.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import time
+import traceback
+from types import SimpleNamespace
+from typing import Any
+
+from django.http import HttpResponse, StreamingHttpResponse
+from django.utils import timezone
+
+from router.services import proxy_logging
+from router.forwarding.contracts import (
+    AttemptDetails,
+    AttemptResult,
+    Outcome,
+    PathResult,
+    StreamHandoff,
+    SuccessPolicy,
+)
+from router.forwarding.transport.exchange import Exchange, OpenedStream
+from router.forwarding.transport.finish import (
+    attach_response_close_hook,
+    error_payload,
+    error_response,
+    response_from_headers,
+)
+from router.forwarding.domain.outcomes import EagerFacts, FailurePolicy, plan_eager
+from router.forwarding.transport.relay import RelayOutcome, relay_sse
+from router.forwarding.domain.usage import find_json_usage, find_sse_usage as find_stream_usage, is_fake_success, usage_from_json
+from router.services import proxy_response
+from router.admission.opencode import OpencodeVersionService
+from router.observability.request_log import flush_request_log
+
+logger = logging.getLogger(__name__)
+
+
+class Attempt:
+    def __init__(self, ctx, target: Any, policy: int, servers: Any):
+        self.ctx = ctx
+        self.target = target
+        self.policy = policy
+        self.servers = servers
+        self.ledger = ctx.ledger
+        self.exchange = Exchange(
+            django_request=ctx.django_request,
+            path=ctx.path,
+            headers=ctx.headers,
+            target=target,
+            send=ctx.send_for(target),
+            client=ctx.disconnect.upstream_client,
+        )
+        self.released = False
+        self.ttft_ms: int | None = None
+
+    # ------------------------------------------------------------------
+    # general beginning (today: _start_attempt + PD forward preamble)
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def begin(cls, ctx, target: Any, policy: int, servers: Any) -> "Attempt":
+        state = ctx.state
+        state.attempts += 1
+        server_id = target.id
+        if server_id is not None:
+            state.attempted_server_ids.add(server_id)
+        state.last_server = target.server
+        state.last_target_pod_ip = target.key
+        selection = ctx.selection
+        ctx.ledger.record_attempt(
+            target.key,
+            state.attempts,
+            getattr(selection, "prefix_cache", None) if selection is not None else None,
+            getattr(selection, "last_match", None) if selection is not None else None,
+        )
+        ctx.ledger.record_choosing_latency_once()
+        if target.router_result:
+            # External targets carry their decision string on the target so it
+            # is persisted before the first send (in-flight rows must never
+            # have a NULL router_result — admission buckets by its prefix).
+            ctx.ledger.set_router_result(target.router_result)
+        if target.workload:
+            servers.reserve(target)
+        ctx.ledger.set_phase("prefilling" if target.kind.value == "prefiller" else "processing")
+        return cls(ctx, target, policy, servers)
+
+    # ------------------------------------------------------------------
+    # eager exit (today: _handle_upstream_response / _handle_upstream_error /
+    # _normal_success_response / transport-failure handlers)
+    # ------------------------------------------------------------------
+
+    def settle(self, result: PathResult) -> AttemptResult:
+        ctx, target = self.ctx, self.target
+        status = result.status_code
+        facts = EagerFacts(
+            result.outcome, status, result.reason, result.content, result.headers,
+            allow_overflow_retry=result.allow_overflow_retry,
+            allow_output_reduction=result.allow_output_reduction,
+        )
+        outcome, retry, upstream_error, fail_reason = plan_eager(facts, policy=self.policy, target=target)
+        ctx.state.last_outcome = outcome
+        terminal_key = result.target_key or target.key
+
+        if outcome is Outcome.SUCCEEDED:
+            self._log_status(status)
+            usage = result.details.usage or usage_from_json(result.content)
+            if not result.breaker_accounted:
+                # PD accounts against the decoder (and the prefiller via the
+                # chooser notification) itself; the generic rule below is for
+                # single-leg paths.
+                fake = (not ctx.is_stream) and 200 <= status < 300 and is_fake_success(ctx.path, find_json_usage(result.content))
+                if fake:
+                    # Issue #353: the server returned 2xx but produced no output
+                    # tokens. The response is passed through unchanged; only the
+                    # breaker accounting counts it as a failure.
+                    self._mark_fake_success(status, stream=False)
+                elif target.success_policy is SuccessPolicy.IMMEDIATE:
+                    self.servers.record_success(target)
+            proxy_logging.maybe_log_multi_server_route(ctx.request_id, ctx.state.attempted_server_ids, target.id)
+            self._maybe_delay_opencode(status)
+            self.ledger.finish_success(
+                usage,
+                status_code=status,
+                reason=result.reason,
+                target_key=terminal_key,
+                model_id=ctx.model_id,
+                attempt_count=ctx.state.attempts,
+                router_result=ctx.router_result,
+                success_note=proxy_response.request_non_utf8_fail_reason(ctx.body),
+            )
+            self._release()
+            self._vip_after_finish()
+            response = response_from_headers(None, result.content, status, result.headers)
+            if 200 <= status < 300:
+                self._attach_chooser_hook(response, status)
+            return AttemptResult(Outcome.SUCCEEDED, response)
+
+        if outcome is Outcome.UPSTREAM_REJECTED:
+            self._log_status(status)
+            if not result.breaker_accounted and ((status or 0) >= 500 or (self.policy & FailurePolicy.BREAKER_ON_4XX)):
+                self.servers.record_failure(target)
+            proxy_logging.maybe_log_multi_server_route(ctx.request_id, ctx.state.attempted_server_ids, target.id)
+            self._maybe_delay_opencode(status)
+            self._remember_upstream(result, status, fail_reason, upstream_error)
+            if retry is not None:
+                # Context overflow: Dispatch decides between a larger-window
+                # server and the output-budget ladder; nothing is finished yet.
+                return AttemptResult(outcome, retry=retry, upstream_error=upstream_error, fail_reason=fail_reason)
+            self.ledger.finish(
+                status, fail_reason,
+                target_key=terminal_key, model_id=ctx.model_id,
+                attempt_count=ctx.state.attempts, router_result=ctx.router_result,
+            )
+            self._release()
+            self._vip_after_finish()
+            proxy_logging.log_error_detail(
+                ctx.request_id, ctx.method, self.exchange.url(), ctx.headers, ctx.body, status, result.content
+            )
+            return AttemptResult(
+                outcome,
+                response_from_headers(None, result.content, status, result.headers),
+                upstream_error=upstream_error,
+                fail_reason=fail_reason,
+            )
+
+        if outcome is Outcome.READ_TIMEOUT:
+            # A read timeout is a real upstream failure (the request was
+            # accepted but the server never answered) and must count toward
+            # the breaker; the terminal 504 is written by Dispatch. The
+            # workload reserved by begin() is released here (today's
+            # per-attempt ``finally``), the record is not finished yet.
+            if not result.breaker_accounted:
+                self.servers.record_failure(target)
+            proxy_logging.log_attempt(ctx.request_id, ctx.state.attempts, target.server, "read_timeout", False, reason="ReadTimeout")
+            ctx.state.last_status, ctx.state.last_reason = 504, "Gateway Timeout"
+            self._release()
+            return AttemptResult(outcome)
+
+        if outcome is Outcome.CONNECT_FAILED:
+            if not result.breaker_accounted:
+                self.servers.record_failure(target)
+            proxy_logging.log_attempt(
+                ctx.request_id, ctx.state.attempts, target.server, result.error_type or "ConnectionError",
+                retry is not None, reason=(result.fail_reason or "")[:500],
+            )
+            ctx.state.last_status, ctx.state.last_reason = 502, "Bad Gateway"
+            self._release()
+            return AttemptResult(outcome, retry=retry)
+
+        if outcome is Outcome.UPSTREAM_ABORTED:
+            if not result.breaker_accounted:
+                self.servers.record_failure(target)
+            proxy_logging.log_attempt(
+                ctx.request_id, ctx.state.attempts, target.server, result.error_type or "RequestException",
+                False, reason=(result.fail_reason or "")[:500],
+            )
+            ctx.state.last_status, ctx.state.last_reason = 502, "Bad Gateway"
+            self._release()
+            return AttemptResult(outcome)
+
+        if outcome is Outcome.CLIENT_CLOSED:
+            return self.client_closed()
+
+        return self.abort(RuntimeError(result.fail_reason or result.outcome.value))
+
+    # ------------------------------------------------------------------
+    # streaming hand-off (today: _stream_success's response assembly)
+    # ------------------------------------------------------------------
+
+    def complete_stream(self, handoff: StreamHandoff) -> AttemptResult:
+        response = StreamingHttpResponse(handoff.iterator, status=200, content_type="text/event-stream")
+        response["Cache-Control"] = "no-cache"
+        response["X-Accel-Buffering"] = "no"
+        # The prefix-cache write runs after the last streamed chunk has been
+        # delivered to the client (gunicorn calls close() in a finally after
+        # writing every chunk).
+        self._attach_chooser_hook(response, handoff.status_code)
+        self.ctx.disconnect.hand_off()
+        return AttemptResult(Outcome.SUCCEEDED, response, streaming=True)
+
+    def handoff(self, opened: OpenedStream, *, tap=None, callbacks=None) -> StreamHandoff:
+        """Turn an opened upstream stream into the ``StreamHandoff`` Proxy
+        hands to Django; the relay owns completion from here on."""
+        ctx = self.ctx
+        iterator = relay_sse(
+            opened.upstream,
+            request_start=opened.request_start,
+            total_timeout=ctx.timeouts.stream_total,
+            client_disconnected=ctx.client_disconnected,
+            scope_disconnected=lambda: ctx.disconnect.disconnected,
+            callbacks=callbacks or self.stream_callbacks(opened.status_code, opened.reason),
+            tap=tap,
+        )
+        return StreamHandoff(opened.status_code, opened.reason, opened.headers, iterator)
+
+    def stream_callbacks(self, status_code: int, reason: str) -> "AttemptStreamCallbacks":
+        return AttemptStreamCallbacks(self, status_code=status_code, reason=reason)
+
+    def exchange_for(self, target: Any) -> Exchange:
+        """An ``Exchange`` bound to another target of the same request (PD's
+        decode leg talks to a decoder, not to the attempt's prefiller)."""
+        return Exchange(
+            django_request=self.ctx.django_request,
+            path=self.ctx.path,
+            headers=self.ctx.headers,
+            target=target,
+            send=self.ctx.send_for(target),
+            client=self.ctx.disconnect.upstream_client,
+        )
+
+    def release_target(self) -> None:
+        """Public form of ``_release`` for paths that release the attempt's
+        target mid-flight (PD frees the prefiller once prefill succeeded)."""
+        self._release()
+
+    # ------------------------------------------------------------------
+    # router-internal exception (today: _finish_unhandled / Scenario-2 guard)
+    # ------------------------------------------------------------------
+
+    def abort(self, exc: BaseException) -> AttemptResult:
+        fail_reason = f"unhandled {type(exc).__name__}: {exc}"[:200]
+        logger.error("proxy unhandled %s request_id=%s: %s", type(exc).__name__, self.ctx.request_id, str(exc)[:200])
+        proxy_logging.safe_append_request_log(
+            self.ctx.request_id, f"proxy unhandled exception: {fail_reason}\n{traceback.format_exc()}"
+        )
+        self._release()
+        self.ledger.finish(502, fail_reason, attempt_count=self.ctx.state.attempts, router_result=self.ctx.router_result)
+        self._vip_after_finish()
+        return AttemptResult(Outcome.PROXY_ERROR, error_response(502, "502 Bad Gateway", "server_error"), fail_reason=fail_reason)
+
+    def client_closed(self) -> AttemptResult:
+        """The client is gone: nothing this attempt produces will be delivered.
+        Finish as 499 (issue #323); no breaker record, no retry."""
+        self._release()
+        proxy_response.finish_client_closed(self.ctx.record)
+        self._vip_after_finish()
+        return AttemptResult(Outcome.CLIENT_CLOSED, HttpResponse(status=499))
+
+    # ------------------------------------------------------------------
+    # helpers
+    # ------------------------------------------------------------------
+
+    def _log_status(self, status: int | None) -> None:
+        proxy_logging.log_attempt(self.ctx.request_id, self.ctx.state.attempts, self.target.server, "status", False, status=status)
+
+    def _mark_fake_success(self, status_code: int, *, stream: bool) -> None:
+        self.ctx.state.last_status = status_code
+        self.ctx.state.last_reason = "fake success"
+        proxy_logging.append_request_log(
+            self.ctx.request_id,
+            json.dumps({
+                "event": "fake_success",
+                "server_id": self.target.id,
+                "base_url": self.target.base_url,
+                "status_code": status_code,
+                "stream": stream,
+            }, ensure_ascii=False),
+        )
+        self.servers.record_failure(self.target)
+
+    def _remember_upstream(self, result: PathResult, status: int | None, fail_reason: str | None, upstream_error) -> None:
+        state = self.ctx.state
+        state.last_status = status or 502
+        state.last_reason = result.reason or ""
+        state.last_fail_reason = fail_reason
+        state.last_content = result.content
+        # Dispatch's exhausted path passes the last real upstream error through;
+        # it only needs ``.headers`` from the upstream object.
+        state.last_upstream = SimpleNamespace(headers=dict(result.headers or {})) if upstream_error is not None else None
+
+    def _maybe_delay_opencode(self, status_code: int | None) -> None:
+        if status_code is None or self.ctx.maybe_delay_opencode is None:
+            return
+        self.ctx.maybe_delay_opencode(self.ctx.user_agent, status_code)
+
+    def _attach_chooser_hook(self, response, status_code: int) -> None:
+        """Attach the chooser's ``on_response`` (Redis prefix-cache write) so it
+        runs once the WSGI server has finished sending the response. The hook
+        is captured NOW: the effective chooser can change during the request."""
+        hook = getattr(self.ctx.effective_chooser(), "on_response", None)
+        if hook is None:
+            return
+        server, context = self.target.server, self.ctx.selection
+
+        def callback():
+            try:
+                hook(server, context, status_code)
+            except Exception as exc:  # noqa: BLE001
+                proxy_logging.log_chooser_response_hook_error(context, server, status_code, exc)
+
+        attach_response_close_hook(response, callback)
+
+    def _release(self) -> None:
+        if self.released:
+            return
+        self.released = True
+        if self.target.workload:
+            self.servers.release(self.target)
+
+    def _vip_after_finish(self) -> None:
+        if self.ctx.after_finish is not None:
+            self.ctx.after_finish(self.ctx.served_as_vip, self.ctx.model)
+
+
+class AttemptStreamCallbacks:
+    """Relay callbacks for a single-node (pd-mix) stream. PD subclasses this
+    to account against the decoder instead of the prefiller target."""
+
+    def __init__(self, attempt: Attempt, *, status_code: int, reason: str):
+        self.a = attempt
+        self.status_code = status_code
+        self.reason = reason
+        self.target_key = attempt.target.key
+
+    # -- success ---------------------------------------------------------------
+
+    def on_first_chunk(self) -> None:
+        now = timezone.now()
+        self.a.ttft_ms = int((now - self.a.ctx.record.send_time).total_seconds() * 1000)
+        # Persist immediately: ttft must survive any later failure.
+        self.a.ledger.record_ttft(self.a.ttft_ms)
+
+    def on_success(self, chunks: list[bytes]) -> None:
+        usage_dict = find_stream_usage(chunks)
+        if is_fake_success(self.a.ctx.path, usage_dict):
+            # Issue #353: a stream that completed 2xx but reported zero output
+            # tokens is a fake success; count the failure toward the breaker
+            # instead of the success that would reset it.
+            self.a._mark_fake_success(self.status_code, stream=True)
+        else:
+            self._record_success()
+        self._finish_success(chunks)
+
+    def _record_success(self) -> None:
+        self.a.servers.record_success(self.a.target)
+
+    def _finish_success(self, chunks: list[bytes]) -> None:
+        proxy_response.finish_stream_success(
+            self.a.ctx.record, self.status_code, self.reason, chunks, self.target_key,
+            self.a.ctx.selection.model_name if self.a.ctx.selection is not None else None,
+            self.a.ctx.state.attempts, self.a.ctx.selection, self.a.ttft_ms,
+        )
+
+    # -- timeouts / disconnects ---------------------------------------------------
+
+    def on_total_timeout(self) -> None:
+        self.a.servers.record_failure(self.a.target)
+        proxy_logging.log_request_context_for(self.a.ctx.selection)
+
+    def finish_total_timeout(self) -> None:
+        proxy_response.finish_stream_total_timeout(self.a.ctx.record, self.target_key, self.a.ctx.state.attempts)
+
+    def on_client_closed(self) -> None:
+        proxy_response.finish_stream_client_disconnected(self.a.ctx.record, self.target_key, self.a.ctx.state.attempts)
+
+    def on_read_timeout(self) -> None:
+        proxy_logging.log_request_context_for(self.a.ctx.selection)
+        self.a.servers.record_failure(self.a.target)
+        self.a.ctx.state.last_status, self.a.ctx.state.last_reason = 504, "Gateway Timeout"
+
+    def finish_read_timeout(self) -> None:
+        proxy_response.finish_stream_read_timeout(
+            self.a.ctx.record, self.target_key, self.a.ctx.state.attempts, self.a.ctx.model, self.a.ctx.selection
+        )
+
+    def on_request_exception(self) -> None:
+        proxy_logging.log_request_context_for(self.a.ctx.selection)
+        self.a.servers.record_failure(self.a.target)
+        self.a.ctx.state.last_status, self.a.ctx.state.last_reason = 502, "Bad Gateway"
+
+    def finish_request_exception(self) -> None:
+        proxy_response.finish_stream_request_exception(
+            self.a.ctx.record, "502 Bad Gateway", self.target_key, self.a.ctx.state.attempts, self.a.ctx.model, self.a.ctx.selection
+        )
+
+    def on_unhandled(self, exc: BaseException) -> None:
+        fail_reason = f"unhandled stream {type(exc).__name__}: {exc}"[:200]
+        logger.error("proxy stream unhandled %s request_id=%s: %s", type(exc).__name__, self.a.ctx.request_id, str(exc)[:200])
+        try:
+            proxy_logging.safe_append_request_log(
+                self.a.ctx.request_id, f"proxy stream unhandled exception: {fail_reason}\n{traceback.format_exc()}"
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            proxy_response.finish_stream_request_exception(
+                self.a.ctx.record, "502 Bad Gateway", self.target_key, self.a.ctx.state.attempts, self.a.ctx.model, self.a.ctx.selection
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("failed to finish streaming record %s after unhandled exception", self.a.ctx.request_id)
+
+    # -- finally ------------------------------------------------------------------
+
+    def on_release(self) -> None:
+        self.a._release()
+
+    def on_stream_done(self) -> None:
+        self.a._vip_after_finish()
+        self.a.ctx.disconnect.close()
+        flush_request_log(self.a.ctx.request_id)
+
+
+__all__ = ["Attempt", "AttemptStreamCallbacks", "RelayOutcome", "AttemptDetails"]

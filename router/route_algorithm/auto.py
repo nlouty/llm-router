@@ -7,6 +7,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from router.config import APP_CONFIG
+from router.forwarding.domain.body import disable_thinking as _disable_thinking, rewrite_model
+from router.forwarding.domain.outcomes import extract_fail_reason
+from router.observability.request_log import append_request_log
 from router.repositories.models import ModelRepository
 from router.repositories.requests import RequestRepository
 from router.repositories.servers import ServerRepository
@@ -15,7 +18,7 @@ from router.route_algorithm.least_connection import (
     LeastConnectionServerChooser,
     effective_weight,
 )
-from router.services import proxy_logging, proxy_response
+from router.route_algorithm.probe import LegacyProxyProbe, ProbeResponse, RoutingProbe
 
 
 @dataclass
@@ -31,9 +34,15 @@ class AutoRouteAlgorithm:
     ROUTING_USER_PROMPT_COLLAPSE_MULTIPLIER = 3
     ROUTING_USER_PROMPT_MESSAGE_LIMIT = 20
 
-    def __init__(self, chooser=None, proxy=None):
+    def __init__(self, chooser=None, proxy=None, probe: RoutingProbe | None = None):
         self.chooser = chooser
+        # ``proxy`` is accepted for compatibility with callers/tests that hand
+        # in an object exposing ``forward_internal`` (and ``_pd_holders_cached``);
+        # it is adapted to the RoutingProbe port. New wiring passes ``probe``.
         self.proxy = proxy
+        self.probe: RoutingProbe | None = probe
+        if self.probe is None and proxy is not None:
+            self.probe = LegacyProxyProbe(proxy)
         self.workload_chooser = LeastConnectionServerChooser.for_server_workload()
         self._router_system_prompt = None
 
@@ -560,30 +569,33 @@ class AutoRouteAlgorithm:
         if len(payload.get("messages", [])) <= 1:
             return None, "no_user_query"
 
-        # Re-enter the router's own pipeline instead of calling the routing
-        # server directly: the choosing request then follows the same PD-aware
-        # logic as any client request (candidate filter, cluster-aware chooser,
-        # two-phase prefill -> decode dispatch, retries) and is recorded with
-        # the llm-choosing conventions (ip_id=0, user_agent="llm-choosing").
-        try:
-            response = self.proxy.forward_internal(
-                json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
-                routing_model,
+        # Ask the routing model through the RoutingProbe port (design D11): the
+        # forwarding layer re-enters its own pipeline with skip_rewrite=True,
+        # so the choosing request follows the same PD-aware logic as any
+        # client request (candidate filter, cluster-aware chooser, two-phase
+        # prefill -> decode dispatch, retries) and is recorded with the
+        # llm-choosing conventions (ip_id=0, user_agent="llm-choosing").
+        # Recursion terminates because the probe policy never re-enters auto
+        # routing.
+        if self.probe is None:
+            return None, self._routing_unavailable_result(
+                "missing_routing_probe", "no routing probe configured"
             )
+        try:
+            # timeout=None: the probe enforces its own configured choosing
+            # budget (proxy.llm_choosing_timeout_seconds).
+            probe = self.probe.ask(getattr(context, "ctx", None), routing_model, payload)
         except Exception as exc:
             router_result = self._routing_exception_result(exc)
-            proxy_logging.safe_append_request_log(
-                record.id,
-                f"Routing LLM error: {str(exc)}",
-            )
+            self._log_probe_error(record.id, f"Routing LLM error: {str(exc)}")
             return None, router_result
 
-        if response.status_code != 200:
-            return None, self._routing_response_error_result(response)
+        if not probe.ok:
+            return None, self._routing_response_error_result(probe)
 
         try:
             result = (
-                json.loads(proxy_response.response_content_bytes(response).decode("utf-8"))
+                json.loads(bytes(probe.content).decode("utf-8"))
                 .get("choices", [{}])[0]
                 .get("message", {})
                 .get("content", "")
@@ -592,12 +604,9 @@ class AutoRouteAlgorithm:
         except Exception as exc:
             router_result = self._routing_exception_result(
                 exc,
-                status_code=response.status_code,
+                status_code=probe.status_code,
             )
-            proxy_logging.safe_append_request_log(
-                record.id,
-                f"Routing LLM error: {str(exc)}",
-            )
+            self._log_probe_error(record.id, f"Routing LLM error: {str(exc)}")
             return None, router_result
 
         complexity = self._routing_complexity(result)
@@ -605,6 +614,13 @@ class AutoRouteAlgorithm:
             return None, self._invalid_routing_result(result)
 
         return complexity, self._complexity_routing_result(complexity)
+
+    @staticmethod
+    def _log_probe_error(request_id: int, message: str) -> None:
+        try:
+            append_request_log(request_id, message)
+        except Exception:  # noqa: BLE001 — diagnostics must never break routing
+            pass
 
     def _pick_routing_model(self, routing_models: list[Any]) -> Any | None:
         """Pick the routing model with the least-loaded PD-aware candidate pool.
@@ -639,13 +655,10 @@ class AutoRouteAlgorithm:
                 best_models.append(model)
         return random.choice(best_models) if best_models else None
 
-    def _routing_response_error_result(self, response) -> str:
-        status_code = getattr(response, "status_code", None)
-        content = proxy_response.response_content_bytes(response)
-        reason = proxy_response.response_reason(response)
-        message = proxy_response.extract_fail_reason(
-            content,
-            reason or "routing request failed",
+    def _routing_response_error_result(self, probe: ProbeResponse) -> str:
+        status_code = probe.status_code
+        message = probe.fail_reason or extract_fail_reason(
+            bytes(probe.content), probe.reason or "routing request failed"
         )
         return self._format_router_result("routing_failed", status_code, message)
 
@@ -918,49 +931,16 @@ class AutoRouteAlgorithm:
         return status_code == 400 and bool(context_window) and str(context_window) in fail_reason
 
     @staticmethod
-    def update_body_model(
-        body: bytes,
-        model_name: str,
-        disable_thinking: bool = False,
-        parsed_data: dict | None = None,
-    ) -> bytes:
-        try:
-            new_body, _data = AutoRouteAlgorithm._rewrite_body_data(
-                parsed_data, body, model_name, disable_thinking
-            )
-            return new_body
-        except Exception:
-            return body
-
-    @staticmethod
     def _rewrite_body_data(
         parsed_data: dict | None,
         body: bytes,
         model_name: str,
         disable_thinking: bool,
     ) -> tuple[bytes, dict]:
-        """Rewrite the body with the resolved model, reusing already-parsed JSON.
-
-        Returns ``(new_body, body_data)``; ``body_data`` is the parsed object
-        matching ``new_body`` so callers can keep their parsed copy in sync
-        without re-parsing. Mutates ``parsed_data`` in place when provided.
-        """
-        if isinstance(parsed_data, dict):
-            body_data = parsed_data
-        else:
-            body_data = json.loads(body.decode("utf-8"))
-        body_data["model"] = model_name
-        if disable_thinking:
-            AutoRouteAlgorithm.disable_thinking(body_data)
-        return (
-            json.dumps(body_data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
-            body_data,
-        )
+        """Rewrite the body with the resolved model, reusing already-parsed JSON
+        (``forwarding.body.rewrite_model``)."""
+        return rewrite_model(parsed_data, body, model_name, disable_thinking)
 
     @staticmethod
     def disable_thinking(body_data: dict[str, Any]) -> None:
-        chat_template_kwargs = body_data.get("chat_template_kwargs")
-        if not isinstance(chat_template_kwargs, dict):
-            chat_template_kwargs = {}
-        chat_template_kwargs["enable_thinking"] = False
-        body_data["chat_template_kwargs"] = chat_template_kwargs
+        _disable_thinking(body_data)

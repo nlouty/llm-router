@@ -10,7 +10,7 @@ def test_refresh_user_info_dry_run(monkeypatch):
     monkeypatch.setitem(APP_CONFIG, "cmdb", {"enabled": True, "dummy": True})
 
     # Mock fetch_user_data
-    from router.services.cmdb import CMDBService
+    from router.admission.cmdb import CMDBService
     def mock_fetch(self, ip):
         return {
             "user_name": f"user_{ip.replace('.', '_')}",
@@ -42,7 +42,7 @@ def test_refresh_user_info_actual_update(monkeypatch):
     monkeypatch.setitem(APP_CONFIG, "cmdb", {"enabled": True, "dummy": True})
 
     # Mock fetch_user_data
-    from router.services.cmdb import CMDBService
+    from router.admission.cmdb import CMDBService
     def mock_fetch(self, ip):
         return {
             "user_name": f"user_{ip.replace('.', '_')}",
@@ -87,7 +87,7 @@ def test_refresh_user_info_apikey_actual_update(monkeypatch):
     # No active IPs, so the IP-backed pass is skipped; only the apikey pass runs.
     monkeypatch.setitem(APP_CONFIG, "cmdb", {"enabled": True, "dummy": True})
 
-    from router.services.cmdb import CMDBService
+    from router.admission.cmdb import CMDBService
     from router.models import UserIP
 
     UserIP.objects.create(ip_id=0, apikey="key-1", employee_no="E0001", user_name="old")
@@ -119,7 +119,7 @@ def test_refresh_user_info_apikey_actual_update(monkeypatch):
 def test_refresh_user_info_apikey_dry_run(monkeypatch):
     monkeypatch.setitem(APP_CONFIG, "cmdb", {"enabled": True, "dummy": True})
 
-    from router.services.cmdb import CMDBService
+    from router.admission.cmdb import CMDBService
     from router.models import UserIP
 
     UserIP.objects.create(ip_id=0, apikey="key-1", employee_no="E0001")
@@ -147,7 +147,7 @@ def test_refresh_user_info_apikey_reports_unimplemented(monkeypatch):
     # IP-backed lookup is implemented (returns no data); apikey-backed lookup is not.
     monkeypatch.setitem(APP_CONFIG, "cmdb", {"enabled": True, "dummy": True})
 
-    from router.services.cmdb import CMDBService
+    from router.admission.cmdb import CMDBService
     from router.models import UserIP
 
     monkeypatch.setattr(CMDBService, "fetch_user_data", lambda self, ip: None, raising=False)
@@ -166,7 +166,7 @@ def test_refresh_user_info_apikey_flag_skips_ip_pass(monkeypatch):
     # --apikey refreshes only API-key-backed rows, even with active IPs present.
     monkeypatch.setitem(APP_CONFIG, "cmdb", {"enabled": True, "dummy": True})
 
-    from router.services.cmdb import CMDBService
+    from router.admission.cmdb import CMDBService
     from router.models import UserIP
 
     def mock_fetch_by_emp(self, employee_no):
@@ -196,7 +196,7 @@ def test_refresh_user_info_ip_flag_refreshes_all_ips_only(monkeypatch):
     # Bare --ip refreshes every IP-backed row and skips the API-key pass.
     monkeypatch.setitem(APP_CONFIG, "cmdb", {"enabled": True, "dummy": True})
 
-    from router.services.cmdb import CMDBService
+    from router.admission.cmdb import CMDBService
     from router.models import UserIP
 
     def mock_fetch(self, ip):
@@ -228,7 +228,7 @@ def test_refresh_user_info_ip_flag_refreshes_all_ips_only(monkeypatch):
 def test_refresh_user_info_ip_flag_single_address(monkeypatch):
     monkeypatch.setitem(APP_CONFIG, "cmdb", {"enabled": True, "dummy": True})
 
-    from router.services.cmdb import CMDBService
+    from router.admission.cmdb import CMDBService
 
     def mock_fetch(self, ip):
         return {
@@ -256,7 +256,7 @@ def test_refresh_user_info_ip_flag_single_address(monkeypatch):
 def test_refresh_user_info_ip_and_apikey_flags_run_both_passes(monkeypatch):
     monkeypatch.setitem(APP_CONFIG, "cmdb", {"enabled": True, "dummy": True})
 
-    from router.services.cmdb import CMDBService
+    from router.admission.cmdb import CMDBService
     from router.models import UserIP
 
     def mock_fetch(self, ip):

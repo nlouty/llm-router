@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 
-from router.services.request_logger import append_error_log, append_request_log
+from router.forwarding.domain.body import redact_for_log
+from router.observability.request_log import append_request_log
 
 
 def safe_append_request_log(request_id: int, message: str) -> None:
@@ -71,18 +72,7 @@ def _safe_headers(headers) -> dict:
 def _redact_request_body(body) -> str:
     """Decode a request body for logging, dropping ``messages`` for privacy
     while keeping tools, mcp servers, and all other options (issue #225)."""
-    try:
-        text = body.decode("utf-8") if body else ""
-    except (UnicodeDecodeError, AttributeError):
-        return repr(body)[:2000]
-    try:
-        data = json.loads(text)
-    except (ValueError, TypeError):
-        return text[:5000]
-    if isinstance(data, dict):
-        data.pop("messages", None)
-        text = json.dumps(data, ensure_ascii=False)
-    return text[:5000]
+    return redact_for_log(body)
 
 
 def log_request_context(request_id: int, method: str, url: str, headers, body) -> None:
@@ -98,7 +88,7 @@ def log_request_context(request_id: int, method: str, url: str, headers, body) -
         "request_headers": _safe_headers(headers),
         "request_body": _redact_request_body(body),
     }
-    append_error_log(request_id, json.dumps(payload, ensure_ascii=False))
+    append_request_log(request_id, json.dumps(payload, ensure_ascii=False))
 
 
 def log_request_context_for(context) -> None:
@@ -139,7 +129,7 @@ def log_error_detail(
         },
         ensure_ascii=False,
     )
-    append_error_log(request_id, log_entry)
+    append_request_log(request_id, log_entry)
 
 
 def decode_body_for_log(body: bytes) -> str:

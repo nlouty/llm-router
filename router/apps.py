@@ -7,6 +7,11 @@ class RouterConfig(AppConfig):
 
     def ready(self):
         from router.config import APP_CONFIG
+        from router.observability.handler import install_request_log_handlers
+
+        # Request-scoped log handlers are installed here, not at import time,
+        # so importing a module never mutates the global logging hierarchy.
+        install_request_log_handlers()
         proxy_config = APP_CONFIG.get("proxy", {})
         stale_min = int(proxy_config.get("stale_processing_minutes", 66))
         timeout_sec = float(proxy_config.get("stream_total_timeout_seconds", 3660))

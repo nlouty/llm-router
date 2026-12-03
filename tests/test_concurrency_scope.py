@@ -18,15 +18,15 @@ from django.test import Client
 from django.utils import timezone
 
 from router.models import Ips, Model, RequestRecord, Server, UserIP
-from router.services.admission import AdmissionService
-from router.services.identity import RequestIdentity
+from router.admission.checks import AdmissionService
+from router.admission.identity import RequestIdentity
 
 
 @pytest.fixture(autouse=True)
 def _fixed_business_hours(monkeypatch):
     """Pin admission's clock to a weekday noon so the off-hours x4 boost never applies."""
     monkeypatch.setattr(
-        "router.services.admission.timezone.localtime",
+        "router.admission.checks.timezone.localtime",
         lambda: datetime(2026, 6, 1, 12, 0, 0),  # Monday 12:00 -> no boost
     )
 

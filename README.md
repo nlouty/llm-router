@@ -4,6 +4,7 @@ A Django + Gunicorn based reverse-proxy / API gateway that sits in front of one 
 
 ## Documentation
 
+- [Design](docs/design.md) — what the router does, module structure, contracts, request flow, data, logging and tests ([简体中文](docs/design.zh-CN.md))
 - [Database Schema](docs/database_schema.md)
 - [Configuration](docs/configuration.md)
 - [Auto Routing](docs/auto_routing.md)

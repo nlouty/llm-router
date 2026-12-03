@@ -1,0 +1,192 @@
+"""Token-usage extraction and rewriting (design doc §3.11 ``shared/usage.py``).
+
+Replaces three copies of the same parser (``proxy_response._usage_counts``,
+``utils.sse.parse_sse_usage`` and ``proxy_pd_forward._parse_usage``) and the
+PD cached-token rewrite helpers.
+"""
+from __future__ import annotations
+
+import json
+from typing import Sequence
+
+from router.forwarding.domain.body import is_chat_completions, load_json_object
+from router.forwarding.contracts import Usage
+
+
+def usage_counts(usage: dict | None) -> tuple[int, int, int]:
+    """``(prompt_tokens, completion_tokens, cached_tokens)`` from a usage dict."""
+    if not usage:
+        return 0, 0, 0
+    prompt_tokens = int(usage.get("prompt_tokens") or 0)
+    completion_tokens = int(usage.get("completion_tokens") or 0)
+    details = usage.get("prompt_tokens_details")
+    cached_tokens = int(details.get("cached_tokens") or 0) if isinstance(details, dict) else 0
+    return prompt_tokens, completion_tokens, cached_tokens
+
+
+def find_json_usage(content: bytes) -> dict | None:
+    """The ``usage`` object of a JSON response body, or None when the body is
+    not JSON or carries no usage (issue #353: absent is not the same as 0)."""
+    data = load_json_object(content)
+    usage = data.get("usage") if isinstance(data, dict) else None
+    return usage if isinstance(usage, dict) else None
+
+
+def find_sse_usage(chunks: bytes | Sequence[bytes] | str) -> dict | None:
+    """The last ``usage`` object carried by an SSE stream, or None when no
+    data frame contained one (issue #353 needs "reported zero output tokens"
+    distinguishable from "no usage frame at all")."""
+    if isinstance(chunks, (list, tuple)):
+        raw = b"".join(chunks).decode("utf-8", errors="ignore")
+    elif isinstance(chunks, bytes):
+        raw = chunks.decode("utf-8", errors="ignore")
+    else:
+        raw = chunks
+
+    for line in reversed(raw.splitlines()):
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if not data or data == "[DONE]":
+            continue
+        try:
+            obj = json.loads(data)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and isinstance(obj.get("usage"), dict):
+            return obj["usage"]
+    return None
+
+
+def parse_json_usage(content: bytes) -> tuple[int, int, int]:
+    return usage_counts(find_json_usage(content))
+
+
+def parse_sse_usage(chunks: bytes | Sequence[bytes] | str) -> tuple[int, int, int]:
+    return usage_counts(find_sse_usage(chunks))
+
+
+def usage_from_json(content: bytes) -> Usage:
+    usage = find_json_usage(content)
+    if usage is None:
+        return Usage()
+    prompt, completion, cached = usage_counts(usage)
+    return Usage(prompt, completion, cached, reported=True)
+
+
+def usage_from_sse(chunks: bytes | Sequence[bytes] | str) -> Usage:
+    usage = find_sse_usage(chunks)
+    if usage is None:
+        return Usage()
+    prompt, completion, cached = usage_counts(usage)
+    return Usage(prompt, completion, cached, reported=True)
+
+
+def is_fake_success(path: str | None, usage: dict | None) -> bool:
+    """Issue #353: a 2xx chat completion whose usage reports zero output
+    tokens. The server produced nothing, so the attempt counts as a failure
+    toward the circuit breaker; repeated offenders open their circuit.
+
+    Only an explicitly reported 0 counts: responses without a usage object
+    and usages without a ``completion_tokens`` key (embeddings, /v1/models,
+    streams whose server ignored include_usage) are not evaluable and stay
+    successes."""
+    if not is_chat_completions(path) or not isinstance(usage, dict):
+        return False
+    if "completion_tokens" not in usage:
+        return False
+    try:
+        return int(usage.get("completion_tokens") or 0) == 0
+    except (TypeError, ValueError):
+        return False
+
+
+# --------------------------------------------------------------------------
+# cached_tokens rewriting (moved from services/proxy_pd_forward.py)
+# --------------------------------------------------------------------------
+
+def _rewrite_usage_cached_tokens(usage: dict, cached_tokens: int) -> None:
+    usage["cached_tokens"] = cached_tokens
+    details = usage.get("prompt_tokens_details")
+    if isinstance(details, dict):
+        details["cached_tokens"] = cached_tokens
+    else:
+        usage["prompt_tokens_details"] = {"cached_tokens": cached_tokens}
+
+
+def rewrite_json_cached_tokens(content: bytes, cached_tokens: int) -> bytes:
+    """Rewrite cached_tokens in a JSON usage body to the prefiller's value.
+
+    In disaggregated mode the decoder's reported cached_tokens does not reflect
+    a real prefix hit (the KV was transferred, not recomputed). The prefiller's
+    cached_tokens is authoritative, so the client-visible response is rewritten
+    to match. Both the top-level ``usage.cached_tokens`` and the nested
+    ``usage.prompt_tokens_details.cached_tokens`` are updated where present.
+    Returns the original content unchanged if it is not valid JSON with usage.
+    """
+    data = load_json_object(content)
+    if data is None:
+        return content
+    usage = data.get("usage")
+    if not isinstance(usage, dict):
+        return content
+    _rewrite_usage_cached_tokens(usage, cached_tokens)
+    return json.dumps(data, ensure_ascii=False).encode("utf-8")
+
+
+def rewrite_sse_cached_tokens(chunks: list[bytes], cached_tokens: int) -> list[bytes]:
+    """Rewrite cached_tokens in the final SSE usage chunk to the prefiller's value.
+
+    SSE usage is reported in a trailing ``data: {..usage..}`` event. This scans
+    only the usage-bearing events (mirrors find_sse_usage) and rewrites the
+    same fields as ``rewrite_json_cached_tokens``. Non-usage frames are passed
+    through verbatim so token deltas/choices are untouched.
+    """
+    return [rewrite_sse_chunk_cached_tokens(chunk, cached_tokens) for chunk in chunks]
+
+
+def rewrite_sse_chunk_cached_tokens(chunk: bytes, cached_tokens: int) -> bytes:
+    """Rewrite cached_tokens in a single SSE chunk (usage frames only).
+
+    Chunks without a usage frame are returned unchanged, so this is safe to call
+    on every streamed chunk in flight.
+    """
+    try:
+        text = chunk.decode("utf-8")
+    except UnicodeDecodeError:
+        return chunk
+    if '"usage"' not in text:
+        return chunk
+    return rewrite_sse_text_cached_tokens(text, cached_tokens).encode("utf-8")
+
+
+def rewrite_sse_text_cached_tokens(text: str, cached_tokens: int) -> str:
+    """Rewrite cached_tokens in every usage-bearing SSE data line of ``text``."""
+    out_lines = []
+    for line in text.splitlines(keepends=True):
+        stripped = line.strip()
+        if not stripped.startswith("data:"):
+            out_lines.append(line)
+            continue
+        payload = stripped[len("data:"):].strip()
+        if not payload or payload == "[DONE]":
+            out_lines.append(line)
+            continue
+        try:
+            obj = json.loads(payload)
+        except json.JSONDecodeError:
+            out_lines.append(line)
+            continue
+        if not isinstance(obj, dict) or not isinstance(obj.get("usage"), dict):
+            out_lines.append(line)
+            continue
+        _rewrite_usage_cached_tokens(obj["usage"], cached_tokens)
+        prefix = line[: len(line) - len(line.lstrip())]
+        suffix = "\n" if line.endswith("\n") else ""
+        out_lines.append(f"{prefix}data: {json.dumps(obj, ensure_ascii=False)}{suffix}")
+    return "".join(out_lines)
+
+
+# Names kept for callers that used the private spelling.
+_rewrite_sse_text_cached_tokens = rewrite_sse_text_cached_tokens

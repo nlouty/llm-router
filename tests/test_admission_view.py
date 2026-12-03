@@ -2,7 +2,7 @@ import json
 import pytest
 from django.test import Client
 from router.models import Model, Server
-from router.services.admission import AdmissionService
+from router.admission.checks import AdmissionService
 
 @pytest.mark.django_db
 def test_deprecated_model_returns_400():

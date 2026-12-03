@@ -3,7 +3,8 @@ from datetime import datetime
 
 import pytest
 
-from router.services import proxy_logging, request_logger
+from router.observability import request_log as request_logger
+from router.services import proxy_logging
 
 
 @pytest.fixture(autouse=True)

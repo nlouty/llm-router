@@ -7,11 +7,12 @@ from django.db import models
 from django.utils import timezone
 
 from router.models import RequestRecord
+from router.reporting.time_buckets import format_bucket
 from router.utils.target import parse_pd_decode_target, parse_pd_prefill_target
 
 
-LLM_CHOOSING_IP_ID = 0
-LLM_CHOOSING_USER_AGENT = "llm-choosing"
+# Re-exported for callers/tests; the conventions are defined in the kernel's contracts.
+from router.forwarding.contracts import LLM_CHOOSING_IP_ID, LLM_CHOOSING_USER_AGENT  # noqa: E402,F401
 
 
 def is_processing_q() -> models.Q:
@@ -86,29 +87,6 @@ class RequestRepository:
             last_match=None,
             estimate_tokens=estimate_tokens,
             session=(session or "")[:255] or None,
-        )
-
-    @staticmethod
-    def create_llm_choosing(
-        model_id: int,
-        target_pod_ip: str | None,
-    ) -> RequestRecord:
-        return RequestRecord.objects.create(
-            user_ip_id=0,
-            ip_id=LLM_CHOOSING_IP_ID,
-            send_time=timezone.now(),
-            model_id=model_id,
-            task_status="processing",
-            is_stream=False,
-            user_agent=LLM_CHOOSING_USER_AGENT,
-            input_token_cnt=0,
-            output_token_cnt=0,
-            target_pod_ip=target_pod_ip[:500] if target_pod_ip else None,
-            attempt_count=1,
-            prefix_cache=0.0,
-            final_prefix_cache=0,
-            last_match=None,
-            estimate_tokens=0,
         )
 
     @staticmethod
@@ -552,8 +530,6 @@ class RequestRepository:
         Returns:
             dict mapping bucket string -> {total_input, cache_hit, cache_miss}
         """
-        from router.api.stats import format_bucket
-        
         qs = RequestRepository.external_requests().filter(
             send_time__gte=start,
             send_time__lte=end,
@@ -601,8 +577,6 @@ class RequestRepository:
         Returns:
             Dict mapping formatted bucket string to total output tokens
         """
-        from router.api.stats import format_bucket
-
         qs = RequestRepository.external_requests().filter(
             send_time__gte=start,
             send_time__lte=end,

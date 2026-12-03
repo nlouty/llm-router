@@ -6,7 +6,7 @@ from django.test import Client
 from unittest.mock import MagicMock
 
 from router.models import Model, RequestRecord, Server
-from router.services import request_logger
+from router.observability import request_log as request_logger
 
 
 def _streaming_upstream(status=200, chunks=None):
@@ -77,7 +77,7 @@ def test_unhandled_exception_writes_full_traceback_to_request_log(tmp_path, monk
 def test_unhandled_exception_logs_one_line_summary_in_main_log(tmp_path, monkeypatch, caplog):
     # router.views does not propagate (install_pd_handler sets propagate=False),
     # so attach caplog's handler directly to observe its records.
-    views_logger = logging.getLogger("router.views")
+    views_logger = logging.getLogger("router.admission.gate")  # the admission catch-all moved into Entrance
     caplog.handler.setLevel(logging.DEBUG)
     views_logger.addHandler(caplog.handler)
     try:
@@ -92,7 +92,7 @@ def test_unhandled_exception_logs_one_line_summary_in_main_log(tmp_path, monkeyp
 
     error_records = [
         record for record in caplog.records
-        if record.name == "router.views" and record.levelno == logging.ERROR
+        if record.name == "router.admission.gate" and record.levelno == logging.ERROR
     ]
     assert len(error_records) == 1
     message = error_records[0].getMessage()
@@ -103,7 +103,7 @@ def test_unhandled_exception_logs_one_line_summary_in_main_log(tmp_path, monkeyp
     # The traceback is emitted at DEBUG, which the main log (ERROR+) ignores.
     debug_records = [
         record for record in caplog.records
-        if record.name == "router.views" and record.levelno == logging.DEBUG
+        if record.name == "router.admission.gate" and record.levelno == logging.DEBUG
     ]
     assert any("Traceback" in record.getMessage() for record in debug_records)
 

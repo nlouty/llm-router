@@ -1,96 +1,40 @@
+"""Response finishing for the forwarding paths.
+
+The pure helpers (response assembly, usage extraction, fake-success rule,
+chat-path detection) live in ``router/forwarding/{contracts,domain,transport}`` (design doc
+§3.11) and are re-exported here so existing callers and tests keep working.
+The ``finish_*`` family below remains the single place that writes a request
+record's terminal state; it is what ``RequestLedger`` wraps.
+"""
 from __future__ import annotations
 
 import json
 
-from django.http import HttpResponse
-
+from router.forwarding.domain.body import is_chat_completions  # noqa: F401
+from router.forwarding.transport.finish import (  # noqa: F401
+    response_content_bytes,
+    response_from_upstream,
+    response_reason,
+)
+from router.forwarding.domain.usage import (  # noqa: F401
+    find_json_usage,
+    find_sse_usage,
+    is_fake_success,
+    parse_json_usage,
+    parse_sse_usage,
+    usage_counts as _usage_counts,
+)
 from router.repositories.models import ModelRepository
 from router.repositories.requests import RequestRepository
-from router.utils.headers import filter_response_headers
-from router.utils.sse import find_sse_usage, parse_sse_usage
-
-
-def is_chat_completions(path: str) -> bool:
-    return path.rstrip("/").lower() == "chat/completions"
+from router.utils.headers import filter_response_headers  # noqa: F401
 
 
 def router_result(context) -> str | None:
     return getattr(context, "router_result", None)
 
 
-def response_content_bytes(response) -> bytes:
-    content = getattr(response, "content", b"")
-    if isinstance(content, str):
-        return content.encode("utf-8", errors="replace")
-    if isinstance(content, (bytes, bytearray)):
-        return bytes(content)
-    text = getattr(response, "text", "")
-    if isinstance(text, str):
-        return text.encode("utf-8", errors="replace")
-    return b""
-
-
-def response_reason(response) -> str:
-    reason = getattr(response, "reason", "")
-    if isinstance(reason, str):
-        return reason
-    text = getattr(response, "text", "")
-    return text if isinstance(text, str) else ""
-
-
-def response_from_upstream(upstream, content: bytes, status_code: int):
-    response = HttpResponse(content, status=status_code)
-    for key, value in filter_response_headers(dict(upstream.headers)).items():
-        response[key] = value
-    return response
-
-
-def find_json_usage(content: bytes) -> dict | None:
-    """The ``usage`` object of a JSON response body, or None when the body is
-    not JSON or carries no usage (issue #353: absent is not the same as 0)."""
-    try:
-        data = json.loads(content.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return None
-    usage = data.get("usage") if isinstance(data, dict) else None
-    return usage if isinstance(usage, dict) else None
-
-
 def find_stream_usage(chunks: list[bytes]) -> dict | None:
     return find_sse_usage(chunks)
-
-
-def _usage_counts(usage: dict | None) -> tuple[int, int, int]:
-    if not usage:
-        return 0, 0, 0
-    prompt_tokens = int(usage.get("prompt_tokens") or 0)
-    completion_tokens = int(usage.get("completion_tokens") or 0)
-    details = usage.get("prompt_tokens_details")
-    cached_tokens = int(details.get("cached_tokens") or 0) if isinstance(details, dict) else 0
-    return prompt_tokens, completion_tokens, cached_tokens
-
-
-def parse_json_usage(content: bytes) -> tuple[int, int, int]:
-    return _usage_counts(find_json_usage(content))
-
-
-def is_fake_success(path: str, usage: dict | None) -> bool:
-    """Issue #353: a 2xx chat completion whose usage reports zero output
-    tokens. The server produced nothing, so the attempt counts as a failure
-    toward the circuit breaker; repeated offenders open their circuit.
-
-    Only an explicitly reported 0 counts: responses without a usage object
-    and usages without a ``completion_tokens`` key (embeddings, /v1/models,
-    streams whose server ignored include_usage) are not evaluable and stay
-    successes."""
-    if not is_chat_completions(path) or not isinstance(usage, dict):
-        return False
-    if "completion_tokens" not in usage:
-        return False
-    try:
-        return int(usage.get("completion_tokens") or 0) == 0
-    except (TypeError, ValueError):
-        return False
 
 
 def parse_stream_usage(chunks: list[bytes]) -> tuple[int, int, int]:
