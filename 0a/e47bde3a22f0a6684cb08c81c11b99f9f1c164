@@ -1,0 +1,22 @@
+docs/design_review.md
+  h_07408582607f7f 1-495
+docs/design_review.zh-CN.md
+  h_07408582607f7f 1-490
+docs/forwarding_protocol.zh-CN.md
+  h_07408582607f7f 1-597
+docs/refactor_design.zh-CN.md
+  h_07408582607f7f 1-829
+docs/refactor_phase_cd_plan.zh-CN.md
+  h_07408582607f7f 1-248
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "0ae47bde3a22f0a6684cb08c81c11b99f9f1c164",
+  "prompts": {},
+  "humans": {
+    "h_07408582607f7f": {
+      "author": "Tianyu Lou <nlouty@gmail.com>"
+    }
+  }
+}
