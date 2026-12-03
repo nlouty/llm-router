@@ -1,0 +1,18 @@
+README.md
+  h_07408582607f7f 7
+docs/design.md
+  h_07408582607f7f 3,5
+docs/design.zh-CN.md
+  h_07408582607f7f 3,5,9
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "fbb9873af01b26c99975b6e8fdf976c2b4a7050e",
+  "prompts": {},
+  "humans": {
+    "h_07408582607f7f": {
+      "author": "Tianyu Lou <nlouty@gmail.com>"
+    }
+  }
+}
