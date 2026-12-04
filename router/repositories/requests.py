@@ -200,6 +200,32 @@ class RequestRepository:
         record.save(update_fields=update_fields)
 
     @staticmethod
+    def prefix_hit_outcome(request_id: int | None) -> tuple[float, float] | None:
+        """``(predicted, actual)`` prefix-cache hit ratios of a finished request.
+
+        predicted is the router's dispatch-time estimate (``prefix_cache``),
+        actual is what the upstream usage reported (``final_prefix_cache /
+        input_token_cnt``). None whenever the ratio is undefined — unknown id,
+        not a success, or zero input tokens — so the issue #362 consecutive
+        cache-miss eviction never acts on a failed or unfinished request.
+        Primary-key lookup, like every other per-request read here.
+        """
+        if request_id is None:
+            return None
+        row = (
+            RequestRecord.objects
+            .filter(id=request_id)
+            .values_list("prefix_cache", "final_prefix_cache", "input_token_cnt", "task_status")
+            .first()
+        )
+        if row is None:
+            return None
+        predicted, cached_tokens, input_tokens, task_status = row
+        if task_status != "success" or not input_tokens:
+            return None
+        return float(predicted or 0.0), float(cached_tokens or 0) / float(input_tokens)
+
+    @staticmethod
     def record_model_choosing_latency(record: RequestRecord, latency_ms: int) -> None:
         record.model_choosing_latency = max(0, int(latency_ms))
         record.save(update_fields=["model_choosing_latency"])
