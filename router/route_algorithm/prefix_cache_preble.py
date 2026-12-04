@@ -52,10 +52,11 @@ class _PrefixMatch:
     # rid of the entry that produced scope_ratio; set alongside it so the
     # recorded (prefix_cache, last_match) pair describes one entry.
     scope_request_id: Any = None
-    # id of the server that wrote that entry (issue #362): the per-server
-    # eviction target when the request turns out to be a consecutive cache
-    # miss. Set alongside scope_ratio; None outside the scope paths.
-    scope_server_id: int | None = None
+    # ids of the members of the winning cluster that hold an entry on this
+    # text (issue #362): the eviction targets when the request turns out to
+    # be a consecutive cache miss. Set alongside scope_ratio; None outside
+    # the scope paths.
+    scope_server_ids: list[int] | None = None
     # "local" (the selected server holds the KV in its own DRAM) or "rdma"
     # (the KV is pulled from the cluster pool). None = no prefix reused.
     delivery: str | None = None
@@ -96,9 +97,10 @@ class PrefixCachePrebleServerChooser(LeastConnectionServerChooser):
     # whose actual ratio (final_prefix_cache / input_token_cnt, upstream usage)
     # fell below the actual threshold is a misprediction. When the request that
     # wrote the matched entry (last_match) mispredicted the same way, the
-    # holder demonstrably keeps losing this conversation's KV between turns:
-    # its entry is removed so the next turn is routed as a brand-new request
-    # instead of being steered back to it. One misprediction alone is noise.
+    # winning scope demonstrably keeps losing this conversation's KV between
+    # turns: its entries are removed so the next turn is routed as a
+    # brand-new request instead of being steered back to it. One
+    # misprediction alone is noise.
     EVICTION_PREDICTED_HIT_THRESHOLD = 0.9
     EVICTION_ACTUAL_HIT_THRESHOLD = 0.8
 
@@ -248,21 +250,23 @@ class PrefixCachePrebleServerChooser(LeastConnectionServerChooser):
             if match.scope_ratio is not None
             else match.server_match_request_ids.get(selected.id)
         )
-        # The server whose entry that pair describes (issue #362): the
-        # recorded pair and its writer stay in lockstep — the same
+        # The servers whose entries that pair relies on (issue #362): the
+        # recorded pair and its writers stay in lockstep — the same
         # scope/standalone split decides both, and no entry means no writer.
         if context.last_match is None:
-            context.last_match_server_id = None
+            context.matched_server_ids = ()
         elif match.scope_ratio is not None:
-            context.last_match_server_id = match.scope_server_id
+            context.matched_server_ids = (
+                tuple(match.scope_server_ids) if match.scope_server_ids else (selected.id,)
+            )
         else:
-            context.last_match_server_id = selected.id
+            context.matched_server_ids = (selected.id,)
 
     @staticmethod
     def _clear_prefix_context(context: ServerSelectionContext) -> None:
         context.prefix_cache = 0.0
         context.last_match = None
-        context.last_match_server_id = None
+        context.matched_server_ids = ()
 
     def _cache_key(self, model_key: str, prefix_hash: str) -> str:
         return f"{self._cache_key_namespace}:{model_key}:{prefix_hash}"
@@ -581,7 +585,16 @@ class PrefixCachePrebleServerChooser(LeastConnectionServerChooser):
         ]
         match.scope_ratio = match.cluster_ratios[scope_group]
         match.scope_request_id = match.cluster_request_ids.get(scope_group)
-        match.scope_server_id = match.cluster_server_ids.get(scope_group)
+        # Every member with an entry on this text shares the one pool the
+        # placement draws its KV from: a pool that lost the KV makes all of
+        # their claims equally stale. Evicting only the argmax writer left a
+        # busy n-prefiller's older entry alive, and the conversation alternated
+        # holder -> p-switch -> miss forever (#363 review).
+        match.scope_server_ids = [
+            server.id
+            for server in group_servers
+            if match.server_match_ratios.get(server.id, 0.0) > 0
+        ]
         if match.scope_ratio > self.primary_match_threshold:
             origin = self._scope_origin_server(available, match, scope_group)
             selected = self._choose_cached(available, match, group_servers, origin)
@@ -597,7 +610,7 @@ class PrefixCachePrebleServerChooser(LeastConnectionServerChooser):
             # counts as a new prefill on it (issue #346).
             match.scope_ratio = None
             match.scope_request_id = None
-            match.scope_server_id = None
+            match.scope_server_ids = None
             match.delivery = None
             match.switched_from = None
             return selected
@@ -1040,37 +1053,40 @@ class PrefixCachePrebleServerChooser(LeastConnectionServerChooser):
         context: ServerSelectionContext,
         misses: tuple[tuple[float, float], tuple[float, float]],
     ) -> None:
-        """Remove the matched server's entries for the matched prefix instead
+        """Remove the winning scope's entries for the matched prefix instead
         of writing this request's entry (issue #362), so the conversation's
         next turn is routed as brand-new.
 
-        Per-server on purpose — ``HDEL`` of one field, never ``DEL`` of the
-        key: the first blocks (system prompt, tool definitions) are shared by
-        every conversation of a client, and this holder's entry is the only
-        one that misled this conversation; other servers' entries for the
-        same blocks stay valid for their own conversations. Only blocks inside
-        the matched prefix lose the field, so a longer entry another
-        conversation wrote on the same server is left alone. The target is
-        the writer of the last_match entry (``last_match_server_id``): the
-        selected server itself, except when a busy-holder switch served the
-        request on a same-cluster p-prefiller — then the holder's entry is
-        the one that predicted the hit. After this the server has no entry at
-        any block of the matched prefix, which keeps the monotonicity the
-        read-side binary search assumes. The selected server's fresh entry is
-        not written (the caller returns before the HSET), so unless another
-        server holds an older entry the next turn finds nothing to match.
+        Scope-wide, never key-wide — ``HDEL`` of the scope's fields, never
+        ``DEL`` of the key: the first blocks (system prompt, tool
+        definitions) are shared by every conversation of a client, and only
+        this scope's entries misled this conversation; other servers' entries
+        for the same blocks stay valid for their own conversations. Within
+        the scope every member with an entry goes (``matched_server_ids``),
+        not just the argmax writer: a shared-pool cluster draws the KV it
+        reuses from one pool, so when both the holder and a p-switch target
+        missed, every member's claim on this prefix is equally stale — and a
+        surviving older entry (the busy n-prefiller's, say) would re-anchor
+        the conversation on the very next turn (#363 review). Only blocks
+        inside the matched prefix lose their fields, so a longer entry
+        another conversation wrote on the same server is left alone, and
+        each affected server keeps the monotonicity the read-side binary
+        search assumes (no entry at any block of the matched prefix). The
+        selected server's fresh entry is not written either (the caller
+        returns before the HSET).
         """
-        server_id = context.last_match_server_id
-        if server_id is None:
-            # Cannot happen with a recorded last_match (its writer is always
-            # set alongside); if it ever does, say so instead of dropping the
-            # write without a trace.
+        server_ids = context.matched_server_ids
+        if not server_ids:
+            # Cannot happen with a recorded last_match (its scope's holders
+            # are always set alongside); if it ever does, say so instead of
+            # dropping the write without a trace.
             logger.warning(
-                "[PrefixCachePreble] consecutive cache miss request_id=%s has no "
-                "last_match writer; nothing evicted and no entry written",
+                "[PrefixCachePreble] consecutive cache miss request_id=%s names no "
+                "scope holder; nothing evicted and no entry written",
                 context.request_id,
             )
             return
+        fields = [str(server_id) for server_id in server_ids]
         # prefix_cache is prefix_data[index][1] / len(request_chars) at the
         # winning block index (scope ratio on cluster paths); recover that
         # block count, with a slack for the round trip through the ratio.
@@ -1079,7 +1095,7 @@ class PrefixCachePrebleServerChooser(LeastConnectionServerChooser):
             pipe = self._redis_client.pipeline(transaction=False)
             for prefix_hash, char_len in prefix_data:
                 if char_len <= matched_chars:
-                    pipe.hdel(self._cache_key(model_key, prefix_hash), str(server_id))
+                    pipe.hdel(self._cache_key(model_key, prefix_hash), *fields)
             pipe.execute()
         except Exception as e:
             logger.error("[PrefixCachePreble] Redis HDEL failed: %s", e)
@@ -1087,16 +1103,16 @@ class PrefixCachePrebleServerChooser(LeastConnectionServerChooser):
         (predicted, actual), (prev_predicted, prev_actual) = misses
         logger.info(
             "[PrefixCachePreble] consecutive cache miss: request_id=%s predicted=%.4f "
-            "actual=%.4f, last_match=%s predicted=%.4f actual=%.4f; removed server_id=%s "
+            "actual=%.4f, last_match=%s predicted=%.4f actual=%.4f; removed server_ids=%s "
             "entries on the matched prefix (%d chars, model=%s) so the next turn is routed as new",
             context.request_id, predicted, actual, context.last_match,
-            prev_predicted, prev_actual, server_id, int(matched_chars), model_key,
+            prev_predicted, prev_actual, list(server_ids), int(matched_chars), model_key,
         )
         if context.request_id:
             append_request_log(context.request_id, json.dumps({
                 "event": "prefix_cache_evicted",
                 "model_key": model_key,
-                "server_id": server_id,
+                "server_ids": list(server_ids),
                 "last_match": context.last_match,
                 "predicted": round(predicted, 4),
                 "actual": round(actual, 4),

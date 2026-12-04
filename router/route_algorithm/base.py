@@ -19,11 +19,12 @@ class ServerSelectionContext:
     auto_model_selection: bool = False
     prefix_cache: float = 0.0
     last_match: int | None = None
-    # Server whose cache entry produced last_match (issue #362): the writer
-    # of the winning scope's argmax entry, or the selected server itself when
-    # no scope won. on_response removes that server's entry — and no other
-    # server's — when the request is a consecutive cache miss.
-    last_match_server_id: int | None = None
+    # Servers holding an entry on the matched prefix within the winning
+    # scope (issue #362): every member of the winning cluster with an entry,
+    # or just the selected server for a standalone scope. on_response removes
+    # all of their entries — and no other server's — on a consecutive cache
+    # miss, so no surviving holder can re-anchor the conversation.
+    matched_server_ids: tuple[int, ...] = ()
     router_result: str | None = None
     session: str | None = None
     # Parsed JSON of ``body`` when the request is a JSON object; populated once
