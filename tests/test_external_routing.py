@@ -24,9 +24,9 @@ from router.models import (
     UserIP,
 )
 from router.repositories.external import ExternalRouteRepository
-from router.services.admission import AdmissionService
+from router.admission.checks import AdmissionService
 from router.services.cancellable_upstream import CancellableUpstreamRequest
-from router.services.external_route import ExternalRouteService
+from router.admission.external_routes import ExternalRouteService
 
 CLIENT_IP = "127.0.0.1"
 EMPLOYEE = "E1001"

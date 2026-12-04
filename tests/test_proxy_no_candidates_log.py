@@ -4,7 +4,7 @@ import pytest
 from django.test import Client
 
 from router.models import Model, RequestRecord
-from router.services import request_logger
+from router.observability import request_log as request_logger
 
 
 @pytest.fixture(autouse=True)

@@ -13,7 +13,7 @@ from router.models import Ips, Model, RequestRecord, Server
 from router.route_algorithm.auto import AutoRouteAlgorithm
 from router.route_algorithm.base import ServerSelectionContext
 from router.repositories.requests import LLM_CHOOSING_IP_ID
-from router.services.admission import AdmissionResult
+from router.admission.checks import AdmissionResult
 from router.services.proxy import ProxyService
 from router.utils import token_count
 
@@ -65,7 +65,7 @@ def test_v1_models_endpoint_answered_locally_without_upstream(monkeypatch):
     """GET /v1/models is answered by the gateway itself (issue #246): no
     upstream request is made and the payload is the capability list."""
     monkeypatch.setattr(
-        "router.services.admission.timezone.localtime",
+        "router.admission.checks.timezone.localtime",
         lambda *args: datetime(2026, 6, 1, 12, 0, 0),  # Monday noon -> no boost
     )
     Server.objects.create(model_id=None, base_url="http://shared.example", is_online=True)
@@ -218,7 +218,7 @@ def test_count_tokens_after_selection_respects_toggle(monkeypatch):
     # Tokenization runs only when the toggle is on AND the resolved model has a
     # model_path. With it off (the default) no tokenizer is loaded at all.
     from router.repositories.requests import RequestRepository
-    from router.services.parser import ParsedRequest
+    from router.admission.parser import ParsedRequest
 
     model = Model.objects.create(model_name="m", model_path="/tmp/fake-path")
     record = RequestRepository.create_processing(None, model.id, False, None)
@@ -252,7 +252,7 @@ def test_count_tokens_after_selection_respects_toggle(monkeypatch):
 @pytest.mark.django_db
 def test_count_tokens_after_selection_skips_model_without_path(monkeypatch):
     from router.repositories.requests import RequestRepository
-    from router.services.parser import ParsedRequest
+    from router.admission.parser import ParsedRequest
 
     model = Model.objects.create(model_name="m")  # no model_path
     record = RequestRepository.create_processing(None, model.id, False, None)
@@ -1129,7 +1129,7 @@ def test_auto_entrance_concurrency_uses_requested_model_then_routes_by_complexit
         return upstream
 
     monkeypatch.setattr(
-        "router.services.admission.AdmissionService.check_concurrency",
+        "router.admission.checks.AdmissionService.check_concurrency",
         fake_check_concurrency,
     )
     monkeypatch.setattr(
@@ -1568,13 +1568,12 @@ def test_small_counted_request_uses_routing_model_directly(monkeypatch):
     assert record.router_result == "user-model:small_request_routing"
 
 
-def test_update_body_model_can_disable_thinking():
-    service = AutoRouteAlgorithm(_RoutingChooser())
-
-    body = service.update_body_model(
+def test_rewrite_body_data_can_disable_thinking():
+    body, _ = AutoRouteAlgorithm._rewrite_body_data(
+        None,
         b'{"model":"auto","stream":true,"chat_template_kwargs":{"tokenize":false}}',
         "target-model",
-        disable_thinking=True,
+        True,
     )
     data = json.loads(body.decode("utf-8"))
 

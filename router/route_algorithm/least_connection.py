@@ -3,18 +3,11 @@ from __future__ import annotations
 import random
 from typing import Any, Callable, Sequence
 
+from router.load import effective_weight
 from router.route_algorithm.base import ServerSelectionContext
 from router.utils.target import server_target
 
-
-def effective_weight(server: Any) -> int:
-    """Server capacity multiplier. Falls back to 1 for missing/invalid values."""
-    weight = getattr(server, "weight", 1)
-    try:
-        weight = int(weight)
-    except (TypeError, ValueError):
-        weight = 1
-    return weight if weight >= 1 else 1
+__all__ = ["effective_weight", "LeastConnectionServerChooser"]
 
 
 class LeastConnectionServerChooser:

@@ -19,12 +19,10 @@ from router.route_algorithm.least_connection import (
     effective_weight,
 )
 from router.utils.target import plain_target, qualified_target
-from router.services.request_log_handler import install_pd_handler
-from router.services.request_logger import append_request_log
+from router.observability.request_log import append_request_log
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
-install_pd_handler(logger)
 
 
 @dataclass

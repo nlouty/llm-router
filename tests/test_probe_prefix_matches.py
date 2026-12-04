@@ -319,17 +319,15 @@ def test_text_from_data_matches_text_from_body_for_all_fallbacks():
             PrefixCachePrebleServerChooser._text_from_body(body), body
 
 
-def test_update_body_model_reuses_parsed_data():
+def test_rewrite_body_data_reuses_parsed_data():
     from router.route_algorithm.auto import AutoRouteAlgorithm
 
     parsed = json.loads(b'{"model":"auto","stream":true}')
-    body = AutoRouteAlgorithm.update_body_model(
-        b'{"model":"auto","stream":true}', "target-model", parsed_data=parsed
-    )
-    data = json.loads(body.decode("utf-8"))
-    assert data["model"] == "target-model"
-    assert data["stream"] is True
-    assert parsed["model"] == "target-model"  # the provided dict was reused
+    body, data = AutoRouteAlgorithm._rewrite_body_data(parsed, b'{"model":"auto","stream":true}', "target-model", False)
+    assert data is parsed  # the provided dict was reused and mutated in place
+    assert json.loads(body.decode("utf-8"))["model"] == "target-model"
+    assert parsed["model"] == "target-model"
+    assert parsed["stream"] is True
 
 
 def test_apply_resolved_model_syncs_parsed_and_context_data():

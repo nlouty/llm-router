@@ -9,9 +9,10 @@ from django.db.models.functions import Greatest, Least
 from django.utils import timezone
 
 from router.config import APP_CONFIG
+from router.load import effective_weight
 from router.models import Server, is_prefiller_role
-from router.services.request_context import get_request_id
-from router.services.request_logger import append_request_log
+from router.observability.context import get_request_id
+from router.observability.request_log import append_request_log
 from router.utils.target import (
     PD_PREFILL_PREFIX,
     parse_pd_decode_target,
@@ -357,11 +358,9 @@ class ServerRepository:
         Returns a mapping of ``group_id`` -> average decoder load. Clusters
         with no decoder are omitted.
         """
-        # Imported here, not at module level: route_algorithm imports this
-        # module back, and a module-level import makes every cold CLI entry
-        # point (e.g. manage.py correct_workload) die on the cycle.
-        from router.route_algorithm.least_connection import effective_weight
-
+        # effective_weight lives in the leaf module router/load, so this is a
+        # plain module-level import with no cycle (it used to be imported
+        # lazily from route_algorithm, which imports this module back).
         decoders: dict[str, list[float]] = {}
         for server in servers:
             role = getattr(server, "role", "mixed") or "mixed"
@@ -386,8 +385,6 @@ class ServerRepository:
     @staticmethod
     def pick_least_tokens_decoder(group_id: str, attempted_ids: set[int] | None = None) -> Server | None:
         """Pick the routable decoder with the least weight-normalized active_tokens in a cluster."""
-        from router.route_algorithm.least_connection import effective_weight
-
         attempted_ids = attempted_ids or set()
         servers = ServerRepository.list_all_online()
         decoders = [
@@ -416,8 +413,6 @@ class ServerRepository:
     @staticmethod
     def pick_least_workload_prefiller(group_id: str, attempted_ids: set[int] | None = None) -> Server | None:
         """Pick the routable prefiller (either style) with the least weight-normalized workload in a cluster."""
-        from router.route_algorithm.least_connection import effective_weight
-
         attempted_ids = attempted_ids or set()
         servers = ServerRepository.list_all_online()
         prefillers = [

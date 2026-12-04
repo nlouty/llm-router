@@ -20,8 +20,10 @@ from router.repositories.servers import ServerRepository
 from router.route_algorithm.base import ServerSelectionContext
 from router.services.cancellable_upstream import CancellableUpstreamRequest
 from router.services.disconnect import ClientDisconnectTracker, DisconnectScope
-from router.services.proxy import ProxyService, _RetryState
-from router.services.proxy_pd_forward import PDForwardService
+from router.forwarding.paths.pd_disaggregation import PdDisaggregation
+from router.forwarding.contracts import Outcome
+from router.services.proxy import ProxyService
+from tests.pd_helpers import RecordingLedger, make_pd_attempt, plan_for, silence_pd_side_effects
 
 
 def _record(stream: bool = False):
@@ -88,88 +90,54 @@ class _RecordingCircuitBreaker:
         self.successes.append(server)
 
 
-def _make_svc(monkeypatch) -> PDForwardService:
-    cb = _RecordingCircuitBreaker()
-    proxy = type("P", (), {
-        "_build_url": staticmethod(lambda base, path, qs: f"{base}/{path}"),
-        "_notify_chooser_response": staticmethod(lambda s, ctx, code: None),
-        "_attach_chooser_response_hook": staticmethod(lambda resp, s, ctx, code: resp),
-        "_after_finish": staticmethod(lambda vip, m: None),
-        "_increment_workload": staticmethod(lambda s: None),
-        "_decrement_workload": staticmethod(lambda s: None),
-        "_is_connection_failure": staticmethod(ProxyService._is_connection_failure),
-        "_deadline_timeout": staticmethod(ProxyService._deadline_timeout),
-        "_client_closed_response": staticmethod(
-            lambda record, served_as_vip=False, model=None: _finish_499(record)
-        ),
-        "circuit_breaker": cb,
-        "normal_timeout": (5.0, 3660.0),
-        "stream_timeout": (30.0, 3660.0),
-        "stream_total_timeout": 3660.0,
-    })()
-    svc = PDForwardService.__new__(PDForwardService)
-    svc.proxy = proxy
-    svc.circuit_breaker = cb
-    svc.normal_timeout = (5.0, 3660.0)
-    svc.stream_timeout = (30.0, 3660.0)
-    svc.stream_total_timeout = 3660.0
-    svc.recompute_max = 3
+def _make_svc(monkeypatch, *, prefiller, record, context, stream=False, scope=None):
+    """A native PD path + attempt wired to a recording ledger; the observer
+    breaker keeps the legacy ``svc.circuit_breaker.failures`` assertions."""
+    silence_pd_side_effects(monkeypatch)
+    svc = PdDisaggregation(circuit_breaker=_RecordingCircuitBreaker())
     svc.prefill_timeout = (5.0, None)
-    for name in ("increment_workload", "reserve_active_tokens",
-                 "release_active_tokens", "decrement_workload"):
-        monkeypatch.setattr(ServerRepository, name, lambda *a, **k: None)
-    monkeypatch.setattr(
-        "router.services.proxy_pd_forward.RequestRepository.record_attempt",
-        staticmethod(lambda *a, **k: None),
+    svc.recompute_max = 3
+    ledger = RecordingLedger()
+    _, attempt = make_pd_attempt(
+        prefiller, record, context, service=svc, ledger=ledger, scope=scope or _scope(), stream=stream
     )
-    monkeypatch.setattr(
-        "router.services.proxy_pd_forward.RequestRepository.record_model_choosing_latency",
-        staticmethod(lambda *a, **k: None),
-    )
-    monkeypatch.setattr(
-        "router.services.proxy_pd_forward.append_request_log", lambda *a, **k: None
-    )
-    return svc
+    return svc, attempt, ledger
 
 
 @pytest.mark.django_db
 class TestPrefillDisconnect:
     def test_prefill_abort_classified_as_client_closed(self, monkeypatch):
-        svc = _make_svc(monkeypatch)
         prefiller = Server.objects.create(
             base_url="http://p.example", role="prefiller", group_id="g1"
         )
         record = _record()
         scope = _scope()
+        svc, attempt, ledger = _make_svc(monkeypatch, prefiller=prefiller, record=record, context=_context(record), scope=scope)
 
         def cancelled_prefill(*args, **kwargs):
             scope.disconnect_event.set()
             raise requests.exceptions.ConnectionError("watcher aborted socket")
 
         monkeypatch.setattr(svc, "_do_prefill", cancelled_prefill)
-        released = []
-        monkeypatch.setattr(svc, "_release_prefiller", lambda p: released.append(p))
 
-        result = svc.forward(
-            _django_request(), "chat/completions", {}, b'{"messages":[]}',
-            record, None, _context(record), False, None, False, scope, _RetryState(),
-            prefiller,
-        )
-        assert result.response is not None
-        assert result.response.status_code == 499
+        result = svc.send(attempt, b'{"messages":[]}')
+        assert result.outcome is Outcome.CLIENT_CLOSED
+        settled = attempt.settle(result)
+        assert settled.response is not None
+        assert settled.response.status_code == 499
         assert record.task_status == "agent_disconnected"
-        assert released == [prefiller]
+        assert ledger.released == [attempt.target]          # prefiller released
         assert svc.circuit_breaker.failures == []
-        assert result.should_retry is False
+        assert plan_for(result, attempt.target) is None
 
     def test_no_decode_dispatch_after_disconnect(self, monkeypatch):
-        svc = _make_svc(monkeypatch)
         prefiller = Server.objects.create(
             base_url="http://p.example", role="prefiller", group_id="g1"
         )
         record = _record()
         scope = _scope()
         scope.disconnect_event.set()  # client cancelled during the prefill
+        svc, attempt, _ = _make_svc(monkeypatch, prefiller=prefiller, record=record, context=_context(record), scope=scope)
 
         monkeypatch.setattr(
             svc, "_do_prefill",
@@ -178,13 +146,10 @@ class TestPrefillDisconnect:
         dispatched = []
         monkeypatch.setattr(svc, "_normal_decode", lambda *a, **k: dispatched.append(a))
 
-        result = svc.forward(
-            _django_request(), "chat/completions", {}, b'{"messages":[]}',
-            record, None, _context(record), False, None, False, scope, _RetryState(),
-            prefiller,
-        )
-        assert result.response is not None
-        assert result.response.status_code == 499
+        result = svc.send(attempt, b'{"messages":[]}')
+        settled = attempt.settle(result)
+        assert settled.response is not None
+        assert settled.response.status_code == 499
         assert dispatched == []
         assert record.task_status == "agent_disconnected"
 
@@ -192,7 +157,6 @@ class TestPrefillDisconnect:
 @pytest.mark.django_db
 class TestNormalDecodeDisconnect:
     def test_decode_abort_classified_as_client_closed(self, monkeypatch):
-        svc = _make_svc(monkeypatch)
         prefiller = Server.objects.create(
             base_url="http://p.example", role="prefiller", group_id="g1"
         )
@@ -201,38 +165,33 @@ class TestNormalDecodeDisconnect:
         )
         record = _record()
         scope = _scope()
+        svc, attempt, ledger = _make_svc(monkeypatch, prefiller=prefiller, record=record, context=_context(record), scope=scope)
 
         def cancelled_decode(*args, **kwargs):
             scope.disconnect_event.set()
             raise requests.exceptions.ConnectionError("watcher aborted socket")
 
+        monkeypatch.setattr(svc, "_do_prefill", lambda *a, **k: ({}, 11, 0))
         monkeypatch.setattr(svc, "_post_decode", cancelled_decode)
         monkeypatch.setattr(
             ServerRepository, "pick_least_tokens_decoder",
             classmethod(lambda cls, group, attempted: decoder),
         )
-        released = []
-        monkeypatch.setattr(
-            svc, "_release_decoder", lambda d, tokens: released.append((d, tokens))
-        )
 
-        result = svc._normal_decode(
-            "chat/completions", {}, b'{"messages":[]}', record, _context(record),
-            False, None, _RetryState(), prefiller, {"remote_engine_id": "e1"},
-            11, 0, "P: p", 12, scope,
-        )
-        assert result.response is not None
-        assert result.response.status_code == 499
+        result = svc.send(attempt, b'{"messages":[]}')
+        assert result.outcome is Outcome.CLIENT_CLOSED
+        settled = attempt.settle(result)
+        assert settled.response is not None
+        assert settled.response.status_code == 499
         assert record.task_status == "agent_disconnected"
-        assert released == [(decoder, 11)]
+        assert [d for d, _ in ledger.released_decoders] == [decoder]
         assert svc.circuit_breaker.failures == []
-        assert result.should_retry is False
+        assert plan_for(result, attempt.target) is None
 
 
 @pytest.mark.django_db
 class TestStreamDecodeDisconnect:
     def test_mid_stream_abort_classified_as_client_disconnected(self, monkeypatch):
-        svc = _make_svc(monkeypatch)
         prefiller = Server.objects.create(
             base_url="http://p.example", role="prefiller", group_id="g1"
         )
@@ -240,21 +199,24 @@ class TestStreamDecodeDisconnect:
             base_url="http://d.example", role="decoder", group_id="g1"
         )
         record = _record(stream=True)
-        scope = DisconnectScope()
+        scope = _scope()
+        svc, attempt, ledger = _make_svc(
+            monkeypatch, prefiller=prefiller, record=record, context=_context(record), scope=scope, stream=True
+        )
 
-        upstream = MagicMock()
-        upstream.status_code = 200
+        def fake_request(self_inner, method, url, **kwargs):
+            upstream = MagicMock()
+            upstream.status_code = 200
 
-        def iter_content(chunk_size=8192):
-            scope.disconnect_event.set()
-            raise requests.exceptions.ConnectionError("watcher aborted socket")
+            def iter_content(chunk_size=8192):
+                scope.disconnect_event.set()
+                raise requests.exceptions.ConnectionError("watcher aborted socket")
 
-        upstream.iter_content = iter_content
-
-        def fake_request(self, method, url, **kwargs):
+            upstream.iter_content = iter_content
             return upstream
 
         monkeypatch.setattr(CancellableUpstreamRequest, "request", fake_request)
+        monkeypatch.setattr(svc, "_do_prefill", lambda *a, **k: ({}, 11, 0))
         finished = {}
         monkeypatch.setattr(
             "router.services.proxy_pd_forward.proxy_response.finish_stream_client_disconnected",
@@ -266,19 +228,11 @@ class TestStreamDecodeDisconnect:
             ServerRepository, "pick_least_tokens_decoder",
             classmethod(lambda cls, group, attempted: decoder),
         )
-        releases = []
-        monkeypatch.setattr(
-            ServerRepository, "release_active_tokens", lambda d, n: releases.append(d)
-        )
 
-        response = svc._stream_decode(
-            _django_request(stream=True), "chat/completions", {}, b'{"messages":[]}',
-            record, _context(record), False, None, _RetryState(),
-            prefiller, {}, 11, 0, "P: p", scope,
-        )
-        assert list(response.streaming_content) == []
+        handoff = svc.open_stream(attempt, b'{"messages":[]}')
+        assert list(handoff.iterator) == []
         assert finished == {"status": 499, "task_status": "agent_disconnected"}
-        assert releases == [decoder]
+        assert [d for d, _ in ledger.released_decoders] == [decoder]
         assert svc.circuit_breaker.failures == []
         # The generator owned the scope and closed it when streaming ended.
         assert scope.stop_event.is_set()
@@ -287,6 +241,16 @@ class TestStreamDecodeDisconnect:
 @pytest.mark.django_db
 class TestSingleNodeStreamDisconnect:
     def test_mid_stream_abort_classified_as_client_disconnected(self, monkeypatch):
+        import time as time_module
+        from types import SimpleNamespace
+
+        from django.http import StreamingHttpResponse
+
+        from router.forwarding.attempt import Attempt
+        from router.forwarding.contexts import DispatchPolicy, RequestContext, RetryState, Target
+        from router.forwarding.transport import http
+        from router.forwarding.transport.exchange import OpenedStream
+        from router.forwarding.ledger import RepositoryServerLedger, RequestLedger
         from router.services import proxy_response
 
         service = ProxyService()
@@ -310,10 +274,21 @@ class TestSingleNodeStreamDisconnect:
             ),
         )
 
-        response = service._stream_success(
-            _django_request(stream=True), upstream, record, server, "m", 200, "OK",
-            "m.example", 1, context, False, None, scope,
+        # The single-node stream relay: Proxy hands the client the iterator
+        # produced by ``Attempt.handoff``; a transport error after the watcher
+        # cancelled is a client disconnect, not an upstream failure (#323).
+        target = Target.for_server(server)
+        ctx = RequestContext(
+            django_request=_django_request(stream=True), path="chat/completions", headers={}, user_agent=None,
+            ip=None, identity=None, ip_id=None, user_ip_id=0, is_vip_channel=False, is_identity_vip=False,
+            employee_no="", parsed=SimpleNamespace(stream=True, body=b"{}", data=None), model=None, record=record,
+            ledger=RequestLedger(record), server_ledger=RepositoryServerLedger(), selection=context, served_as_vip=False,
+            policy=DispatchPolicy.client(3), state=RetryState(), disconnect=scope,
+            timeouts=http.Timeouts.from_service(service), maybe_delay_opencode=lambda ua, status: None,
         )
+        attempt = Attempt(ctx, target, policy=0, servers=ctx.server_ledger)
+        handoff = attempt.handoff(OpenedStream(200, "OK", {}, upstream, request_start=time_module.monotonic()))
+        response = StreamingHttpResponse(handoff.iterator, status=200, content_type="text/event-stream")
         assert list(response.streaming_content) == []
         assert finished == {"status": 499, "task_status": "agent_disconnected"}
         assert scope.stop_event.is_set()

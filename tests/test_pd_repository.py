@@ -192,12 +192,12 @@ class TestDecoderCircuitRecovery:
         assert decoder.consecutive_failures == 0
 
     def test_normal_decode_records_success_on_decoder(self, monkeypatch):
-        # The actual fix lives here: on a terminal-success decode, PDForwardService
-        # must call record_success on the decoder (not just the prefiller). Before
-        # the fix this assertion failed because only _notify_chooser_response
-        # (prefiller) ran.
-        from router.services import proxy_pd_forward
-        from router.services.proxy_pd_forward import PDForwardService
+        # The actual fix lives here: on a terminal-success decode, the PD path
+        # must call record_success on the decoder (not just the prefiller).
+        # Before the fix this assertion failed because only the prefiller
+        # notification ran.
+        from router.forwarding.paths.pd_disaggregation import PdDisaggregation
+        from tests.pd_helpers import RecordingLedger, make_pd_attempt, silence_pd_side_effects
 
         prefiller = _server("http://p-rec", role="prefiller", group_id="g1")
         decoder = _server(
@@ -209,54 +209,35 @@ class TestDecoderCircuitRecovery:
             user_ip_id=1, ip_id=None, send_time=timezone.now(),
             model_id=1, task_status="processing",
         )
+        monkeypatch.setattr(
+            ServerRepository, "pick_least_tokens_decoder",
+            lambda group_id, attempted: decoder,
+        )
+        silence_pd_side_effects(monkeypatch)
 
-        fake_cb = type("CB", (), {"record_success": staticmethod(lambda s: None)})()
-        fake_proxy = type(
-            "P",
-            (),
-            {
-                "_build_url": staticmethod(lambda base, path, qs: f"{base}/{path}"),
-                "_notify_chooser_response": staticmethod(lambda s, ctx, code: None),
-                # PD defers the prefix-cache write to a response.close()
-                # callback; the stub returns the response unchanged.
-                "_attach_chooser_response_hook": staticmethod(lambda resp, s, ctx, code: resp),
-                "_after_finish": staticmethod(lambda vip, m: None),
-                "_decrement_workload": staticmethod(lambda s: None),
-                "circuit_breaker": fake_cb,
-                "normal_timeout": 5,
-            },
-        )()
-
-        svc = PDForwardService.__new__(PDForwardService)
-        svc.proxy = fake_proxy
-        svc.circuit_breaker = fake_cb
-
-        called = []
-
-        def fake_record_success(server):
-            called.append(server.id)
-
-        monkeypatch.setattr(fake_cb, "record_success", fake_record_success)
+        ledger = RecordingLedger()
+        svc, attempt = make_pd_attempt(
+            prefiller, record,
+            ServerSelectionContext(
+                request_id=1, ip_id=None, model_id=1, model_name="m",
+                path="chat/completions", method="POST", is_stream=False, body=b"{}",
+            ),
+            ledger=ledger,
+        )
+        monkeypatch.setattr(svc, "_do_prefill", lambda *a, **k: ({}, 1, 0))
 
         def fake_post_decode(d, url, h, b, disconnect_scope):
             fake_response = type("R", (), {"reason": "OK", "headers": {}})()
             content = b'{"choices":[{"message":{"content":"x"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}'
             return fake_response, content, 200
 
-        monkeypatch.setattr(PDForwardService, "_post_decode", staticmethod(fake_post_decode))
+        monkeypatch.setattr(PdDisaggregation, "_post_decode", staticmethod(fake_post_decode))
 
-        result = svc._normal_decode(
-            "chat/completions", {}, b'{"messages":[]}', record,
-            ServerSelectionContext(
-                request_id=1, ip_id=None, model_id=1, model_name="m",
-                path="chat/completions", method="POST", is_stream=False, body=b"{}",
-            ),
-            False, None,
-            _RetryState(), prefiller, {}, 1, 0, "P: x", None, DisconnectScope(),
-        )
-
-        assert result.response is not None  # terminal success, not a retry
-        assert decoder.id in called  # decoder success recorded
+        result = svc.send(attempt, b'{"messages":[]}')
+        settled = attempt.settle(result)
+        assert settled.response is not None  # terminal success, not a retry
+        assert decoder.id in [s.id for s in ledger.successes]  # decoder success recorded
+        assert prefiller.id in [s.id for s in ledger.successes]
 
 
 def _record(target_pod_ip=None, task_status="prefilling", prefix_cache=0.0, model_id=1):

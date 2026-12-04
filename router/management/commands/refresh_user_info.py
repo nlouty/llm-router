@@ -1,6 +1,6 @@
 from django.core.management.base import BaseCommand
 from django.utils import timezone
-from router.services.cmdb import CMDBService
+from router.admission.cmdb import CMDBService
 from router.repositories.ips import IPRepository
 from router.repositories.user_ips import UserIPRepository
 from router.config import APP_CONFIG

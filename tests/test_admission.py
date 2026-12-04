@@ -4,8 +4,8 @@ import pytest
 from django.utils import timezone
 
 from router.models import Department, UserIP, Whitelist
-from router.services.admission import AdmissionService
-from router.services.identity import RequestIdentity
+from router.admission.checks import AdmissionService
+from router.admission.identity import RequestIdentity
 
 
 def _identity(

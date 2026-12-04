@@ -137,7 +137,7 @@ def _reset_request_log_buffers():
     # Buffered per-request log events (request_logger) must not leak from one
     # test into the next test's log_path assertions.
     yield
-    from router.services import request_logger
+    from router.observability import request_log as request_logger
 
     request_logger.clear_request_log_buffers()
 

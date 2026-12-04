@@ -1,0 +1,358 @@
+"""Contract tests for the shared forwarding layer (design doc §6.1–6.2).
+
+These run against fakes only: a fake upstream iterator for the SSE relay, a
+fake ``send`` for the exchange, and a recording ``StreamCallbacks``. They pin
+the lifecycle every path will inherit when it switches to the shared layer.
+"""
+from __future__ import annotations
+
+import requests
+import pytest
+
+from router.forwarding.transport import http, relay
+from router.forwarding.domain import outcomes
+from router.forwarding.contracts import Outcome, RetryHint, RetryPolicy
+from router.forwarding.transport.exchange import EagerResult, Exchange, OpenedStream
+
+
+# --------------------------------------------------------------------------
+# helpers
+# --------------------------------------------------------------------------
+
+class _FakeUpstream:
+    def __init__(self, chunks=None, error=None, status_code=200, reason="OK", content=b""):
+        self._chunks = list(chunks or [])
+        self._error = error
+        self.status_code = status_code
+        self.reason = reason
+        self.headers = {"x-upstream": "1"}
+        self.content = content
+        self.closed = False
+
+    def iter_content(self, chunk_size=8192):
+        for chunk in self._chunks:
+            yield chunk
+        if self._error is not None:
+            raise self._error
+
+    def close(self):
+        self.closed = True
+
+
+class _Recorder:
+    """Implements relay.StreamCallbacks and records the call order."""
+
+    def __init__(self):
+        self.calls: list[str] = []
+
+    def on_first_chunk(self): self.calls.append("first_chunk")
+    def on_success(self, chunks): self.calls.append("success")
+    def on_total_timeout(self): self.calls.append("total_timeout")
+    def finish_total_timeout(self): self.calls.append("finish_total_timeout")
+    def on_client_closed(self): self.calls.append("client_closed")
+    def on_read_timeout(self): self.calls.append("read_timeout")
+    def finish_read_timeout(self): self.calls.append("finish_read_timeout")
+    def on_request_exception(self): self.calls.append("request_exception")
+    def finish_request_exception(self): self.calls.append("finish_request_exception")
+    def on_unhandled(self, exc): self.calls.append("unhandled")
+    def on_release(self): self.calls.append("release")
+    def on_stream_done(self): self.calls.append("stream_done")
+
+
+def _run_relay(upstream, *, client_gone=lambda: False, scope_gone=lambda: False, tap=None):
+    rec = _Recorder()
+    gen = relay.relay_sse(
+        upstream,
+        request_start=relay.time.monotonic(),
+        total_timeout=3600,
+        client_disconnected=client_gone,
+        scope_disconnected=scope_gone,
+        callbacks=rec,
+        tap=tap,
+    )
+    frames = list(gen)  # exhausts the generator; the return value is lost here
+    return frames, rec
+
+
+def _run_relay_result(upstream, **kw):
+    rec = _Recorder()
+    frames = []
+
+    def drained():
+        result = yield from relay.relay_sse(
+            upstream,
+            request_start=relay.time.monotonic(),
+            total_timeout=kw.get("total_timeout", 3600),
+            client_disconnected=kw.get("client_gone", lambda: False),
+            scope_disconnected=kw.get("scope_gone", lambda: False),
+            callbacks=rec,
+            tap=kw.get("tap"),
+        )
+        return result
+
+    gen = drained()
+    try:
+        while True:
+            frames.append(next(gen))
+    except StopIteration as stop:
+        return frames, rec, stop.value
+
+
+class _Tap:
+    def __init__(self, abort_on=None):
+        self.aborted = False
+        self._abort_on = abort_on
+
+    def on_chunk(self, chunk):
+        if chunk == self._abort_on:
+            self.aborted = True
+            return None
+        return chunk + b"!"
+
+
+# --------------------------------------------------------------------------
+# http
+# --------------------------------------------------------------------------
+
+def test_build_url_appends_path_and_query():
+    assert http.build_url("http://h:1/v1/", "chat/completions", "") == "http://h:1/v1/chat/completions"
+    assert http.build_url("http://h:1", "models", "a=1") == "http://h:1/models?a=1"
+    assert http.build_url("http://h:1/v1?b=2", "models", "a=1") == "http://h:1/v1?b=2/models&a=1"
+
+
+def test_deadline_timeout_clamps_to_remaining_budget(monkeypatch):
+    base = (5.0, 3660.0)
+    assert http.deadline_timeout(base, None) == base
+    monkeypatch.setattr(http.time, "monotonic", lambda: 100.0)
+    assert http.deadline_timeout(base, 110.0) == (5.0, 10.0)
+    assert http.deadline_timeout(base, 102.0) == (2.0, 2.0)
+    assert http.deadline_timeout(base, 100.0) == (0.001, 0.001)
+    # prefill has no read timeout: only the connect side is clamped
+    assert http.deadline_timeout((5.0, None), 103.0) == (3.0, 3.0)
+
+
+def test_is_connection_failure_only_for_connection_errors():
+    assert http.is_connection_failure(requests.exceptions.ConnectionError("refused"))
+    assert http.is_connection_failure(requests.exceptions.ConnectTimeout("slow"))
+    assert not http.is_connection_failure(requests.exceptions.ReadTimeout("slow"))
+    assert not http.is_connection_failure(requests.exceptions.Timeout("x"))
+
+
+# --------------------------------------------------------------------------
+# outcomes
+# --------------------------------------------------------------------------
+
+def test_plan_eager_success_and_terminal_failures():
+    class T:  # minimal target
+        retry = RetryPolicy.CONNECT_ONLY
+        context_window = None
+    assert outcomes.plan_eager(outcomes.EagerFacts(Outcome.SUCCEEDED), policy=7, target=T()) == (Outcome.SUCCEEDED, None, None, None)
+    assert outcomes.plan_eager(outcomes.EagerFacts(Outcome.READ_TIMEOUT), policy=7, target=T()) == (Outcome.READ_TIMEOUT, None, None, None)
+    assert outcomes.plan_eager(outcomes.EagerFacts(Outcome.UPSTREAM_ABORTED), policy=7, target=T()) == (Outcome.UPSTREAM_ABORTED, None, None, None)
+
+
+def test_plan_eager_connect_failure_retries_unless_never_or_policy_off():
+    class T:
+        retry = RetryPolicy.CONNECT_ONLY
+        context_window = None
+    class Never:
+        retry = RetryPolicy.NEVER
+        context_window = None
+    facts = outcomes.EagerFacts(Outcome.CONNECT_FAILED)
+    assert outcomes.plan_eager(facts, policy=outcomes.FailurePolicy.RETRY_ON_CONNECT, target=T())[1].hint is RetryHint.NEXT_SERVER
+    assert outcomes.plan_eager(facts, policy=outcomes.FailurePolicy.RETRY_ON_CONNECT, target=Never())[1] is None
+    assert outcomes.plan_eager(facts, policy=outcomes.FailurePolicy.NEVER_RETRY, target=T())[1] is None
+
+
+def test_plan_eager_rejected_captures_upstream_error_and_detects_overflow():
+    class T:
+        retry = RetryPolicy.CONNECT_ONLY
+        context_window = 32768
+
+    overflow = outcomes.EagerFacts(Outcome.UPSTREAM_REJECTED, 400, "Bad Request", b'{"error":{"message":"exceeds context 32768"}}', {"a": "b"})
+    outcome, retry, err, reason = outcomes.plan_eager(overflow, policy=outcomes.FailurePolicy.OVERFLOW_TO_DISPATCH, target=T())
+    assert outcome is Outcome.UPSTREAM_REJECTED
+    assert retry == outcomes.RetryPlan(RetryHint.CONTEXT_OVERFLOW, 32768)
+    assert err.status_code == 400 and err.content.startswith(b"{") and err.headers == {"a": "b"}
+    assert reason == "exceeds context 32768"
+
+    server_error = outcomes.EagerFacts(Outcome.UPSTREAM_REJECTED, 503, "Service Unavailable", b"busy")
+    outcome, retry, err, reason = outcomes.plan_eager(server_error, policy=7, target=T())
+    assert retry is None and err.status_code == 503 and reason == "busy"
+
+
+def test_extract_fail_reason_shapes():
+    assert outcomes.extract_fail_reason(b"", "") == "no detailed reason from server"
+    assert outcomes.extract_fail_reason(b'{"error":{"message":"m","type":"t"}}', "") == "t: m"
+    assert outcomes.extract_fail_reason(b'{"detail":"d"}', "") == "d"
+    assert outcomes.extract_fail_reason(b"plain text", "") == "plain text"
+
+
+# --------------------------------------------------------------------------
+# exchange
+# --------------------------------------------------------------------------
+
+class _Req:
+    method = "POST"
+    META = {"QUERY_STRING": ""}
+
+
+class _Target:
+    base_url = "http://up.example/v1"
+    server = None
+
+
+def test_exchange_eager_success_passes_leg_timeout_to_send():
+    calls = []
+
+    def send(req, server, url, headers, body, is_stream, client, timeout):
+        calls.append((url, body, is_stream, timeout))
+        return _FakeUpstream(content=b'{"ok":1}', status_code=200)
+
+    ex = Exchange(django_request=_Req(), path="chat/completions", headers={}, target=_Target(), send=send, client=None)
+    result = ex.eager(b"{}", timeout=(5, 10))
+    assert result.ok and result.content == b'{"ok":1}' and result.headers == {"x-upstream": "1"}
+    assert calls == [("http://up.example/v1/chat/completions", b"{}", False, (5, 10))]
+    # the query string comes from the request unless overridden
+    _Req.META = {"QUERY_STRING": "q=1"}
+    try:
+        ex.eager(b"{}", timeout=(5, 10), query="override=1")
+        assert calls[-1][0].endswith("?override=1")
+        ex.eager(b"{}", timeout=(5, 10))
+        assert calls[-1][0].endswith("?q=1")
+    finally:
+        _Req.META = {"QUERY_STRING": ""}
+
+
+def test_exchange_eager_rejected_and_transport_errors():
+    ex = Exchange(django_request=_Req(), path="chat/completions", headers={}, target=_Target(),
+                  send=lambda *a: _FakeUpstream(content=b"boom", status_code=500, reason="Internal Server Error"), client=None)
+    rejected = ex.eager(b"{}", timeout=(5, 5))
+    assert rejected.outcome is Outcome.UPSTREAM_REJECTED and rejected.status_code == 500 and rejected.content == b"boom"
+
+    def refused(*a):
+        raise requests.exceptions.ConnectionError("refused")
+    ex.send = refused
+    assert ex.eager(b"{}", timeout=(5, 5)).outcome is Outcome.CONNECT_FAILED
+
+    def slow(*a):
+        raise requests.exceptions.ReadTimeout("slow")
+    ex.send = slow
+    assert ex.eager(b"{}", timeout=(5, 5)).outcome is Outcome.READ_TIMEOUT
+
+    def broken(*a):
+        raise requests.exceptions.ChunkedEncodingError("broken")
+    ex.send = broken
+    assert ex.eager(b"{}", timeout=(5, 5)).outcome is Outcome.UPSTREAM_ABORTED
+
+
+def test_exchange_open_stream_drains_rejection_and_opens_success():
+    upstream = _FakeUpstream(chunks=[b"data: a\n\n"], status_code=200)
+    ex = Exchange(django_request=_Req(), path="chat/completions", headers={}, target=_Target(),
+                  send=lambda *a: upstream, client=None)
+    opened = ex.open_stream(b"{}", timeout=(30, 3660))
+    assert isinstance(opened, OpenedStream) and opened.status_code == 200 and opened.upstream is upstream
+
+    bad = _FakeUpstream(content=b'{"error":"x"}', status_code=400, reason="Bad Request")
+    ex.send = lambda *a: bad
+    rejected = ex.open_stream(b"{}", timeout=(30, 3660))
+    assert isinstance(rejected, EagerResult) and rejected.outcome is Outcome.UPSTREAM_REJECTED
+    assert rejected.content == b'{"error":"x"}' and bad.closed is True
+
+
+# --------------------------------------------------------------------------
+# relay
+# --------------------------------------------------------------------------
+
+def test_relay_completed_yields_chunks_in_order_and_runs_lifecycle():
+    upstream = _FakeUpstream(chunks=[b"a", b"b", b""])
+    frames, rec, result = _run_relay_result(upstream)
+    assert frames == [b"a", b"b"]
+    assert result.outcome is relay.RelayOutcome.COMPLETED and result.chunks == [b"a", b"b"]
+    assert rec.calls == ["first_chunk", "success", "release", "stream_done"]
+    assert upstream.closed is True
+
+
+def test_relay_client_disconnect_mid_stream_finishes_499_without_frames():
+    upstream = _FakeUpstream(chunks=[b"a", b"b"])
+    frames, rec, result = _run_relay_result(upstream, client_gone=lambda: True)
+    assert frames == [] and result.outcome is relay.RelayOutcome.CLIENT_CLOSED
+    assert rec.calls == ["client_closed", "release", "stream_done"]
+    assert upstream.closed is True
+
+
+def test_relay_read_timeout_emits_timeout_frame_then_finishes():
+    upstream = _FakeUpstream(chunks=[b"a"], error=requests.exceptions.ReadTimeout("slow"))
+    frames, rec, result = _run_relay_result(upstream)
+    assert frames[0] == b"a"                           # the chunk delivered before the timeout
+    assert frames[-1].startswith(b"data: ") and b"gateway_timeout_error" in frames[-1]
+    assert result.outcome is relay.RelayOutcome.READ_TIMEOUT
+    assert rec.calls == ["first_chunk", "read_timeout", "finish_read_timeout", "release", "stream_done"]
+
+
+def test_relay_read_timeout_after_watcher_cancel_is_client_closed():
+    upstream = _FakeUpstream(chunks=[b"a"], error=requests.exceptions.ReadTimeout("cancelled"))
+    frames, rec, result = _run_relay_result(upstream, scope_gone=lambda: True)
+    assert frames == [b"a"] and result.outcome is relay.RelayOutcome.CLIENT_CLOSED   # no terminal frame for a gone client
+    assert "client_closed" in rec.calls and "read_timeout" not in rec.calls
+
+
+def test_relay_request_exception_emits_502_frame():
+    upstream = _FakeUpstream(chunks=[b"a"], error=requests.exceptions.ChunkedEncodingError("broken"))
+    frames, rec, result = _run_relay_result(upstream)
+    assert b'"server_error"' in frames[-1]
+    assert result.outcome is relay.RelayOutcome.REQUEST_EXCEPTION
+    assert rec.calls == ["first_chunk", "request_exception", "finish_request_exception", "release", "stream_done"]
+
+
+def test_relay_total_timeout(monkeypatch):
+    clock = {"t": 100.0}
+    monkeypatch.setattr(relay.time, "monotonic", lambda: clock["t"])
+    upstream = _FakeUpstream(chunks=[b"a", b"b"])
+    frames = []
+    rec = _Recorder()
+
+    def gen():
+        result = yield from relay.relay_sse(
+            upstream, request_start=100.0, total_timeout=10.0,
+            client_disconnected=lambda: False, scope_disconnected=lambda: False, callbacks=rec,
+        )
+        return result
+
+    g = gen()
+    assert next(g) == b"a"
+    clock["t"] = 200.0  # past the deadline before the next chunk
+    frames.append(next(g))
+    with pytest.raises(StopIteration) as stop:
+        next(g)
+    assert b"gateway_timeout_error" in frames[0]
+    assert stop.value.value.outcome is relay.RelayOutcome.TOTAL_TIMEOUT
+    assert rec.calls == ["first_chunk", "total_timeout", "finish_total_timeout", "release", "stream_done"]
+
+
+def test_relay_unhandled_exception_emits_502_and_reports():
+    upstream = _FakeUpstream(chunks=[b"a"], error=ValueError("bug"))
+    frames, rec, result = _run_relay_result(upstream)
+    assert b'"server_error"' in frames[-1]
+    assert result.outcome is relay.RelayOutcome.UNHANDLED
+    assert rec.calls == ["first_chunk", "unhandled", "release", "stream_done"]
+
+
+def test_relay_tap_rewrites_and_abort_returns_tapped_without_finish():
+    tap = _Tap(abort_on=b"stop")
+    upstream = _FakeUpstream(chunks=[b"a", b"stop", b"c"])
+    frames, rec, result = _run_relay_result(upstream, tap=tap)
+    assert frames == [b"a!"]              # rewritten; the aborting chunk is swallowed; nothing after it
+    assert result.outcome is relay.RelayOutcome.TAPPED
+    assert tap.aborted is True
+    assert rec.calls == ["first_chunk", "release", "stream_done"]   # no success/finish
+
+
+def test_disconnect_scope_hand_off_flag_and_idempotent_close():
+    scope = relay.DisconnectScope()
+    assert scope.handed_off is False
+    scope.hand_off()
+    assert scope.handed_off is True
+    scope.close()
+    scope.close()
+    assert scope.upstream_client is not None

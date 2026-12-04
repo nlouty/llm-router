@@ -1,7 +1,7 @@
 import pytest
 from router.models import Server, Model
 from router.repositories.servers import ServerRepository
-from router.services.parser import RequestParser
+from router.admission.parser import RequestParser
 
 
 @pytest.mark.django_db

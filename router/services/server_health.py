@@ -7,7 +7,7 @@ import requests
 from router.config import APP_CONFIG
 from router.models import Server
 from router.repositories.servers import ServerRepository
-from router.services.circuit_breaker import CircuitBreakerService
+from router.breaker import CircuitBreakerService
 from router.utils.headers import build_upstream_headers
 
 

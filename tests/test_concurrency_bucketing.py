@@ -8,7 +8,7 @@ from django.utils import timezone
 
 from router.config import APP_CONFIG
 from router.models import Ips, Model, RequestRecord, Server
-from router.services.admission import AdmissionService
+from router.admission.checks import AdmissionService
 
 
 @pytest.fixture(autouse=True)
@@ -18,7 +18,7 @@ def _fixed_business_hours(monkeypatch):
     Keeps per-test limits equal to the configured concurrent_limit.
     """
     monkeypatch.setattr(
-        "router.services.admission.timezone.localtime",
+        "router.admission.checks.timezone.localtime",
         lambda: datetime(2026, 6, 1, 12, 0, 0),  # Monday 12:00 -> no boost
     )
 

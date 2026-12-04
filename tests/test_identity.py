@@ -8,9 +8,9 @@ from django.utils import timezone
 
 from router.config import APP_CONFIG
 from router.models import Department, Ips, Model, RequestRecord, Server, UserIP, Whitelist
-from router.services.admission import AdmissionResult
-from router.services.cmdb import CMDBService
-from router.services.identity import IdentityService, RequestIdentity
+from router.admission.checks import AdmissionResult
+from router.admission.cmdb import CMDBService
+from router.admission.identity import IdentityService, RequestIdentity
 
 
 def _strict_missing_user_info(monkeypatch):
@@ -279,7 +279,7 @@ def _force_permission_denied(monkeypatch):
         return AdmissionResult(False, 403, "permission_denied", "Access denied, you do not have permission")
 
     monkeypatch.setattr(
-        "router.services.admission.AdmissionService.check_permission",
+        "router.admission.checks.AdmissionService.check_permission",
         fake_check_permission,
     )
     return calls

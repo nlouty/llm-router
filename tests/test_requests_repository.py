@@ -52,21 +52,6 @@ def test_record_attempt_clears_last_match_when_no_match():
     assert record.last_match is None
 
 
-def test_create_llm_choosing_uses_internal_ip_and_processing_status():
-    record = RequestRepository.create_llm_choosing(
-        model_id=7,
-        target_pod_ip="http://router.example",
-    )
-
-    assert record.ip_id == LLM_CHOOSING_IP_ID
-    assert record.user_agent == LLM_CHOOSING_USER_AGENT
-    assert record.model_id == 7
-    assert record.target_pod_ip == "http://router.example"
-    assert record.attempt_count == 1
-    assert record.task_status == "processing"
-    assert record.is_stream is False
-
-
 def test_record_model_choosing_latency_persists_milliseconds():
     record = RequestRepository.create_processing(
         ip_id=1,

@@ -1,4 +1,4 @@
-from router.services.opencode import OpencodeVersionService
+from router.admission.opencode import OpencodeVersionService
 
 
 def test_opencode_blocks_old_versions():

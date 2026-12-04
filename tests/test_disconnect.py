@@ -2,7 +2,7 @@ import socket
 import threading
 import time
 
-from router.services import disconnect as disconnect_module
+from router.forwarding.transport import relay as disconnect_module
 from router.services.disconnect import ClientDisconnectTracker, DisconnectWatcher
 
 

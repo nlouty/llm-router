@@ -1,6 +1,6 @@
 import json
 
-from router.services.parser import RequestParser
+from router.admission.parser import RequestParser
 
 
 def test_parser_injects_stream_options_and_default_max_tokens():

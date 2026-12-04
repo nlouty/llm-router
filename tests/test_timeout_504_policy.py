@@ -18,7 +18,7 @@ import requests
 
 from router.models import Model, RequestRecord, Server
 from router.repositories.requests import LLM_CHOOSING_IP_ID
-from router.services import request_logger
+from router.observability import request_log as request_logger
 from router.services.proxy import ProxyService
 
 

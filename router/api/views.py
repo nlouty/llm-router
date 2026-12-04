@@ -31,8 +31,8 @@ from router.repositories.models import ModelRepository
 from router.repositories.requests import RequestRepository
 from router.repositories.user_ips import UserIPRepository
 from router.repositories.whitelist import WhitelistRepository
-from router.services.admission import AdmissionService
-from router.services.cmdb import CMDBService
+from router.admission.checks import AdmissionService
+from router.admission.cmdb import CMDBService
 from router.utils.encryption import get_cipher
 
 DOWNLOAD_FILE_PATH = Path("/home/AI_Assistant/AI_Assistant.exe")

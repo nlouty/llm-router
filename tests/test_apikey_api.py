@@ -10,7 +10,7 @@ from router.config import APP_CONFIG
 from router.models import Department, UserIP, Whitelist
 from router.repositories.user_ips import UserIPRepository
 from router.repositories.whitelist import WhitelistRepository
-from router.services.cmdb import CMDBService
+from router.admission.cmdb import CMDBService
 
 
 def _allowed_department() -> Department:
