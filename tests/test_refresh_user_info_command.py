@@ -77,7 +77,7 @@ def test_refresh_user_info_reports_unimplemented_adapter(monkeypatch):
 
     output = out.getvalue()
     assert "does not implement 'fetch_user_data(ip) -> dict'" in output
-    assert "Implement it in 'router/services/cmdb.py'" in output
+    assert "Implement it in 'router/admission/cmdb.py'" in output
 
     from router.models import UserIP
     assert UserIP.objects.filter(ip_id__gt=0).count() == 0
@@ -159,7 +159,7 @@ def test_refresh_user_info_apikey_reports_unimplemented(monkeypatch):
 
     output = out.getvalue()
     assert "does not implement 'fetch_user_data_by_employee_no(employee_no) -> dict'" in output
-    assert "Implement it in 'router/services/cmdb.py'" in output
+    assert "Implement it in 'router/admission/cmdb.py'" in output
 
 @pytest.mark.django_db
 def test_refresh_user_info_apikey_flag_skips_ip_pass(monkeypatch):

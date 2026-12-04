@@ -25,7 +25,7 @@ from router.admission import (  # noqa: F401  (historical helper names kept impo
 from router.repositories.whitelist import UNSET, WhitelistRepository
 from router.admission.cmdb import CMDBService  # noqa: F401  (tests patch ``router.views.CMDBService``)
 from router.admission.identity import IdentityService  # noqa: F401  (tests patch ``router.views.IdentityService``)
-from router.services.proxy import ProxyService
+from router.forwarding.facade import ProxyService
 from router.utils.errors import error_response
 
 logger = logging.getLogger(__name__)

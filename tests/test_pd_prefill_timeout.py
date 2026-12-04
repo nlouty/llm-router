@@ -11,10 +11,9 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
-from router.services.cancellable_upstream import CancellableUpstreamRequest
-from router.services.disconnect import DisconnectScope
-from router.services.proxy import ProxyService
-from router.services.proxy_pd_forward import PDForwardService
+from router.forwarding.transport.cancellable import CancellableUpstreamRequest
+from router.forwarding.transport.relay import DisconnectScope
+from router.forwarding.paths.pd_disaggregation import PdDisaggregation
 
 
 def _prefill_response():
@@ -44,9 +43,7 @@ def test_prefill_read_timeout_is_unbounded(monkeypatch):
 
     monkeypatch.setattr(CancellableUpstreamRequest, "request", fake_request)
 
-    proxy = MagicMock()
-    proxy._deadline_timeout = ProxyService._deadline_timeout
-    service = PDForwardService(proxy)
+    service = PdDisaggregation()
 
     assert service.prefill_timeout[1] is None
 

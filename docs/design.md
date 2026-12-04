@@ -67,7 +67,7 @@ router/
 │   ├── contracts.py                 frozen dataclasses shared by every layer (see §5)
 │   ├── domain/                      pure rules, no I/O
 │   │   ├── outcomes.py              Outcome classification · RetryPlan planning · failure-policy flags · context-overflow detection
-│   │   ├── body.py                  request-body codec (token-limit field rule, model rewrite, PD bodies, log redaction)
+│   │   ├── body.py                  request-body codec (token-limit field rule, model rewrite, PD bodies, non-UTF-8 body note)
 │   │   └── usage.py                 usage extraction (JSON / SSE), fake-success rule, cached_tokens rewriting
 │   ├── transport/                   I/O adapters
 │   │   ├── http.py                  URL building · Timeouts · deadline clamping · the single upstream send
@@ -81,6 +81,7 @@ router/
 │   ├── rewrite.py                   auto-routing entrance, body synchronisation, tokenizer count, external hook-2
 │   ├── proxy.py                     Proxy: general beginning → branch by Target.kind → general ending
 │   ├── attempt.py                   Attempt (per-attempt bookkeeping + completion) · AttemptStreamCallbacks
+│   ├── facade.py                    ProxyService: the kernel's public facade (composition root + entry points + test seams)
 │   └── paths/
 │       ├── pd_mix.py                single-node path
 │       ├── pd_disaggregation.py     prefill → decoder → decode, with the KV-transfer recompute loop
@@ -91,10 +92,9 @@ router/
 │   ├── least_connection.py · prefix_cache_preble.py · auto.py
 │   └── probe.py                     RoutingProbe Protocol · ProbeResponse
 │
-├── observability/                   request-id contextvars · per-request log files · logging handlers
-├── breaker.py                       circuit-breaker policy for servers
+├── governance/                      server-pool runtime state: health.py (health probe) · vip.py (VIP pool) · breaker.py (circuit-breaker policy)
+├── observability/                   request-id contextvars · per-request log files · logging handlers · events.py (event-log helpers) · redact.py (log redaction)
 ├── load.py                          effective_weight (capacity normalisation)
-├── services/                        ProxyService (the kernel's public facade) + proxy_response / proxy_logging helpers + re-export shims
 ├── repositories/                    persistence only (servers, requests, external, models, user_ips, ips, whitelist, departments, …)
 ├── utils/                           pure helpers (headers, target-string codec, token estimate, session id, encryption)
 ├── api/ · management/               management & statistics API, management commands
@@ -107,14 +107,16 @@ Dependencies point downwards; a module never imports from a layer above it.
 
 | Layer | May import | Never imports |
 |---|---|---|
-| `views.py` | `admission`, `services.proxy` (facade) | ORM, kernel internals |
-| `admission/` | `repositories`, `observability`, `utils`, `config`, `models`, `forwarding.contracts`, `forwarding.ledger` (record creation), `forwarding.contexts` (`AdmittedRequest`, `Target`), `route_algorithm.auto` (forced-session predicate) | `api`, `services` (except logging helpers), forwarding kernel (`dispatch` / `proxy` / `attempt` / `paths`) |
+| `views.py` | `admission`, `forwarding.facade` | ORM, kernel internals |
+| `admission/` | `repositories`, `observability`, `utils`, `config`, `models`, `forwarding.contracts`, `forwarding.ledger` (record creation), `forwarding.contexts` (`AdmittedRequest`, `Target`), `route_algorithm.auto` (forced-session predicate) | `api`, `services` (retired; must not come back), forwarding kernel (`dispatch` / `proxy` / `attempt` / `paths` / `facade`) |
 | `forwarding/domain/` | `forwarding.contracts`, its own modules | anything else in `router`, Django |
 | `forwarding/transport/` | `contracts`, `domain`, `config`, `utils` | `repositories`, `ledger`, kernel modules, `services`, `admission` |
-| `forwarding/ledger.py` | `contracts`, `domain`, `repositories`, `breaker`, `models` | `transport`, kernel modules, `services` |
+| `forwarding/ledger.py` | `contracts`, `domain`, `repositories`, `governance.breaker`, `models` | `transport`, kernel modules, `services` |
 | kernel (`contexts`, `dispatch`, `proxy`, `attempt`, `rewrite`, `paths`) | everything above | `repositories` (only through `ledger`), `api` |
 | `route_algorithm/` (for forwarding) | `forwarding.contracts`, `forwarding.domain` | `transport`, `ledger`, kernel |
-| `repositories/`, `observability/`, `utils/`, `breaker.py`, `load.py` | — | `services`, `api`, `admission`, forwarding |
+| `repositories/`, `observability/`, `utils/`, `load.py` | — | `services`, `api`, `admission`, `governance`, forwarding |
+| `governance/` | `config`, `models`, `repositories`, `observability`, `route_algorithm`, `utils` | `services`, `api`, `admission`, forwarding (except `contracts`) |
+| `api/` | `admission.checks` / `admission.cmdb`, `repositories`, `models`, `governance`, `reporting`, `utils`, `observability`, `config` (`api/urls.py` may also reference `views`) | forwarding, `route_algorithm`, `services` |
 
 These rules are asserted by `tests/test_architecture.py`.
 
@@ -327,6 +329,8 @@ class RequestLedger:                          # every write to the requests row
     create_processing(...) · set_route(...) · set_router_result(...) · set_vip(...) · set_estimate_tokens(...)
     record_attempt(...) · record_choosing_latency_once() · set_phase(...) · record_ttft(...) · record_prefill(...)
     record_decode_latency(...) · set_final_prefix_cache(...) · finish(...) · finish_success(...)
+    finish_no_candidates(...) · finish_upstream_error(...) · finish_retry_failure(...) · finish_client_closed()
+    finish_stream_success(...) · finish_stream_total_timeout(...) · finish_stream_client_disconnected(...)   # the single terminal-write gate
 ```
 
 ### 5.8 RoutingProbe
@@ -336,7 +340,7 @@ class RoutingProbe(Protocol):
     def ask(self, ctx, routing_model, payload: dict, *, timeout: float | None = None) -> ProbeResponse
 ```
 
-### 5.9 ProxyService — the public facade (`services/proxy.py`)
+### 5.9 ProxyService — the public facade (`forwarding/facade.py`)
 
 ```python
 ProxyService().forward(django_request, path, parsed, ip_id, model, user_agent, ...)   # historical entry: creates the record, then forward_admitted
@@ -345,7 +349,7 @@ ProxyService().forward_internal(body, model) -> HttpResponse                    
 ProxyService().ask(ctx, routing_model, payload, timeout=None) -> ProbeResponse      # RoutingProbe implementation
 ```
 
-It also owns the configuration attributes the kernel reads (`timeouts`, `max_attempts_per_request`, `context_overflow_output_fallbacks`, `opencode_failure_delay`, `llm_choosing_timeout`), candidate/VIP selection on behalf of Dispatch, and the `_perform_request` send seam used by the single-node path.
+It also owns the configuration attributes the kernel reads (`timeouts`, `opencode_failure_delay`, `llm_choosing_timeout`; `max_attempts_per_request` and `context_overflow_output_fallbacks` live on Dispatch and `tokenizer_enabled` on Rewrite, exposed by the facade as properties), and the `_perform_request` send seam used by the single-node path. Candidate-pool / VIP-pool selection, the no-candidates response and VIP scale-down (`after_finish`) belong to Dispatch; the post-selection tokenizer count belongs to Rewrite.
 
 ---
 
@@ -404,7 +408,7 @@ Per-employee provider routes; breaker columns are updated for the whole `base_ur
 
 ### 7.3 Handlers
 
-`apps.ready()` calls `install_request_log_handlers()`, which attaches the request-file handler (filtered on "a request id is in context") and an ERROR console handler to the loggers that emit request-scoped diagnostics (`admission.gate`, `forwarding.paths.pd_disaggregation`, `route_algorithm.prefix_cache_preble`, `services.proxy`). Importing a module never mutates the logging hierarchy.
+`apps.ready()` calls `install_request_log_handlers()`, which attaches the request-file handler (filtered on "a request id is in context") and an ERROR console handler to the loggers that emit request-scoped diagnostics (`admission.gate`, `forwarding.paths.pd_disaggregation`, `route_algorithm.prefix_cache_preble`, `forwarding.facade`). Importing a module never mutates the logging hierarchy.
 
 ### 7.4 Event vocabulary
 

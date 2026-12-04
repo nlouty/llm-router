@@ -54,7 +54,7 @@ class TestAPITimingMiddleware:
             return upstream
 
         monkeypatch.setattr(
-            "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+            "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
             fake_request,
         )
 

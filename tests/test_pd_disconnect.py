@@ -18,11 +18,12 @@ from django.utils import timezone
 from router.models import RequestRecord, Server
 from router.repositories.servers import ServerRepository
 from router.route_algorithm.base import ServerSelectionContext
-from router.services.cancellable_upstream import CancellableUpstreamRequest
-from router.services.disconnect import ClientDisconnectTracker, DisconnectScope
+from router.forwarding.transport.cancellable import CancellableUpstreamRequest
+from router.forwarding.transport.relay import ClientDisconnectTracker, DisconnectScope
 from router.forwarding.paths.pd_disaggregation import PdDisaggregation
 from router.forwarding.contracts import Outcome
-from router.services.proxy import ProxyService
+from router.forwarding.ledger import RequestLedger
+from router.forwarding.facade import ProxyService
 from tests.pd_helpers import RecordingLedger, make_pd_attempt, plan_for, silence_pd_side_effects
 
 
@@ -219,8 +220,8 @@ class TestStreamDecodeDisconnect:
         monkeypatch.setattr(svc, "_do_prefill", lambda *a, **k: ({}, 11, 0))
         finished = {}
         monkeypatch.setattr(
-            "router.services.proxy_pd_forward.proxy_response.finish_stream_client_disconnected",
-            lambda rec, target, attempts: finished.update(
+            RequestLedger, "finish_stream_client_disconnected",
+            lambda self, target, attempts: finished.update(
                 status=499, task_status="agent_disconnected"
             ),
         )
@@ -250,8 +251,7 @@ class TestSingleNodeStreamDisconnect:
         from router.forwarding.contexts import DispatchPolicy, RequestContext, RetryState, Target
         from router.forwarding.transport import http
         from router.forwarding.transport.exchange import OpenedStream
-        from router.forwarding.ledger import RepositoryServerLedger, RequestLedger
-        from router.services import proxy_response
+        from router.forwarding.ledger import RepositoryServerLedger
 
         service = ProxyService()
         server = Server.objects.create(base_url="http://m.example", is_online=True)
@@ -268,8 +268,8 @@ class TestSingleNodeStreamDisconnect:
         upstream.iter_content = iter_content
         finished = {}
         monkeypatch.setattr(
-            proxy_response, "finish_stream_client_disconnected",
-            lambda rec, target, attempts: finished.update(
+            RequestLedger, "finish_stream_client_disconnected",
+            lambda self, target, attempts: finished.update(
                 status=499, task_status="agent_disconnected"
             ),
         )

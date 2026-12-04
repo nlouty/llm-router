@@ -84,7 +84,7 @@ def _patch_upstream(monkeypatch, calls, chunks=None):
         return upstream
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
     return calls

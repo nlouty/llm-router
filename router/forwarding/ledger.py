@@ -21,11 +21,13 @@ from typing import Any, Protocol
 from django.utils import timezone
 
 from router.forwarding.contracts import Usage
-from router.forwarding.domain.usage import usage_counts
+from router.forwarding.domain.body import request_non_utf8_fail_reason
+from router.forwarding.domain.usage import parse_json_usage, parse_sse_usage, usage_counts
 from router.repositories.external import ExternalRouteRepository
+from router.repositories.models import ModelRepository
 from router.repositories.requests import RequestRepository
 from router.repositories.servers import ServerRepository
-from router.breaker import CircuitBreakerService
+from router.governance.breaker import CircuitBreakerService
 
 
 # --------------------------------------------------------------------------
@@ -90,6 +92,12 @@ class ServerLedger(Protocol):
         keeps the *selection policy*; the ledger is the data gateway)."""
         ...
 
+    # Read / VIP-pool ports used by Dispatch's target resolution (Phase C4a):
+    # the kernel never imports ``repositories``; this is its data gateway.
+    def list_pd_holders(self, model_id: int | None, *, vip: bool | None = None, min_context_window: int = 0) -> list: ...
+    def list_all_online(self) -> list: ...
+    def demote_expired_cooldowns(self, cooldown_seconds: int, model_id: int | None) -> None: ...
+
     def record_success(self, target: Any) -> None: ...
     def record_failure(self, target: Any) -> None: ...
 
@@ -111,6 +119,15 @@ class RepositoryServerLedger:
 
     def pick_decoder(self, group_id: str | None, attempted_ids: set[int]) -> Any | None:
         return ServerRepository.pick_least_tokens_decoder(group_id, attempted_ids)
+
+    def list_pd_holders(self, model_id: int | None, *, vip: bool | None = None, min_context_window: int = 0) -> list:
+        return ServerRepository.list_pd_holders(model_id, vip=vip, min_context_window=min_context_window)
+
+    def list_all_online(self) -> list:
+        return ServerRepository.list_all_online()
+
+    def demote_expired_cooldowns(self, cooldown_seconds: int, model_id: int | None) -> None:
+        ServerRepository.demote_expired_cooldowns(cooldown_seconds, model_id)
 
     def reserve_decoder(self, decoder: Any, prompt_tokens: int) -> None:
         ServerRepository.increment_workload(decoder)
@@ -293,6 +310,93 @@ class RequestLedger:
             final_prefix_cache=usage.cached_tokens, router_result=router_result,
             success_note=success_note,
         )
+
+    # The shape-specific terminal writes (formerly the ``finish_*`` family of
+    # ``services/proxy_response.py``, Phase C3). Historical parameter order
+    # minus the leading ``record``; ``RequestLedger`` is now the only writer
+    # of a request row's terminal state.
+
+    def finish_no_candidates(self, reason: str, context, model) -> None:
+        self.finish(
+            502, reason,
+            model_id=model.id if model else None,
+            attempt_count=0,
+            router_result=_router_result(context),
+        )
+
+    def finish_upstream_error(self, status_code: int, fail_reason: str, target_key: str | None,
+                              model, attempts: int, context) -> None:
+        self.finish(
+            status_code, fail_reason,
+            input_tokens=0, output_tokens=0,
+            target_key=target_key, model_id=model.id if model else None,
+            attempt_count=attempts, router_result=_router_result(context),
+        )
+
+    def finish_normal_success(self, content: bytes, model, context, status_code: int, reason: str,
+                              target_key: str | None, attempts: int, ttft: int | None = None) -> None:
+        input_tokens, output_tokens, cached_tokens = parse_json_usage(content)
+        self.finish(
+            status_code, reason,
+            input_tokens=input_tokens, output_tokens=output_tokens,
+            target_key=target_key, model_id=model.id if model else None,
+            attempt_count=attempts, final_prefix_cache=cached_tokens,
+            router_result=_router_result(context), ttft=ttft,
+            success_note=request_non_utf8_fail_reason(getattr(context, "body", b"")),
+        )
+
+    def finish_retry_failure(self, status: int, message: str, target_key: str | None,
+                             attempts: int, context) -> None:
+        self.finish(status, message, target_key=target_key, attempt_count=attempts, router_result=_router_result(context))
+
+    def finish_stream_success(self, status_code: int, reason: str, chunks: list[bytes], target_key: str | None,
+                              model_name: str | None, attempts: int, context, ttft: int | None = None) -> None:
+        input_tokens, output_tokens, cached_tokens = parse_sse_usage(chunks)
+        final_model_id = _ensure_model_after_success(model_name, status_code)
+        self.finish(
+            status_code, reason,
+            input_tokens=input_tokens, output_tokens=output_tokens,
+            target_key=target_key, model_id=final_model_id,
+            attempt_count=attempts, final_prefix_cache=cached_tokens,
+            router_result=_router_result(context), ttft=ttft,
+            success_note=request_non_utf8_fail_reason(getattr(context, "body", b"")),
+        )
+
+    def finish_stream_total_timeout(self, target_key: str | None, attempts: int) -> None:
+        self.finish(504, "request timeout, please try again later", target_key=target_key, attempt_count=attempts)
+
+    def finish_stream_client_disconnected(self, target_key: str | None, attempts: int) -> None:
+        self.finish(499, "Client Closed Request", target_key=target_key, task_status="agent_disconnected", attempt_count=attempts)
+
+    def finish_stream_read_timeout(self, target_key: str | None, attempts: int, model, context) -> None:
+        self.finish(
+            504, "request timeout, please try again later",
+            target_key=target_key, attempt_count=attempts,
+            model_id=model.id if model else None, router_result=_router_result(context),
+        )
+
+    def finish_stream_request_exception(self, message: str, target_key: str | None, attempts: int, model, context) -> None:
+        self.finish(
+            502, message,
+            target_key=target_key, attempt_count=attempts,
+            model_id=model.id if model else None, router_result=_router_result(context),
+        )
+
+    def finish_client_closed(self) -> None:
+        self.finish(499, "Client Closed Request", task_status="agent_disconnected")
+
+
+def _router_result(context) -> str | None:
+    return getattr(context, "router_result", None)
+
+
+def _ensure_model_after_success(model_name: str | None, status_code: int) -> int | None:
+    """A provider-only model name seen on a 2xx terminal row gets its
+    ``models`` row created (the legacy ``ensure_model_after_success``)."""
+    if model_name and 200 <= status_code < 300:
+        model, _ = ModelRepository.get_or_create(model_name)
+        return model.id
+    return None
 
 
 __all__ = [

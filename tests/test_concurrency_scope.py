@@ -222,7 +222,7 @@ def test_vip_apikey_identity_bypasses_concurrency_on_normal_port(monkeypatch):
         return upstream
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 

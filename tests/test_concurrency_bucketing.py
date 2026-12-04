@@ -214,7 +214,7 @@ def test_resolved_auto_request_does_not_inflate_direct_model_b_concurrency(monke
         return upstream
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 

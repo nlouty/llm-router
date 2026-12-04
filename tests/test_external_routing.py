@@ -25,7 +25,7 @@ from router.models import (
 )
 from router.repositories.external import ExternalRouteRepository
 from router.admission.checks import AdmissionService
-from router.services.cancellable_upstream import CancellableUpstreamRequest
+from router.forwarding.transport.cancellable import CancellableUpstreamRequest
 from router.admission.external_routes import ExternalRouteService
 
 CLIENT_IP = "127.0.0.1"
@@ -68,7 +68,7 @@ def patch_upstream(monkeypatch, calls, response):
         return response
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
     return calls
@@ -512,7 +512,7 @@ class TestCircuitBreaker:
             raise requests.exceptions.ConnectionError("connection refused")
 
         monkeypatch.setattr(
-            "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+            "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
             fake_request,
         )
 

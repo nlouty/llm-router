@@ -5,7 +5,7 @@ from http.server import BaseHTTPRequestHandler
 
 import requests
 
-from router.services.cancellable_upstream import CancellableUpstreamRequest
+from router.forwarding.transport.cancellable import CancellableUpstreamRequest
 
 
 class SlowHandler(BaseHTTPRequestHandler):

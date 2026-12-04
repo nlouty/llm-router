@@ -17,8 +17,8 @@ import pytest
 from django.test import Client
 
 from router.models import Model, RequestRecord, Server
-from router.services import proxy_response
-from router.services.cancellable_upstream import CancellableUpstreamRequest
+from router.forwarding.domain.usage import find_json_usage, is_fake_success
+from router.forwarding.transport.cancellable import CancellableUpstreamRequest
 
 
 FAKE_BODY = (
@@ -65,10 +65,10 @@ def _post(payload, **extra):
 
 
 def test_find_json_usage_distinguishes_absent_from_zero():
-    assert proxy_response.find_json_usage(b'{"choices": []}') is None
-    assert proxy_response.find_json_usage(b"not json") is None
-    assert proxy_response.find_json_usage(b'{"usage": null}') is None
-    assert proxy_response.find_json_usage(FAKE_BODY) == {
+    assert find_json_usage(b'{"choices": []}') is None
+    assert find_json_usage(b"not json") is None
+    assert find_json_usage(b'{"usage": null}') is None
+    assert find_json_usage(FAKE_BODY) == {
         "prompt_tokens": 7,
         "completion_tokens": 0,
         "prompt_tokens_details": {"cached_tokens": 0},
@@ -77,15 +77,15 @@ def test_find_json_usage_distinguishes_absent_from_zero():
 
 def test_is_fake_success_requires_reported_zero_on_chat_path():
     zero = {"prompt_tokens": 5, "completion_tokens": 0}
-    assert proxy_response.is_fake_success("chat/completions", zero) is True
-    assert proxy_response.is_fake_success("chat/completions/", zero) is True
+    assert is_fake_success("chat/completions", zero) is True
+    assert is_fake_success("chat/completions/", zero) is True
     # No usage at all, or no completion_tokens key: not evaluable.
-    assert proxy_response.is_fake_success("chat/completions", None) is False
-    assert proxy_response.is_fake_success("chat/completions", {"prompt_tokens": 5}) is False
-    assert proxy_response.is_fake_success("chat/completions", {"completion_tokens": 3}) is False
+    assert is_fake_success("chat/completions", None) is False
+    assert is_fake_success("chat/completions", {"prompt_tokens": 5}) is False
+    assert is_fake_success("chat/completions", {"completion_tokens": 3}) is False
     # Non-chat endpoints (embeddings usage has no completion_tokens).
-    assert proxy_response.is_fake_success("embeddings", zero) is False
-    assert proxy_response.is_fake_success("models", zero) is False
+    assert is_fake_success("embeddings", zero) is False
+    assert is_fake_success("models", zero) is False
 
 
 @pytest.mark.django_db
