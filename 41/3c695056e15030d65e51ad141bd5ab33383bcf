@@ -1,0 +1,142 @@
+docs/design.md
+  h_07408582607f7f 70,84,95-96,110-111,114,117-119,332-333,343,352,411
+docs/design.zh-CN.md
+  h_07408582607f7f 70,84,95-96,110-111,114,117-119,332-333,343,352,411
+docs/tests.md
+  h_07408582607f7f 19,25,31,35
+router/admission/gate.py
+  h_07408582607f7f 41,326
+router/forwarding/attempt.py
+  h_07408582607f7f 24,40,131,141,154,168,186,194,205,275,287,296,301,341,390-393,400,403,406,409,414-415,419,424-425,432,438-439
+router/forwarding/dispatch.py
+  h_07408582607f7f 5-9,14,21,43,45-46,52-57,60-66,130,161,167,176,181,186,194-277,285,368,407,422,443,445,447,451-453,456,463-464,475-476
+router/forwarding/domain/body.py
+  h_07408582607f7f 11-12,101,170,173-178,180-183
+router/forwarding/domain/outcomes.py
+  h_07408582607f7f 6
+router/forwarding/domain/usage.py
+  h_07408582607f7f 4,106
+router/forwarding/facade.py
+  h_07408582607f7f 1-2,7-9,12-19,52,54,56,75,108-112,122-169,236,275,300-301,304-306,309,312-314,318-319,321,324
+router/forwarding/ledger.py
+  h_07408582607f7f 24-25,27,30,95-100,123-131,314-400
+router/forwarding/paths/external.py
+  h_07408582607f7f 148-151
+router/forwarding/paths/pd_disaggregation.py
+  h_07408582607f7f 11-12,50,298,455,584,598,600,638,640,645-646,653,663,666-667,701,704-705,718,724-725,777,831,834,838
+router/forwarding/rewrite.py
+  h_07408582607f7f 2-4,6-7,11,16-18,22-24,41-65
+router/forwarding/transport/http.py
+  h_07408582607f7f 6
+router/governance/__init__.py
+  h_07408582607f7f 1-8
+router/governance/health.py
+  h_07408582607f7f 10
+router/management/commands/check_server_health.py
+  h_07408582607f7f 4
+router/management/commands/refresh_user_info.py
+  h_07408582607f7f 76,104
+router/middleware.py
+  h_07408582607f7f 4
+router/observability/__init__.py
+  h_07408582607f7f 1-2,4-6
+router/observability/events.py
+  h_07408582607f7f 1-5,10
+router/observability/handler.py
+  h_07408582607f7f 62
+router/observability/redact.py
+  h_07408582607f7f 1-26
+router/repositories/servers.py
+  h_07408582607f7f 441
+router/utils/target.py
+  h_07408582607f7f 25
+router/views.py
+  h_07408582607f7f 28
+tests/test_api_timing_middleware.py
+  h_07408582607f7f 57
+tests/test_architecture.py
+  h_07408582607f7f 6-7,9-16,61-67,82-83,88-105,177,187-241,272,281,288-310,312-313
+tests/test_cancellable_upstream.py
+  h_07408582607f7f 8
+tests/test_circuit_breaker.py
+  h_07408582607f7f 8
+tests/test_circuit_breaker_timeout.py
+  h_07408582607f7f 22-23
+tests/test_concurrency_bucketing.py
+  h_07408582607f7f 217
+tests/test_concurrency_scope.py
+  h_07408582607f7f 225
+tests/test_context_overflow.py
+  h_07408582607f7f 42,86,151,216,258,309,342,381
+tests/test_disconnect.py
+  h_07408582607f7f 6
+tests/test_embeddings.py
+  h_07408582607f7f 10,54,84,115,146,182,217,231
+tests/test_external_routing.py
+  h_07408582607f7f 28,71,515
+tests/test_fake_success.py
+  h_07408582607f7f 20-21,68-71,80-81,83-85,87-88
+tests/test_forced_session_routing.py
+  h_07408582607f7f 87
+tests/test_identity.py
+  h_07408582607f7f 99,207,338,523
+tests/test_ledger_call_sequence.py
+  h_07408582607f7f 1-13,17-28,31-32,35-36,38-39,41-42,44-45,47-48,50-51,54-56,58-59,61-62,64-65,67-68,71-81,83,86-118,120-190
+tests/test_llm_choosing_timeout.py
+  h_07408582607f7f 21-22,84,177,212
+tests/test_non_utf8_fail_reason.py
+  h_07408582607f7f 5-6,39-40,56-57,76-77
+tests/test_pd_choosing.py
+  h_07408582607f7f 17-18,154,195
+tests/test_pd_context_overflow.py
+  h_07408582607f7f 20
+tests/test_pd_disconnect.py
+  h_07408582607f7f 21-22,25-26,223-224,254,271-272
+tests/test_pd_phase_latency.py
+  h_07408582607f7f 21,213
+tests/test_pd_prefill_timeout.py
+  h_07408582607f7f 14-16,46
+tests/test_pd_repository.py
+  h_07408582607f7f 6-7,182
+tests/test_pd_retry_policy.py
+  h_07408582607f7f 26
+tests/test_prefix_cache_write_timing.py
+  h_07408582607f7f 16-17,66
+tests/test_probe_prefix_matches.py
+  h_07408582607f7f 444
+tests/test_proxy.py
+  h_07408582607f7f 17,54,77,296,941,987,1054,1136,1179,1228,1282,1480,1516,1555,1607,1659,1710,1761,1774,1825,1861,1900,1950,2001
+tests/test_proxy_unhandled_exception.py
+  h_07408582607f7f 131,159,194
+tests/test_proxy_usage.py
+  h_07408582607f7f 2
+tests/test_refresh_user_info_command.py
+  h_07408582607f7f 80,162
+tests/test_request_context_logging.py
+  h_07408582607f7f 7,46,71,80,90,119
+tests/test_server_api_key.py
+  h_07408582607f7f 13-14,116-117,139,152,167
+tests/test_session_sticky.py
+  h_07408582607f7f 198
+tests/test_timeout_504_policy.py
+  h_07408582607f7f 22,87,124,154,181
+tests/test_ttft_dispatch_latency.py
+  h_07408582607f7f 26,126,149,262,297
+tests/test_vip.py
+  h_07408582607f7f 15-16,340
+tests/test_workload.py
+  h_07408582607f7f 14-15,88,115,465
+tests/test_workload_audit.py
+  h_07408582607f7f 15-16
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "413c695056e15030d65e51ad141bd5ab33383bcf",
+  "prompts": {},
+  "humans": {
+    "h_07408582607f7f": {
+      "author": "Tianyu Lou <nlouty@gmail.com>"
+    }
+  }
+}
