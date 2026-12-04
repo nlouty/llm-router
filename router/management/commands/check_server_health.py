@@ -1,7 +1,7 @@
 from django.core.management.base import BaseCommand
 
 from router.repositories.servers import ServerRepository
-from router.services.server_health import ServerHealthService
+from router.governance.health import ServerHealthService
 
 
 class Command(BaseCommand):

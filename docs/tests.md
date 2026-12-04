@@ -16,19 +16,23 @@ Tests use SQLite when `USE_SQLITE_FOR_TESTS=1` (see `tests/conftest.py`).
 | `test_api_download.py` | `/api/download/ai_assistant` success and 404 paths |
 | `test_api_stats.py` | Stats endpoints, hour/day/month bucketing, boxplot edge cases, external-provider row exclusion (latency + period counts) vs retention elsewhere |
 | `test_apikey_api.py` | API-key registration, lookup (plain + Fernet-encrypted `encrypted_employee_no`, issue #335), invalidation, whitelist/CMDB interactions, tombstone revival, credential constraints |
+| `test_architecture.py` | Dependency rules asserted from the AST (design §3.2): kernel / paths never import repositories or the facade, `route_algorithm` touches only the forwarding domain, lower layers never import `services` / `api` / `admission` / `governance`, `observability/` stays a leaf, `governance/` never imports the kernel, Dispatch reaches back to the facade only for the probe re-entry and the embeddings chooser, the admin API stays out of the forwarding kernel, `views.proxy` is a thin shell, and the retired `router/services/` package stays gone |
 | `test_cancellable_upstream.py` | `CancellableUpstreamRequest.cancel()` shuts down in-flight HTTP via socket close |
 | `test_check_db_schema.py` | `check_db_schema` drift detection and `--fix` on PostgreSQL |
 | `test_circuit_breaker.py` | Failure counting, threshold, open/half_open transitions, cooldown escalation per probe cycle (not per failure, issue #300) |
 | `test_codehub_review.py` | CodeHub review create, invalid-field, and invalid-date validation |
 | `test_config.py` | `PREFIX_CACHE_*` and `EMP_TOKEN_SECRET_KEY` env overrides applied by `load_config` |
+| `test_contracts_frozen.py` | Forwarding contracts are frozen dataclasses; `PathResult` carries facts only (no retry decision); `AttemptResult` is the Proxy → Dispatch contract; every `Outcome` is classified |
 | `test_context_overflow.py` | Context-overflow retry to a same-model larger-window server; no model switch; real error surfaces when exhausted |
 | `test_disconnect.py` | `DisconnectWatcher` event/callback semantics |
 | `test_errors.py` | Error payload shape and SSE timeout event format |
 | `test_fake_success.py` | Fake-success detection (issue #353): zero-output-token chat completions count as circuit-breaker failures on mixed and PD paths without changing the client response; detection keys on the reported usage frame everywhere, so reasoning-content-only streams and usage-less streams are not flagged |
 | `test_external_routing.py` | External-provider routing (issue #287): mapping resolution, body/API-key rewrite, provider-only names, auto-entrance divert, apikey-identity diversion, VIP gating, provider circuit breaker, streaming, concurrency invisibility, and `/v1/models` merge |
+| `test_forwarding_shared.py` | Shared layer: URL / deadline clamping, connection-failure classification, `plan_eager` policy matrix, `Exchange` eager + stream opening, `relay_sse` outcomes (complete, client disconnect, read timeout, request exception, total timeout, unhandled, tap abort) and lifecycle callback order, `DisconnectScope.hand_off` |
 | `test_forced_session_routing.py` | Forced-session routing (issue #357): configured sessions get the routing model for concrete, `auto`, large and streaming requests; not on the VIP port, never for image requests or embeddings, fall-through without a routable routing model, exact configurable session list, no sticky anchor, and precedence over the issue #287 external divert |
 | `test_headers.py` | Request-header filtering (hop-by-hop + bodyless `Content-Type`) |
 | `test_identity.py` | Identity resolution: apikey-first employee_no precedence and empty-key-row fallback, IP fallback for unknown Bearer keys, invalid-key refusal, admission bypass, whitelist-bypass key revocation when the whitelist entry stops rescuing (issue #337), CMDB provisioning |
+| `test_ledger_call_sequence.py` | Ledger call sequences (D4 / D13): every terminal scenario on `Attempt` writes exactly one terminal row after reservation and releases workload once; a retryable connect failure writes no terminal row; `after_finish` runs only after the terminal write |
 | `test_llm_choosing_timeout.py` | llm-choosing budget: attempt socket timeouts clamped to the remaining budget (single-node + PD), deadline exhaustion skips the upstream and falls back, choosing-request timeouts do not accumulate `consecutive_failures` |
 | `test_manage.py` | `manage.py prod`/`test` argument parsing and DB port selection |
 | `test_management_api.py` | Whitelist upsert messages and `refresh_user_info` thread launch |

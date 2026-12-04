@@ -17,7 +17,7 @@ from unittest.mock import MagicMock
 from django.test import Client
 
 from router.models import Model, RequestRecord, Server
-from router.services.cancellable_upstream import CancellableUpstreamRequest
+from router.forwarding.transport.cancellable import CancellableUpstreamRequest
 
 
 OVERFLOW_BODY = json.dumps({

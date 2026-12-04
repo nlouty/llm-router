@@ -18,8 +18,8 @@ from router.models import Model, RequestRecord, Server
 from router.repositories.requests import LLM_CHOOSING_IP_ID
 from router.repositories.servers import ServerRepository
 from router.route_algorithm.base import ServerSelectionContext
-from router.services.cancellable_upstream import CancellableUpstreamRequest
-from router.services.proxy import ProxyService
+from router.forwarding.transport.cancellable import CancellableUpstreamRequest
+from router.forwarding.facade import ProxyService
 
 
 class _FirstChooser:
@@ -81,7 +81,7 @@ def test_llm_choosing_clamps_single_node_socket_timeout_to_budget(monkeypatch):
         return _routing_ok_upstream()
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 
@@ -174,7 +174,7 @@ def test_llm_choosing_deadline_exhaustion_skips_upstream_and_falls_back(monkeypa
         raise AssertionError("upstream must not be called once the choosing budget is spent")
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fail_if_called,
     )
 
@@ -209,7 +209,7 @@ def test_llm_choosing_timeouts_do_not_accumulate_circuit_failures(monkeypatch):
         raise requests.exceptions.ReadTimeout("busy prefilling")
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         slow,
     )
 

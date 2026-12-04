@@ -3,15 +3,17 @@ asserted from the AST so the layering cannot silently regress.
 
 Allowed edges (design §2.2 rule 1):
 
-    views / api  →  forwarding.{entrance, dispatch, proxy, attempt, rewrite, contexts}
-                                 and services.* (facades / policies)
+    views  →  admission, forwarding.facade (the kernel's public facade)
+    api    →  admission (checks / cmdb), repositories, models, governance, reporting, utils, observability
     forwarding.paths.*  →  forwarding.{shared, contexts, attempt}, repositories, observability, utils
-    forwarding.* →  config, models, repositories, observability, utils, load, breaker  (leaf)
-    repositories / route_algorithm / observability / utils / load / breaker  →  never ``services`` or ``api``
+    forwarding.* →  config, models, repositories, observability, utils, load, governance  (leaf)
+    governance/  →  config, models, repositories, observability, route_algorithm, utils  (leaf)
+    repositories / route_algorithm / observability / utils / load  →  never ``services``, ``api``,
+                                 ``admission`` or ``governance``
 
-plus: nothing below ``views`` imports ``router.services.proxy`` (the facade)
-except the paths' legacy test shims, and ``route_algorithm`` never imports
-``forwarding`` beyond its leaf ``shared`` package.
+plus: nothing below ``views`` imports the facade (``router.forwarding.facade``),
+``route_algorithm`` never imports ``forwarding`` beyond its leaf ``shared``
+package, and the retired ``router/services/`` package stays gone.
 """
 from __future__ import annotations
 
@@ -56,6 +58,13 @@ def _violations(files: list[Path], predicate) -> list[str]:
 
 FORBIDDEN_IN_LOWER_LAYERS = ("router.services", "router.api", "router.views")
 
+# The facade's home; the lower layers and the paths never import it.
+FACADE_MODULES = ("router.forwarding.facade",)
+
+
+def _is_facade_module(m: str) -> bool:
+    return any(m == name or m.startswith(name + ".") for name in FACADE_MODULES)
+
 
 @pytest.mark.parametrize(
     "layer",
@@ -70,8 +79,27 @@ def test_lower_layers_never_import_services_or_api(layer):
 
 
 def test_leaf_modules_never_import_services():
-    files = [ROOT / "load.py", ROOT / "breaker.py"]
+    files = [ROOT / "load.py"] + _py_files("governance")
+    assert files
     bad = _violations(files, lambda m: m.startswith(FORBIDDEN_IN_LOWER_LAYERS))
+    assert bad == [], "\n".join(bad)
+
+
+# --------------------------------------------------------------------------
+# governance package (design §2.3: server-pool runtime state — health probe,
+# VIP pool, circuit breaker)
+# --------------------------------------------------------------------------
+
+def test_governance_never_imports_the_kernel_or_admission():
+    """``governance/`` sits beside the forwarding kernel, never above it: it
+    may not import the kernel (beyond ``contracts``) or the admission stage."""
+    files = _py_files("governance")
+    assert files
+    bad = _violations(
+        files,
+        lambda m: (m.startswith("router.forwarding.") and not m.startswith("router.forwarding.contracts"))
+        or m.startswith("router.admission"),
+    )
     assert bad == [], "\n".join(bad)
 
 
@@ -146,10 +174,7 @@ def test_route_algorithm_only_touches_the_forwarding_domain():
 def test_paths_never_import_the_facade_or_api():
     files = _py_files("forwarding", "paths")
     assert files
-    def is_facade(m: str) -> bool:
-        return m == "router.services.proxy" or m.startswith("router.services.proxy.")
-
-    bad = _violations(files, lambda m: is_facade(m) or m.startswith("router.api"))
+    bad = _violations(files, lambda m: _is_facade_module(m) or m.startswith("router.api"))
     assert bad == [], "\n".join(bad)
 
 
@@ -157,6 +182,61 @@ def test_forwarding_kernel_modules_do_not_import_api():
     files = [ROOT / "forwarding" / f"{name}.py" for name in ("dispatch", "proxy", "attempt", "rewrite", "contexts")]
     bad = _violations(files, lambda m: m.startswith("router.api"))
     assert bad == [], "\n".join(bad)
+
+
+def test_retired_services_package_stays_gone():
+    """Phase D: ``router/services/`` was dissolved (facade → ``forwarding/facade.py``,
+    event helpers → ``observability/events.py``, terminal writes → ``RequestLedger``,
+    health / VIP / breaker → ``governance/``). No shim may creep back."""
+    assert not (ROOT / "services").exists()
+    files = _py_files("forwarding") + _py_files("admission") + _py_files("governance") + _py_files("observability")
+    files += [ROOT / "views.py", ROOT / "middleware.py", ROOT / "apps.py"]
+    bad = _violations(files, lambda m: m.startswith("router.services"))
+    assert bad == [], "\n".join(bad)
+
+
+# --------------------------------------------------------------------------
+# admin / stats API (api/): a consumer of repositories and admission policies,
+# never of the forwarding kernel or the routing algorithms
+# --------------------------------------------------------------------------
+
+API_ALLOWED = (
+    "router.admission.checks", "router.admission.cmdb", "router.repositories", "router.models",
+    "router.reporting", "router.utils", "router.observability", "router.config", "router.governance", "router.api",
+)
+
+
+def test_admin_api_stays_out_of_the_forwarding_kernel():
+    files = _py_files("api")
+    assert files
+    bad = []
+    for path in files:
+        for module in _imports(path):
+            if not module.startswith("router."):
+                continue
+            allowed = module in API_ALLOWED or any(module.startswith(p + ".") for p in API_ALLOWED)
+            # ``api/urls.py`` wires the non-/v1 endpoints that live in ``views.py``.
+            allowed = allowed or (module == "router.views" and path.name == "urls.py")
+            if not allowed:
+                bad.append(f"{path.relative_to(ROOT)} -> {module}")
+    assert bad == [], "\n".join(bad)
+
+
+# Facade → Dispatch is the normal direction; the only reverse references are
+# the routing-probe re-entry (design D11 / plan R5) and the embeddings
+# workload chooser that lives on the auto router.
+DISPATCH_OWNER_REFERENCES = {"forward_admitted", "auto_router"}
+
+
+def test_dispatch_reaches_back_to_the_facade_only_for_the_probe_and_chooser():
+    tree = ast.parse((ROOT / "forwarding" / "dispatch.py").read_text(encoding="utf-8"))
+    seen = {
+        node.attr
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Attribute)
+        and isinstance(node.value.value, ast.Name) and node.value.value.id == "self" and node.value.attr == "owner"
+    }
+    assert seen <= DISPATCH_OWNER_REFERENCES, seen - DISPATCH_OWNER_REFERENCES
 
 
 def test_views_is_a_thin_shell():
@@ -189,7 +269,7 @@ ADMISSION_FORBIDDEN_FORWARDING = (
 
 
 def _is_proxy_facade(m: str) -> bool:
-    return m == "router.services.proxy" or m.startswith("router.services.proxy.")
+    return _is_facade_module(m)
 
 
 def test_admission_never_imports_the_forwarding_kernel_or_api():
@@ -198,17 +278,37 @@ def test_admission_never_imports_the_forwarding_kernel_or_api():
     bad = _violations(
         files,
         lambda m: m.startswith("router.api")
-        # proxy_logging moves to observability/ in Phase C; until then the
-        # gate's catch-all uses its request-context logger.
-        or (m.startswith("router.services") and m != "router.services.proxy_logging" and not _is_proxy_facade(m))
+        or m.startswith("router.services")
         or m.startswith(ADMISSION_FORBIDDEN_FORWARDING)
         or _is_proxy_facade(m),
     )
     assert bad == [], "\n".join(bad)
 
 
-def test_lower_layers_never_import_admission():
+# --------------------------------------------------------------------------
+# observability package (design §2.3: leaf — request-id context, per-request
+# log files, handlers, event helpers, redaction)
+# --------------------------------------------------------------------------
+
+def test_observability_never_imports_forwarding_or_persistence():
+    """``observability/`` is a leaf: it may not import the forwarding kernel,
+    the governance package, repositories, services, api or admission."""
+    files = _py_files("observability")
+    assert files
+    bad = _violations(
+        files,
+        lambda m: m.startswith("router.forwarding")
+        or m.startswith("router.governance")
+        or m.startswith("router.repositories")
+        or m.startswith("router.services")
+        or m.startswith("router.api")
+        or m.startswith("router.admission"),
+    )
+    assert bad == [], "\n".join(bad)
+
+
+def test_lower_layers_never_import_admission_or_governance():
     files = _py_files("repositories") + _py_files("observability") + _py_files("utils") + _py_files("route_algorithm")
-    files += [ROOT / "load.py", ROOT / "breaker.py"]
-    bad = _violations(files, lambda m: m.startswith("router.admission"))
+    files += [ROOT / "load.py"]
+    bad = _violations(files, lambda m: m.startswith("router.admission") or m.startswith("router.governance"))
     assert bad == [], "\n".join(bad)

@@ -19,8 +19,8 @@ import pytest
 import requests
 
 from router.models import Model, Server
-from router.services.cancellable_upstream import CancellableUpstreamRequest
-from router.services.proxy import ProxyService
+from router.forwarding.transport.cancellable import CancellableUpstreamRequest
+from router.forwarding.facade import ProxyService
 
 
 class _ChooserOnce:

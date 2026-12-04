@@ -195,7 +195,7 @@ def test_same_session_stays_sticky_across_rounds(monkeypatch):
         return upstream
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 

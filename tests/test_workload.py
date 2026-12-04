@@ -11,8 +11,8 @@ from router.models import Model, RequestRecord, Server
 from router.repositories.requests import RequestRepository
 from router.repositories.servers import ServerRepository
 from router.route_algorithm.base import ServerSelectionContext
-from router.services.cancellable_upstream import CancellableUpstreamRequest
-from router.services.proxy import ProxyService
+from router.forwarding.transport.cancellable import CancellableUpstreamRequest
+from router.forwarding.facade import ProxyService
 
 
 class _ChooserOnce:
@@ -85,7 +85,7 @@ def test_workload_decremented_after_normal_success(monkeypatch):
         return _make_upstream(200, b'{"usage": {"prompt_tokens": 1, "completion_tokens": 2}}')
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 
@@ -112,7 +112,7 @@ def test_workload_decremented_after_normal_request_exception(monkeypatch):
         raise requests.RequestException("boom")
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         boom,
     )
 
@@ -462,7 +462,7 @@ def test_recalculate_workload_interphase_processing_pd_records_belong_to_no_serv
 
 def test_recalculate_workload_decode_start_window_is_not_an_orphan():
     # Dispatch saves task_status="decoding" before rewriting the target to
-    # "P: X -- D: Y" (proxy_pd_forward decode start), so a row can briefly
+    # "P: X -- D: Y" (PD decode start), so a row can briefly
     # read decoding + "P: <prefiller>". It must not become orphan noise.
     Server.objects.create(
         base_url="http://p1.example", is_online=True,

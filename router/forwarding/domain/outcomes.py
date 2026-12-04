@@ -3,7 +3,7 @@
 Replaces ``ProxyService._is_connection_failure`` / ``_handle_read_timeout`` /
 ``_handle_request_exception`` / the non-overflow part of
 ``_handle_upstream_error``, the seven transport-error branches in
-``proxy_pd_forward.py`` and ``AutoRouteAlgorithm.check_context_overflow``.
+the former PD forward service and ``AutoRouteAlgorithm.check_context_overflow``.
 
 ``plan_eager`` is pure: it turns the facts of one eager exchange into the
  ``(Outcome, RetryPlan | None, UpstreamError | None, fail_reason)`` tuple that

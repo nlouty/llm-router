@@ -14,7 +14,7 @@ from router.route_algorithm.auto import AutoRouteAlgorithm
 from router.route_algorithm.base import ServerSelectionContext
 from router.repositories.requests import LLM_CHOOSING_IP_ID
 from router.admission.checks import AdmissionResult
-from router.services.proxy import ProxyService
+from router.forwarding.facade import ProxyService
 from router.utils import token_count
 
 
@@ -51,7 +51,7 @@ def test_v1_models_routes_to_random_online_server_without_model_id(monkeypatch):
         choices.append(list(candidates))
         return shared_server
 
-    monkeypatch.setattr("router.services.proxy.random.choice", choose)
+    monkeypatch.setattr("router.forwarding.dispatch.random.choice", choose)
 
     candidates = service._candidates_for_request("models", None)
 
@@ -74,7 +74,7 @@ def test_v1_models_endpoint_answered_locally_without_upstream(monkeypatch):
         raise AssertionError(f"upstream should not be called for GET /v1/models, got {url}")
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fail_if_called,
     )
 
@@ -293,7 +293,7 @@ def test_auto_route_records_llm_choosing_request_row(monkeypatch):
         return upstream
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 
@@ -938,7 +938,7 @@ def test_case_insensitive_auto_request_selects_target_model(monkeypatch):
         return upstream
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 
@@ -984,7 +984,7 @@ def test_model_auto_flag_triggers_auto_selection_on_normal_channel(monkeypatch):
         return upstream
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 
@@ -1051,7 +1051,7 @@ def test_original_request_latency_remains_end_to_end_when_llm_choosing_is_logged
 
     monkeypatch.setattr("router.repositories.requests.timezone.now", fake_now)
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 
@@ -1133,7 +1133,7 @@ def test_auto_entrance_concurrency_uses_requested_model_then_routes_by_complexit
         fake_check_concurrency,
     )
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 
@@ -1176,7 +1176,7 @@ def test_auto_entrance_multimodal_request_selects_auto_false_multimodal_model(mo
         return upstream
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 
@@ -1225,7 +1225,7 @@ def test_auto_false_concrete_model_request_keeps_requested_model_for_multimodal(
         return upstream
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 
@@ -1279,7 +1279,7 @@ def test_model_auto_flag_keeps_original_model_on_vip_channel(monkeypatch):
         return upstream
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 
@@ -1477,7 +1477,7 @@ def test_small_counted_request_uses_routing_model_before_complexity(monkeypatch)
     # Choosing must not run on this path: the internal pipeline creates no
     # llm-choosing record.
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 
@@ -1513,7 +1513,7 @@ def test_auto_route_without_routing_model_uses_fallback_and_records_router_resul
     # Choosing must not run on this path: the internal pipeline creates no
     # llm-choosing record.
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 
@@ -1552,7 +1552,7 @@ def test_small_counted_request_uses_routing_model_directly(monkeypatch):
     # Choosing must not run on this path: the internal pipeline creates no
     # llm-choosing record.
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
     response = Client().post(
@@ -1604,7 +1604,7 @@ def test_small_non_auto_request_stays_on_requested_model(monkeypatch):
     # Choosing must not run on this path: the internal pipeline creates no
     # llm-choosing record.
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 
@@ -1656,7 +1656,7 @@ def test_three_thousand_token_non_auto_request_skips_unneeded_routing(monkeypatc
     # Choosing must not run on this path: the internal pipeline creates no
     # llm-choosing record.
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 
@@ -1707,7 +1707,7 @@ def test_non_auto_request_does_not_call_routing_llm_and_keeps_user_model(monkeyp
     # Choosing must not run on this path: the internal pipeline creates no
     # llm-choosing record.
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 
@@ -1758,7 +1758,7 @@ def test_small_auto_request_records_dispatch_latency(monkeypatch):
     # Choosing must not run on this path: the internal pipeline creates no
     # llm-choosing record.
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
     monotonic_values = iter([10.0, 10.125, 10.125])
@@ -1771,7 +1771,7 @@ def test_small_auto_request_records_dispatch_latency(monkeypatch):
         except StopIteration:
             return 10.125
 
-    monkeypatch.setattr("router.services.proxy.time.monotonic", fake_monotonic)
+    monkeypatch.setattr("router.forwarding.facade.time.monotonic", fake_monotonic)
 
     django_request = MagicMock()
     django_request.method = "POST"
@@ -1822,7 +1822,7 @@ def test_small_counted_request_routes_directly_to_routing_server(monkeypatch):
     # Choosing must not run on this path: the internal pipeline creates no
     # llm-choosing record.
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
     response = Client().post(
@@ -1858,7 +1858,7 @@ def test_auto_route_without_routing_server_uses_fallback_and_records_router_resu
     # Choosing must not run on this path: the internal pipeline creates no
     # llm-choosing record.
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 
@@ -1897,7 +1897,7 @@ def test_small_counted_request_succeeds_with_routing_server(monkeypatch):
     # Choosing must not run on this path: the internal pipeline creates no
     # llm-choosing record.
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
     response = Client().post(
@@ -1947,7 +1947,7 @@ def test_deprecated_model_blocks_normal_user_but_serves_vip(monkeypatch):
         return upstream
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 
@@ -1998,7 +1998,7 @@ def test_deprecated_model_with_complexity_bounds_serves_auto_request(monkeypatch
         return upstream
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 

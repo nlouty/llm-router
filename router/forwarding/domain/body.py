@@ -8,7 +8,8 @@ stop re-implementing them:
 * ``chat/completions`` path detection — previously six times;
 * model rewrite (auto routing, external mapping), output-budget stepping,
   PD prefill/decode body construction and the recompute extension;
-* log redaction (drop ``messages``, keep tools/options, issue #225).
+* the non-UTF-8 request-body note written on successful terminal rows
+  (moved from ``services/proxy_response.py`` in Phase C3).
 
 All functions are pure; none performs I/O.
 """
@@ -97,7 +98,7 @@ def rewrite_model(
 
 
 # --------------------------------------------------------------------------
-# PD disaggregation bodies (moved from services/proxy_pd_forward.py)
+# PD disaggregation bodies (moved from the former PD forward service)
 # --------------------------------------------------------------------------
 
 def build_prefill_body(body: bytes) -> bytes:
@@ -166,21 +167,17 @@ def extend_for_recompute(
 
 
 # --------------------------------------------------------------------------
-# Logging
+# Request-body encoding note (terminal rows)
 # --------------------------------------------------------------------------
 
-def redact_for_log(body) -> str:
-    """Decode a request body for logging, dropping ``messages`` for privacy
-    while keeping tools, mcp servers, and all other options (issue #225)."""
+NON_UTF8_FAIL_REASON = "request body contains non-utf-8 bytes"
+
+
+def request_non_utf8_fail_reason(body: bytes) -> str | None:
+    """``success_note`` for a 2xx terminal row when the request body was not
+    valid UTF-8 (the response is still passed through unchanged)."""
     try:
-        text = body.decode("utf-8") if body else ""
-    except (UnicodeDecodeError, AttributeError):
-        return repr(body)[:2000]
-    try:
-        data = json.loads(text)
-    except (ValueError, TypeError):
-        return text[:5000]
-    if isinstance(data, dict):
-        data.pop("messages", None)
-        text = json.dumps(data, ensure_ascii=False)
-    return text[:5000]
+        body.decode("utf-8")
+    except UnicodeDecodeError:
+        return NON_UTF8_FAIL_REASON
+    return None

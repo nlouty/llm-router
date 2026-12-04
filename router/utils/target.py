@@ -22,7 +22,7 @@ TARGET_MAX_LENGTH = 500
 _DUPLICATION_CACHE_TTL_SECONDS = 30.0
 _ID_SUFFIX_RE = re.compile(r"#s(\d+)$")
 
-# PD-disaggregation target formats (proxy_pd_forward writes them):
+# PD-disaggregation target formats (forwarding/paths/pd_disaggregation.py writes them):
 #   prefill phase: "P: <prefiller target>"
 #   decode phase:  "P: <prefiller target> -- D: <decoder target>"
 #                  (optionally suffixed with " -- KV_TRANS_FAIL" after a

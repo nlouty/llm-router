@@ -128,7 +128,7 @@ def test_unhandled_exception_inside_forward_creates_one_record(tmp_path, monkeyp
     def _boom(*args, **kwargs):
         raise ValueError("boom-inside-forward")
 
-    monkeypatch.setattr("router.services.proxy.ProxyService._route_with_retry", _boom)
+    monkeypatch.setattr("router.forwarding.facade.ProxyService._route_with_retry", _boom)
 
     response = Client().post(
         "/v1/chat/completions",
@@ -156,7 +156,7 @@ def test_unhandled_exception_inside_forward_writes_traceback_to_its_log(tmp_path
     def _boom(*args, **kwargs):
         raise ValueError("boom-inside-forward")
 
-    monkeypatch.setattr("router.services.proxy.ProxyService._route_with_retry", _boom)
+    monkeypatch.setattr("router.forwarding.facade.ProxyService._route_with_retry", _boom)
 
     Client().post(
         "/v1/chat/completions",
@@ -191,7 +191,7 @@ def test_unhandled_exception_in_stream_finishes_record_and_logs(tmp_path, monkey
         upstream.iter_content = lambda chunk_size=8192: gen()
         return upstream
 
-    monkeypatch.setattr("router.services.proxy.ProxyService._perform_request", fake_perform)
+    monkeypatch.setattr("router.forwarding.facade.ProxyService._perform_request", fake_perform)
 
     response = Client().post(
         "/v1/chat/completions",

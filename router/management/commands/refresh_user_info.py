@@ -73,7 +73,7 @@ class Command(BaseCommand):
             except NotImplementedError:
                 self.stdout.write(self.style.ERROR(
                     "CMDBService does not implement 'fetch_user_data(ip) -> dict'. "
-                    "Implement it in 'router/services/cmdb.py' to refresh IP-backed rows."
+                    "Implement it in 'router/admission/cmdb.py' to refresh IP-backed rows."
                 ))
                 return False
             if not user_data:
@@ -101,7 +101,7 @@ class Command(BaseCommand):
             except NotImplementedError:
                 self.stdout.write(self.style.ERROR(
                     "CMDBService does not implement 'fetch_user_data_by_employee_no(employee_no) -> dict'. "
-                    "Implement it in 'router/services/cmdb.py' to refresh API-key-backed rows."
+                    "Implement it in 'router/admission/cmdb.py' to refresh API-key-backed rows."
                 ))
                 return False
             if not user_data:

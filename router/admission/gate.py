@@ -38,7 +38,7 @@ from router.admission.cmdb import CMDBService
 from router.admission.external_routes import ExternalRouteService
 from router.admission.identity import IdentityService
 from router.admission.opencode import OpencodeVersionService
-from router.services import proxy_logging
+from router.observability import events
 from router.admission.parser import RequestParser
 from router.observability.context import clear_request_id, set_request_id
 from router.observability.request_log import flush_request_log
@@ -323,7 +323,7 @@ class AdmissionGate:
         set_request_id(record.id)
         try:
             try:
-                proxy_logging.log_request_context(
+                events.log_request_context(
                     record.id, request.method, f"/v1/{path.rstrip('/')}", dict(request.headers), body
                 )
             except Exception:  # noqa: BLE001

@@ -19,7 +19,7 @@ import requests
 from router.models import Model, RequestRecord, Server
 from router.repositories.requests import LLM_CHOOSING_IP_ID
 from router.observability import request_log as request_logger
-from router.services.proxy import ProxyService
+from router.forwarding.facade import ProxyService
 
 
 @pytest.fixture(autouse=True)
@@ -84,7 +84,7 @@ def test_late_connection_error_returns_504_without_retry(monkeypatch, tmp_path):
         raise requests.ConnectionError("connection dropped")
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 
@@ -121,7 +121,7 @@ def test_fast_connection_error_still_retries(monkeypatch, tmp_path):
         return _make_upstream(200, b'{"data":[]}')
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 
@@ -151,7 +151,7 @@ def test_timeout_response_does_not_trigger_opencode_delay(monkeypatch, tmp_path)
         raise requests.ConnectionError("connection dropped")
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 
@@ -178,7 +178,7 @@ def test_502_still_trigger_opencode_delay(monkeypatch, tmp_path):
         raise requests.exceptions.ChunkedEncodingError("truncated")
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 
