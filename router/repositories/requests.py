@@ -149,9 +149,17 @@ class RequestRepository:
             record.fail_reason = success_note[:200] if success_note else None
         else:
             record.fail_reason = reason[:200]
-        record.input_token_cnt = input_tokens or 0
-        record.output_token_cnt = output_tokens or 0
-        record.final_prefix_cache = final_prefix_cache or 0
+        # Token counts are write-when-known (like ttft below): a PD request
+        # whose prefill completed already holds the prefiller's final
+        # prompt / cached-token counts (record_prefill, issue #330), and the
+        # failure helpers — which pass no usage — must not reset them to 0
+        # when the decode phase fails afterwards.
+        if input_tokens:
+            record.input_token_cnt = input_tokens
+        if output_tokens:
+            record.output_token_cnt = output_tokens
+        if final_prefix_cache:
+            record.final_prefix_cache = final_prefix_cache
         if router_result:
             record.router_result = router_result[:300]
         update_fields = [
