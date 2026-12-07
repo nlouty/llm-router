@@ -47,15 +47,18 @@ def _seed_pd_cluster(monkeypatch):
     return model
 
 
-def _prefill_ok_response():
+PREFILL_PROMPT_TOKENS = 100
+
+
+def _prefill_ok_response(cached_tokens: int = 0):
     resp = MagicMock()
     resp.status_code = 200
     resp.reason = "OK"
     resp.json.return_value = {
         "usage": {
-            "prompt_tokens": 100,
+            "prompt_tokens": PREFILL_PROMPT_TOKENS,
             "completion_tokens": 1,
-            "prompt_tokens_details": {"cached_tokens": 0},
+            "prompt_tokens_details": {"cached_tokens": cached_tokens},
         },
         "kv_transfer_params": {
             "remote_engine_id": "e1",
@@ -169,7 +172,7 @@ def test_pd_decode_failure_keeps_prefill_latency(monkeypatch):
 
     def fake_request(self, method, url, headers=None, data=None, timeout=None, **kwargs):
         if "phase-p.example" in url:
-            return _prefill_ok_response()
+            return _prefill_ok_response(cached_tokens=64)
         assert "phase-d.example" in url
         return _decode_error_response()
 
@@ -191,6 +194,43 @@ def test_pd_decode_failure_keeps_prefill_latency(monkeypatch):
     # ttft is equally final at prefill completion (the probe's token is the
     # first token), so it survives the decode failure (issue #330).
     assert record.ttft is not None
+    # The prefiller's prompt / cached-token counts are final at prefill
+    # completion too: the failed terminal write must not reset them to 0.
+    assert record.input_token_cnt == PREFILL_PROMPT_TOKENS
+    assert record.final_prefix_cache == 64
+
+
+@pytest.mark.django_db
+def test_pd_stream_decode_failure_keeps_prefill_tokens(monkeypatch):
+    model = _seed_pd_cluster(monkeypatch)
+
+    def fake_request(self, method, url, headers=None, data=None, timeout=None, **kwargs):
+        if "phase-p.example" in url:
+            return _prefill_ok_response(cached_tokens=64)
+        assert "phase-d.example" in url
+        return _decode_error_response()
+
+    monkeypatch.setattr(CancellableUpstreamRequest, "request", fake_request)
+
+    response = Client().post(
+        "/v1/chat/completions",
+        data=json.dumps({
+            "model": "phase-pd-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": True,
+        }),
+        content_type="application/json",
+    )
+    # The decoder's HTTP error is yielded verbatim on a 200 SSE response.
+    assert response.status_code == 200
+    b"".join(response.streaming_content)
+
+    record = RequestRecord.objects.get(model_id=model.id)
+    assert record.task_status == "failed"
+    assert record.prefill_latency is not None
+    assert record.decode_latency is not None
+    assert record.input_token_cnt == PREFILL_PROMPT_TOKENS
+    assert record.final_prefix_cache == 64
 
 
 @pytest.mark.django_db
