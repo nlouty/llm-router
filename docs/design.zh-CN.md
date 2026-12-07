@@ -187,7 +187,7 @@ while attempts < max_attempts:
 `Attempt` 是拥有单次尝试簿记的对象；"通用开头"与"通用收尾"就是它的方法。
 
 - **`begin(ctx, target)`**：尝试计数 +1、标记目标已试、记录本次尝试（目标串、前缀缓存命中率、last match）、首次记录模型选择时延、持久化外部目标的 `router_result`、预留服务器 workload、设置阶段（`prefilling` / `processing`）。
-- **`settle(PathResult)`**（eager，或状态行之前就失败的流）：用 `plan_eager` 把事实翻译成决策——成功则写终态并透传响应；连接失败则释放 workload 并把 `NEXT_SERVER` 交回 Dispatch；上游拒绝则透传（或作为 `CONTEXT_OVERFLOW` 交回）；超时类交由 Dispatch 写终态 504/502。
+- **`settle(PathResult)`**（eager，或状态行之前就失败的流）：用 `plan_eager` 把事实翻译成决策——成功则写终态并透传响应；连接失败则释放 workload 并把 `NEXT_SERVER` 交回 Dispatch；上游拒绝则透传（或作为 `CONTEXT_OVERFLOW` 交回——本次尝试本身已经结束，所以在 Dispatch 换更大窗口重试或走下一档降量阶梯之前先释放其预留；PD 路径已自行释放 prefiller，`_release` 幂等）；超时类交由 Dispatch 写终态 504/502。
 - **`complete_stream(StreamHandoff)`**：把迭代器包进 `StreamingHttpResponse`，把 chooser 的 `on_response` 钩子挂到 `response.close()`，并把断连 scope 的所有权移交给生成器。此时什么都不写终态。
 - **`abort(exc)`** / **`client_closed()`**：路由器内部异常 → 502，traceback 进请求日志；客户端已断 → 499。
 

@@ -56,4 +56,4 @@ Tests use SQLite when `USE_SQLITE_FOR_TESTS=1` (see `tests/conftest.py`).
 | `test_sse.py` | `parse_sse_usage` extracts the last `usage` block from SSE |
 | `test_token_filtering.py` | Estimated-token storage and `servers.context_window` filtering |
 | `test_vip.py` | VIP port eligibility, pool promotion/demotion, cooldowns, and workload accounting |
-| `test_workload.py` | `servers.workload` increment/decrement and stale cleanup decrements |
+| `test_workload.py` | `servers.workload` increment/decrement, stale cleanup decrements, and release on the context-overflow retry hand-off (larger-window server, and the output-budget ladder when every server overflows) |
