@@ -56,7 +56,7 @@ opencode:
   block_max_version: "1.2.26"
 
 admission:
-  allow_when_user_info_missing: true
+  allow_when_user_info_missing: false
   user_info_missing_message: "Access denied, you do not have permission"
 
 encryption:

@@ -439,8 +439,8 @@ def test_first_time_ip_identity_resolved_by_blocking_cmdb(monkeypatch):
 @pytest.mark.django_db
 def test_first_time_ip_denied_department_blocked_on_first_request(monkeypatch):
     # With the blocking fetch, a denied department is refused on the first
-    # request even while allow_when_user_info_missing is true (default):
-    # the identity is complete, so the toggle no longer applies.
+    # request even while allow_when_user_info_missing is true (pinned by the
+    # test harness): the identity is complete, so the toggle no longer applies.
     _cmdb_enabled(monkeypatch)
     dept = Department.objects.create(dept1="denied-dept", is_allowed=0)
     monkeypatch.setattr(CMDBService, "fetch_and_save_user", _cmdb_provisioning(dept.id))

@@ -102,7 +102,7 @@ def register_apikey(request):
     # department, and a whitelist entry (while unexpired) is enough to trust
     # the employee. Insert the row directly with department_id = 0 before the
     # CMDB sync runs; the sync overwrites the department once CMDB can
-    # resolve one (rows without CMDB data are skipped there).
+    # resolve one (rows without CMDB data are kept there — whitelisted).
     whitelist_row = WhitelistRepository.get_active_by_employee_no(employee_no)
     if whitelist_row is not None:
         UserIPRepository.create_or_update_apikey(

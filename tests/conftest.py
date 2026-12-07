@@ -12,6 +12,7 @@ from django.db import connection
 django.setup()
 
 from router.models import Ips, Model, RequestRecord, Server, Whitelist, ServerOperation, MrLiveReview, DailyMrReview, UserIP, Department, CodehubReview, ExternalRoute, ExternalModelMapping
+from router.config import APP_CONFIG
 from router.route_algorithm.prefix_cache_preble import PrefixCachePrebleServerChooser
 
 
@@ -119,6 +120,17 @@ def _sqlite_servers_base_url_is_unique():
         cursor.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = %s", ["servers"])
         row = cursor.fetchone()
     return bool(row and row[0]) and '"base_url" varchar(500) NOT NULL UNIQUE' in row[0]
+
+
+@pytest.fixture(autouse=True)
+def _permissive_missing_user_info(monkeypatch):
+    # The shipped config.yaml denies incomplete identities
+    # (admission.allow_when_user_info_missing: false). Most tests drive the
+    # proxy from IPs CMDB never heard of and are not about admission, so the
+    # harness restores the permissive value for them. Tests that exercise the
+    # toggle set it explicitly and override this (tests/test_identity.py,
+    # tests/test_refresh_user_info_command.py).
+    monkeypatch.setitem(APP_CONFIG["admission"], "allow_when_user_info_missing", True)
 
 
 @pytest.fixture(autouse=True)

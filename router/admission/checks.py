@@ -68,6 +68,37 @@ class AdmissionService:
         return self._permission_denied()
 
     @staticmethod
+    def whitelist_rescues(employee_no: str | None, user_charge: str | None) -> bool:
+        """Whether an active whitelist entry covers the holder of a ``user_ips`` row.
+
+        Same two matches as the request-time permission chain: ``employee_no``
+        against ``whitelist.employee_no``, or ``user_charge`` against
+        ``whitelist.user_name`` — only while the entry is allowed and
+        unexpired.
+        """
+        if WhitelistRepository.is_allowed(employee_no):
+            return True
+        return bool(user_charge) and WhitelistRepository.is_allowed_user_name(user_charge)
+
+    @staticmethod
+    def verify_row_authorization(department_id: int | None, employee_no: str | None, user_charge: str | None) -> bool:
+        """Whether the holder of a ``user_ips`` row may use the router.
+
+        CMDB reports the holder's ``user_name``/``user_charge``/department but
+        does not know whether that department may use the router, so the
+        decision is made here: an allowed department passes, otherwise the
+        whitelist rescues (:meth:`whitelist_rescues`). A denied or unresolvable
+        department (NULL or unknown id) with no whitelist entry fails. Shared
+        by the apikey registration gate (:meth:`verify_apikey_registration`)
+        and the CMDB refresh (``manage.py refresh_user_info``); the caller
+        decides what a failure means for the row.
+        """
+        department = DepartmentRepository.get(department_id)
+        if department is not None and department.is_allowed == 1:
+            return True
+        return AdmissionService.whitelist_rescues(employee_no, user_charge)
+
+    @staticmethod
     def verify_apikey_registration(user_ip: UserIP) -> bool:
         """Registration-time permission check for a CMDB-synced apikey row.
 
@@ -79,12 +110,9 @@ class AdmissionService:
         ``whitelist.user_name`` (only while the entry is allowed and
         unexpired). Both failing means the caller must invalidate the key.
         """
-        department = DepartmentRepository.get(user_ip.department_id)
-        if department is not None and department.is_allowed == 1:
-            return True
-        if WhitelistRepository.is_allowed(user_ip.employee_no):
-            return True
-        return bool(user_ip.user_charge) and WhitelistRepository.is_allowed_user_name(user_ip.user_charge)
+        return AdmissionService.verify_row_authorization(
+            user_ip.department_id, user_ip.employee_no, user_ip.user_charge
+        )
 
     @classmethod
     def verify_whitelist_apikey(cls, identity) -> bool:
