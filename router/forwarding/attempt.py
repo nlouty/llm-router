@@ -157,6 +157,11 @@ class Attempt:
             if retry is not None:
                 # Context overflow: Dispatch decides between a larger-window
                 # server and the output-budget ladder; nothing is finished yet.
+                # The attempt is over, though — hand the reservation back now,
+                # or every overflow (and every ladder rung after it) leaks one
+                # unit of servers.workload per tried server. (PD already
+                # released its prefiller in the path; _release is idempotent.)
+                self._release()
                 return AttemptResult(outcome, retry=retry, upstream_error=upstream_error, fail_reason=fail_reason)
             self.ledger.finish(
                 status, fail_reason,

@@ -192,6 +192,136 @@ def test_workload_kept_until_stream_generator_completes(monkeypatch):
     assert server.workload == 0
 
 
+class _ChooserInOrder:
+    """Pick the first candidate not tried yet (lowest id first), so a retry
+    lands on the next server in list order."""
+
+    def choose(self, candidates, context, attempted):
+        for server in candidates:
+            if server.id not in attempted:
+                return server
+        return None
+
+    def on_response(self, server, context, status_code):
+        return None
+
+
+def test_workload_released_when_context_overflow_hands_off_to_retry(monkeypatch):
+    # Regression: a 400 naming the server's context window returns from
+    # ``Attempt.settle`` with a retry plan and no finished record; the
+    # overflowing attempt must still give its reservation back, otherwise
+    # every overflow (and every ladder rung after it) leaked one unit of
+    # ``servers.workload`` per tried pd-mix server.
+    Model.objects.create(model_name="m")
+    small = Server.objects.create(
+        model_id=None, base_url="http://small.example", is_online=True, context_window=1000,
+    )
+    large = Server.objects.create(
+        model_id=None, base_url="http://large.example", is_online=True, context_window=100000,
+    )
+
+    service = ProxyService(chooser=_ChooserInOrder())
+    contacted = []
+
+    def fake_request(self_inner, method, url, **kwargs):
+        contacted.append(url)
+        if "small.example" in url:
+            return _make_upstream(400, b'{"error": {"message": "context window 1000 exceeded"}}')
+        return _make_upstream(200, b'{"usage": {"prompt_tokens": 1, "completion_tokens": 2}}')
+
+    monkeypatch.setattr(CancellableUpstreamRequest, "request", fake_request)
+
+    django_request = MagicMock()
+    django_request.method = "POST"
+    django_request.headers = {}
+    django_request.META = {"QUERY_STRING": ""}
+    django_request.client_disconnect_tracker = None
+
+    parsed = MagicMock(stream=False, body=b"{}", model_name="m", estimated_full_body_tokens=0)
+    response = service.forward(django_request, "chat/completions", parsed, None, None, None)
+
+    assert response.status_code == 200
+    assert contacted == ["http://small.example/chat/completions", "http://large.example/chat/completions"]
+    small.refresh_from_db()
+    large.refresh_from_db()
+    assert small.workload == 0
+    assert large.workload == 0
+
+
+def test_workload_released_when_streaming_context_overflow_hands_off_to_retry(monkeypatch):
+    # A streaming request whose status line is an overflow 400 is settled like
+    # an eager rejection (no SSE relay yet), so it must release the same way.
+    Model.objects.create(model_name="m")
+    small = Server.objects.create(
+        model_id=None, base_url="http://small.example", is_online=True, context_window=1000,
+    )
+    large = Server.objects.create(
+        model_id=None, base_url="http://large.example", is_online=True, context_window=100000,
+    )
+
+    service = ProxyService(chooser=_ChooserInOrder())
+
+    def fake_request(self_inner, method, url, **kwargs):
+        if "small.example" in url:
+            return _make_upstream(400, b'{"error": {"message": "context window 1000 exceeded"}}')
+        upstream = _make_upstream(200)
+        upstream.iter_content = lambda chunk_size=8192: iter([b"data: [DONE]\n\n"])
+        return upstream
+
+    monkeypatch.setattr(CancellableUpstreamRequest, "request", fake_request)
+
+    django_request = MagicMock()
+    django_request.method = "POST"
+    django_request.headers = {}
+    django_request.META = {"QUERY_STRING": ""}
+    django_request.client_disconnect_tracker = None
+
+    parsed = MagicMock(stream=True, body=b"{}", model_name="m", estimated_full_body_tokens=0)
+    response = service.forward(django_request, "chat/completions", parsed, None, None, None)
+
+    list(response.streaming_content)
+    small.refresh_from_db()
+    large.refresh_from_db()
+    assert small.workload == 0
+    assert large.workload == 0
+
+
+def test_workload_released_when_context_overflow_exhausts_all_servers(monkeypatch):
+    # No larger-window server exists: every tried server overflows and the
+    # real upstream 400 surfaces. Each attempt must still release.
+    Model.objects.create(model_name="m")
+    first = Server.objects.create(
+        model_id=None, base_url="http://first.example", is_online=True, context_window=1000,
+    )
+    second = Server.objects.create(
+        model_id=None, base_url="http://second.example", is_online=True, context_window=1000,
+    )
+
+    service = ProxyService(chooser=_ChooserInOrder())
+
+    def fake_request(self_inner, method, url, **kwargs):
+        return _make_upstream(400, b'{"error": {"message": "context window 1000 exceeded"}}')
+
+    monkeypatch.setattr(CancellableUpstreamRequest, "request", fake_request)
+
+    django_request = MagicMock()
+    django_request.method = "POST"
+    django_request.headers = {}
+    django_request.META = {"QUERY_STRING": ""}
+    django_request.client_disconnect_tracker = None
+
+    # A body with an explicit max_tokens lets the output ladder step down and
+    # try the servers again — the same leak on each rung.
+    parsed = MagicMock(stream=False, body=b'{"max_tokens": 99999}', model_name="m", estimated_full_body_tokens=0)
+    response = service.forward(django_request, "chat/completions", parsed, None, None, None)
+
+    assert response.status_code == 400
+    first.refresh_from_db()
+    second.refresh_from_db()
+    assert first.workload == 0
+    assert second.workload == 0
+
+
 def _make_stale_processing(target_pod_ip: str, model_id: int, minutes_ago: int = 30) -> RequestRecord:
     record = RequestRepository.create_processing(ip_id=1, model_id=model_id, is_stream=False, user_agent="t")
     stale_time = timezone.now() - timedelta(minutes=minutes_ago)
