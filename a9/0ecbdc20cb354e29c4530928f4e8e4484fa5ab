@@ -1,0 +1,42 @@
+config.yaml
+  h_07408582607f7f 59
+docs/api_endpoints.md
+  h_07408582607f7f 221,223
+docs/configuration.md
+  h_07408582607f7f 62,153,157
+docs/database_schema.md
+  h_07408582607f7f 80,96-97
+docs/management_commands.md
+  h_07408582607f7f 60-66
+docs/tests.md
+  h_07408582607f7f 50
+router/admission/checks.py
+  h_07408582607f7f 70-100,113-115
+router/admission/cmdb.py
+  h_07408582607f7f 59-63,80-85,118-122
+router/api/views.py
+  h_07408582607f7f 105
+router/config.py
+  h_07408582607f7f 67
+router/management/commands/refresh_user_info.py
+  h_07408582607f7f 1-2,5-6,8-9,12-16,20-25,57-63,101-106,108-120,123-128,131-144,146-147,152,161-164,166-173,176-183,186-199,201,204-226,244,265-266,269-272
+router/repositories/user_ips.py
+  h_07408582607f7f 14-22,104,106-110
+tests/conftest.py
+  h_07408582607f7f 15,125-135
+tests/test_identity.py
+  h_07408582607f7f 442-443
+tests/test_refresh_user_info_command.py
+  h_07408582607f7f 3,5-6,8,10-43,47-48,51-52,58,64-65,69-71,75-76,79-80,86,91-93,98,102,109-250,254-255,264,269,274,276,280-281,285-286,295,300,304-305,307-308,313,319,324-420,424-425,432,441,448,452-453,456,464,468-469,473,476-477,480,487,491-492,496-497,504,513,523,527-634
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "a90ecbdc20cb354e29c4530928f4e8e4484fa5ab",
+  "prompts": {},
+  "humans": {
+    "h_07408582607f7f": {
+      "author": "Tianyu Lou <nlouty@gmail.com>"
+    }
+  }
+}
