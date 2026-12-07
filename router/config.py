@@ -64,7 +64,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "block_max_version": "1.2.26",
     },
     "admission": {
-        "allow_when_user_info_missing": True,
+        "allow_when_user_info_missing": False,
         "user_info_missing_message": "Access denied, you do not have permission",
     },
     "router": {

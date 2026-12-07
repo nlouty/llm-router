@@ -12,6 +12,15 @@ class UserIPRepository:
         return UserIP.objects.filter(ip_id=ip_id, is_valid=True, deleted_at__isnull=True).first()
 
     @staticmethod
+    def get_any_by_ip_id(ip_id: int) -> UserIP | None:
+        """Any non-deleted IP-backed row for the IP, valid or not.
+
+        Used by the CMDB refresh, which must see an invalidated row to decide
+        whether to revive it — ``get_by_ip_id`` hides exactly those rows.
+        """
+        return UserIP.objects.filter(ip_id=ip_id, deleted_at__isnull=True).first()
+
+    @staticmethod
     def get_by_employee_no(employee_no: str) -> UserIP | None:
         return UserIP.objects.filter(employee_no=employee_no, is_valid=True, deleted_at__isnull=True).first()
 
@@ -92,11 +101,13 @@ class UserIPRepository:
 
     @staticmethod
     def deactivate_by_id(user_ip_id: int) -> bool:
-        """Set ``is_valid = false`` on an active key row by id (soft).
+        """Set ``is_valid = false`` on an active row by id (soft).
 
-        Revokes the row the request resolved to, which may carry no
-        ``employee_no`` of its own (borrowed identity); like every key
-        invalidation the row survives as a tombstone.
+        Works for both row kinds: it revokes the key row a request resolved
+        to (which may carry no ``employee_no`` of its own — borrowed
+        identity), and the IP-backed row the CMDB refresh finds without an
+        authorized holder. Like every invalidation the row survives as a
+        tombstone.
         """
         obj = UserIP.objects.filter(id=user_ip_id, is_valid=True, deleted_at__isnull=True).first()
         if obj is None:

@@ -56,7 +56,11 @@ class CMDBService:
                     "vip": bool,            # identity-based VIP flag
                 }
 
-        @retval None When the IP has no CMDB record.
+        @retval None When the IP has no CMDB record. ``manage.py
+            refresh_user_info`` treats this as "no holder" and deactivates the
+            IP-backed row (unless the recorded employee is whitelisted), so
+            return ``None`` only for a definitive "no record" — raise on
+            transient failures instead, the refresh then skips the row.
         @throw NotImplementedError In the public dummy adapter; override in an
             internal adapter to enable IP-backed refresh.
         """
@@ -73,7 +77,12 @@ class CMDBService:
         @param employee_no Employee number that owns the key, e.g. ``"E0001"``.
         @retval dict Same shape as ``fetch_user_data``: ``user_name``,
             ``user_charge``, ``employee_no``, ``department_id``, ``vip``.
-        @retval None When the employee has no CMDB record.
+        @retval None When the employee has no CMDB record. ``manage.py
+            refresh_user_info`` treats this as "employee gone" and deactivates
+            the key row (unless whitelisted — whitelist-bypass rows exist for
+            employees CMDB cannot resolve), so return ``None`` only for a
+            definitive "no record" — raise on transient failures instead, the
+            refresh then skips the row.
         @throw NotImplementedError In the public dummy adapter; override in an
             internal adapter to enable API-key-backed refresh.
         """
@@ -106,6 +115,11 @@ class CMDBService:
 
         Iterates all non-deleted IPs and calls ``fetch_and_save_user`` on each,
         pausing ``cmdb.refresh_interval_between_ips_seconds`` between lookups.
+        This is the ``POST /api/refresh_user_info`` crawl; it does not run the
+        deactivation rules of ``manage.py refresh_user_info`` — an internal
+        ``fetch_and_save_user`` that persists ``user_ips`` rows owns that
+        itself (``AdmissionService.verify_row_authorization`` /
+        ``whitelist_rescues`` are the shared gate).
 
         @return None.
         """
