@@ -52,6 +52,11 @@ class _PrefixMatch:
     # rid of the entry that produced scope_ratio; set alongside it so the
     # recorded (prefix_cache, last_match) pair describes one entry.
     scope_request_id: Any = None
+    # ids of the members of the winning cluster that hold an entry on this
+    # text (issue #362): the eviction targets when the request turns out to
+    # be a consecutive cache miss. Set alongside scope_ratio; None outside
+    # the scope paths.
+    scope_server_ids: list[int] | None = None
     # "local" (the selected server holds the KV in its own DRAM) or "rdma"
     # (the KV is pulled from the cluster pool). None = no prefix reused.
     delivery: str | None = None
@@ -86,6 +91,18 @@ class PrefixCachePrebleServerChooser(LeastConnectionServerChooser):
     # construction, so they neither queue behind long new prefills on
     # n-prefillers nor block cached traffic for long.
     SMALL_REQUEST_TOKEN_LIMIT = 16 * 1024
+
+    # Consecutive cache-miss eviction (issue #362). A successful request whose
+    # predicted hit ratio (prefix_cache) exceeded the predicted threshold but
+    # whose actual ratio (final_prefix_cache / input_token_cnt, upstream usage)
+    # fell below the actual threshold is a misprediction. When the request that
+    # wrote the matched entry (last_match) mispredicted the same way, the
+    # winning scope demonstrably keeps losing this conversation's KV between
+    # turns: its entries are removed so the next turn is routed as a
+    # brand-new request instead of being steered back to it. One
+    # misprediction alone is noise.
+    EVICTION_PREDICTED_HIT_THRESHOLD = 0.9
+    EVICTION_ACTUAL_HIT_THRESHOLD = 0.8
 
     def __init__(
         self,
@@ -233,11 +250,23 @@ class PrefixCachePrebleServerChooser(LeastConnectionServerChooser):
             if match.scope_ratio is not None
             else match.server_match_request_ids.get(selected.id)
         )
+        # The servers whose entries that pair relies on (issue #362): the
+        # recorded pair and its writers stay in lockstep — the same
+        # scope/standalone split decides both, and no entry means no writer.
+        if context.last_match is None:
+            context.matched_server_ids = ()
+        elif match.scope_ratio is not None:
+            context.matched_server_ids = (
+                tuple(match.scope_server_ids) if match.scope_server_ids else (selected.id,)
+            )
+        else:
+            context.matched_server_ids = (selected.id,)
 
     @staticmethod
     def _clear_prefix_context(context: ServerSelectionContext) -> None:
         context.prefix_cache = 0.0
         context.last_match = None
+        context.matched_server_ids = ()
 
     def _cache_key(self, model_key: str, prefix_hash: str) -> str:
         return f"{self._cache_key_namespace}:{model_key}:{prefix_hash}"
@@ -556,6 +585,16 @@ class PrefixCachePrebleServerChooser(LeastConnectionServerChooser):
         ]
         match.scope_ratio = match.cluster_ratios[scope_group]
         match.scope_request_id = match.cluster_request_ids.get(scope_group)
+        # Every member with an entry on this text shares the one pool the
+        # placement draws its KV from: a pool that lost the KV makes all of
+        # their claims equally stale. Evicting only the argmax writer left a
+        # busy n-prefiller's older entry alive, and the conversation alternated
+        # holder -> p-switch -> miss forever (#363 review).
+        match.scope_server_ids = [
+            server.id
+            for server in group_servers
+            if match.server_match_ratios.get(server.id, 0.0) > 0
+        ]
         if match.scope_ratio > self.primary_match_threshold:
             origin = self._scope_origin_server(available, match, scope_group)
             selected = self._choose_cached(available, match, group_servers, origin)
@@ -571,6 +610,7 @@ class PrefixCachePrebleServerChooser(LeastConnectionServerChooser):
             # counts as a new prefill on it (issue #346).
             match.scope_ratio = None
             match.scope_request_id = None
+            match.scope_server_ids = None
             match.delivery = None
             match.switched_from = None
             return selected
@@ -944,6 +984,12 @@ class PrefixCachePrebleServerChooser(LeastConnectionServerChooser):
             return
 
         model_key = context.model_name or str(context.model_id or "")
+        misses = self._consecutive_misprediction(context)
+        if misses is not None:
+            # Evict instead of writing: a fresh entry for the selected server
+            # would steer the conversation's next turn right back here.
+            self._evict_matched_entry(model_key, prefix_data, request_chars, context, misses)
+            return
         raw_cache_time = getattr(server, "cache_time", 3600)
         cache_time = 3600 if raw_cache_time is None else int(raw_cache_time)
         field_value = json.dumps({"exp": time.time() + cache_time, "rid": context.request_id})
@@ -959,6 +1005,120 @@ class PrefixCachePrebleServerChooser(LeastConnectionServerChooser):
             pipe.execute()
         except Exception as e:
             logger.error("[PrefixCachePreble] Redis HSET failed: %s", e)
+
+    def _consecutive_misprediction(
+        self, context: ServerSelectionContext
+    ) -> tuple[tuple[float, float], tuple[float, float]] | None:
+        """Issue #362: both this request and the one that wrote its matched
+        entry (last_match) mispredicted — predicted hit ratio above
+        EVICTION_PREDICTED_HIT_THRESHOLD, actual ratio (final_prefix_cache /
+        input_token_cnt) below EVICTION_ACTUAL_HIT_THRESHOLD.
+
+        Returns ``((predicted, actual) of this request, (predicted, actual)
+        of last_match)`` when consecutive, else None. Cheap-to-expensive:
+        the predicted gate is in-memory (cold and partial requests never
+        touch the DB), this request's record is read before the previous
+        one, and any undefined ratio — no last_match, unknown id, not a
+        success, zero input tokens — counts as "not a misprediction".
+        """
+        if context.prefix_cache <= self.EVICTION_PREDICTED_HIT_THRESHOLD:
+            return None
+        last_match = context.last_match
+        if last_match is None or last_match == context.request_id:
+            return None
+        from router.repositories.requests import RequestRepository
+
+        current = RequestRepository.prefix_hit_outcome(context.request_id)
+        if not self._is_misprediction(current):
+            return None
+        previous = RequestRepository.prefix_hit_outcome(last_match)
+        if not self._is_misprediction(previous):
+            return None
+        return current, previous
+
+    def _is_misprediction(self, outcome: tuple[float, float] | None) -> bool:
+        if outcome is None:
+            return False
+        predicted, actual = outcome
+        return (
+            predicted > self.EVICTION_PREDICTED_HIT_THRESHOLD
+            and actual < self.EVICTION_ACTUAL_HIT_THRESHOLD
+        )
+
+    def _evict_matched_entry(
+        self,
+        model_key: str,
+        prefix_data: list[tuple[str, int]],
+        request_chars: str,
+        context: ServerSelectionContext,
+        misses: tuple[tuple[float, float], tuple[float, float]],
+    ) -> None:
+        """Remove the winning scope's entries for the matched prefix instead
+        of writing this request's entry (issue #362), so the conversation's
+        next turn is routed as brand-new.
+
+        Scope-wide, never key-wide — ``HDEL`` of the scope's fields, never
+        ``DEL`` of the key: the first blocks (system prompt, tool
+        definitions) are shared by every conversation of a client, and only
+        this scope's entries misled this conversation; other servers' entries
+        for the same blocks stay valid for their own conversations. Within
+        the scope every member with an entry goes (``matched_server_ids``),
+        not just the argmax writer: a shared-pool cluster draws the KV it
+        reuses from one pool, so when both the holder and a p-switch target
+        missed, every member's claim on this prefix is equally stale — and a
+        surviving older entry (the busy n-prefiller's, say) would re-anchor
+        the conversation on the very next turn (#363 review). Only blocks
+        inside the matched prefix lose their fields, so a longer entry
+        another conversation wrote on the same server is left alone, and
+        each affected server keeps the monotonicity the read-side binary
+        search assumes (no entry at any block of the matched prefix). The
+        selected server's fresh entry is not written either (the caller
+        returns before the HSET).
+        """
+        server_ids = context.matched_server_ids
+        if not server_ids:
+            # Cannot happen with a recorded last_match (its scope's holders
+            # are always set alongside); if it ever does, say so instead of
+            # dropping the write without a trace.
+            logger.warning(
+                "[PrefixCachePreble] consecutive cache miss request_id=%s names no "
+                "scope holder; nothing evicted and no entry written",
+                context.request_id,
+            )
+            return
+        fields = [str(server_id) for server_id in server_ids]
+        # prefix_cache is prefix_data[index][1] / len(request_chars) at the
+        # winning block index (scope ratio on cluster paths); recover that
+        # block count, with a slack for the round trip through the ratio.
+        matched_chars = context.prefix_cache * len(request_chars) + 0.5
+        try:
+            pipe = self._redis_client.pipeline(transaction=False)
+            for prefix_hash, char_len in prefix_data:
+                if char_len <= matched_chars:
+                    pipe.hdel(self._cache_key(model_key, prefix_hash), *fields)
+            pipe.execute()
+        except Exception as e:
+            logger.error("[PrefixCachePreble] Redis HDEL failed: %s", e)
+            return
+        (predicted, actual), (prev_predicted, prev_actual) = misses
+        logger.info(
+            "[PrefixCachePreble] consecutive cache miss: request_id=%s predicted=%.4f "
+            "actual=%.4f, last_match=%s predicted=%.4f actual=%.4f; removed server_ids=%s "
+            "entries on the matched prefix (%d chars, model=%s) so the next turn is routed as new",
+            context.request_id, predicted, actual, context.last_match,
+            prev_predicted, prev_actual, list(server_ids), int(matched_chars), model_key,
+        )
+        if context.request_id:
+            append_request_log(context.request_id, json.dumps({
+                "event": "prefix_cache_evicted",
+                "model_key": model_key,
+                "server_ids": list(server_ids),
+                "last_match": context.last_match,
+                "predicted": round(predicted, 4),
+                "actual": round(actual, 4),
+                "last_match_predicted": round(prev_predicted, 4),
+                "last_match_actual": round(prev_actual, 4),
+            }, ensure_ascii=False))
 
     def _get_prefix_hashes(self, text: str) -> list[tuple[str, int]]:
         results = []
