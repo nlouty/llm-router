@@ -3,8 +3,8 @@ from django.utils import timezone
 from router.models import Model, RequestRecord, Server
 from router.repositories.servers import ServerRepository
 from router.route_algorithm.base import ServerSelectionContext
-from router.services.disconnect import DisconnectScope
-from router.services.proxy import _RetryState
+from router.forwarding.transport.relay import DisconnectScope
+from router.forwarding.facade import _RetryState
 
 
 def _server(base_url, role="mixed", group_id=None, workload=0, active_tokens=0.0, **kwargs):
@@ -179,7 +179,7 @@ class TestDecoderCircuitRecovery:
         # Regression for #192: a decoder must recover from half_open on a
         # successful decode. Decode success previously only recorded success on
         # the prefiller, leaving the decoder stuck half_open indefinitely.
-        from router.services.circuit_breaker import CircuitBreakerService
+        from router.governance.breaker import CircuitBreakerService
 
         decoder = _server(
             "http://d-rec", role="decoder", group_id="g1",

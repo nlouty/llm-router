@@ -67,7 +67,7 @@ router/
 │   ├── contracts.py                 所有层共享的冻结数据类（见 §5）
 │   ├── domain/                      纯规则，无 I/O
 │   │   ├── outcomes.py              Outcome 分类 · RetryPlan 规划 · 失败策略标志 · 上下文溢出检测
-│   │   ├── body.py                  请求体编解码（token 上限字段规则、模型改写、PD 请求体、日志脱敏）
+│   │   ├── body.py                  请求体编解码（token 上限字段规则、模型改写、PD 请求体、非 UTF-8 请求体标记）
 │   │   └── usage.py                 usage 提取（JSON / SSE）、假成功规则、cached_tokens 改写
 │   ├── transport/                   I/O 适配器
 │   │   ├── http.py                  URL 构造 · Timeouts · 时限夹取 · 唯一的上游发送
@@ -81,6 +81,7 @@ router/
 │   ├── rewrite.py                   auto 路由入口、请求体同步、tokenizer 计数、external hook-2
 │   ├── proxy.py                     Proxy：通用开头 → 按 Target.kind 分支 → 通用收尾
 │   ├── attempt.py                   Attempt（单次尝试的簿记与收尾）· AttemptStreamCallbacks
+│   ├── facade.py                    ProxyService：内核的公开 facade（组合根 + 入口 + 测试接缝）
 │   └── paths/
 │       ├── pd_mix.py                单节点路径
 │       ├── pd_disaggregation.py     prefill → 选 decoder → decode，含 KV 传输 recompute 循环
@@ -91,10 +92,9 @@ router/
 │   ├── least_connection.py · prefix_cache_preble.py · auto.py
 │   └── probe.py                     RoutingProbe Protocol · ProbeResponse
 │
-├── observability/                   request_id contextvar · 按请求日志文件 · 日志 handler
-├── breaker.py                       服务器熔断策略
+├── governance/                      服务器池运行时状态：health.py（健康探测）· vip.py（VIP 池伸缩）· breaker.py（熔断策略）
+├── observability/                   request_id contextvar · 按请求日志文件 · 日志 handler · events.py（事件日志辅助）· redact.py（日志脱敏）
 ├── load.py                          effective_weight（容量归一化）
-├── services/                        ProxyService（内核的公开 facade）+ proxy_response / proxy_logging 辅助 + 再导出 shim
 ├── repositories/                    纯持久化（servers、requests、external、models、user_ips、ips、whitelist、departments、…）
 ├── utils/                           纯辅助（headers、目标串编解码、token 估算、session id、加密）
 ├── api/ · management/               管理与统计 API、管理命令
@@ -107,14 +107,16 @@ router/
 
 | 层 | 可以 import | 不能 import |
 |---|---|---|
-| `views.py` | `admission`、`services.proxy`（facade） | ORM、内核内部 |
-| `admission/` | `repositories`、`observability`、`utils`、`config`、`models`、`forwarding.contracts`、`forwarding.ledger`（建记录）、`forwarding.contexts`（`AdmittedRequest`、`Target`）、`route_algorithm.auto`（强制会话判定） | `api`、`services`（日志辅助除外）、转发内核（`dispatch` / `proxy` / `attempt` / `paths`） |
+| `views.py` | `admission`、`forwarding.facade` | ORM、内核内部 |
+| `admission/` | `repositories`、`observability`、`utils`、`config`、`models`、`forwarding.contracts`、`forwarding.ledger`（建记录）、`forwarding.contexts`（`AdmittedRequest`、`Target`）、`route_algorithm.auto`（强制会话判定） | `api`、`services`（已退役，不得回归）、转发内核（`dispatch` / `proxy` / `attempt` / `paths` / `facade`） |
 | `forwarding/domain/` | `forwarding.contracts`、同层模块 | `router` 内其他任何模块、Django |
 | `forwarding/transport/` | `contracts`、`domain`、`config`、`utils` | `repositories`、`ledger`、内核模块、`services`、`admission` |
-| `forwarding/ledger.py` | `contracts`、`domain`、`repositories`、`breaker`、`models` | `transport`、内核模块、`services` |
+| `forwarding/ledger.py` | `contracts`、`domain`、`repositories`、`governance.breaker`、`models` | `transport`、内核模块、`services` |
 | 内核（`contexts`、`dispatch`、`proxy`、`attempt`、`rewrite`、`paths`） | 以上全部 | `repositories`（只能经 `ledger`）、`api` |
 | `route_algorithm/`（对 forwarding） | `forwarding.contracts`、`forwarding.domain` | `transport`、`ledger`、内核 |
-| `repositories/`、`observability/`、`utils/`、`breaker.py`、`load.py` | — | `services`、`api`、`admission`、forwarding |
+| `repositories/`、`observability/`、`utils/`、`load.py` | — | `services`、`api`、`admission`、`governance`、forwarding |
+| `governance/` | `config`、`models`、`repositories`、`observability`、`route_algorithm`、`utils` | `services`、`api`、`admission`、forwarding（`contracts` 除外） |
+| `api/` | `admission.checks` / `admission.cmdb`、`repositories`、`models`、`governance`、`reporting`、`utils`、`observability`、`config`（`api/urls.py` 另可引用 `views`） | forwarding、`route_algorithm`、`services` |
 
 这些规则由 `tests/test_architecture.py` 断言。
 
@@ -327,6 +329,8 @@ class RequestLedger:                          # 对 requests 行的每一次写�
     create_processing(...) · set_route(...) · set_router_result(...) · set_vip(...) · set_estimate_tokens(...)
     record_attempt(...) · record_choosing_latency_once() · set_phase(...) · record_ttft(...) · record_prefill(...)
     record_decode_latency(...) · set_final_prefix_cache(...) · finish(...) · finish_success(...)
+    finish_no_candidates(...) · finish_upstream_error(...) · finish_retry_failure(...) · finish_client_closed()
+    finish_stream_success(...) · finish_stream_total_timeout(...) · finish_stream_client_disconnected(...)   # 终态写入的唯一入口
 ```
 
 ### 5.8 RoutingProbe
@@ -336,7 +340,7 @@ class RoutingProbe(Protocol):
     def ask(self, ctx, routing_model, payload: dict, *, timeout: float | None = None) -> ProbeResponse
 ```
 
-### 5.9 ProxyService——公开 facade（`services/proxy.py`）
+### 5.9 ProxyService——公开 facade（`forwarding/facade.py`）
 
 ```python
 ProxyService().forward(django_request, path, parsed, ip_id, model, user_agent, ...)   # 历史入口：建记录，然后 forward_admitted
@@ -345,7 +349,7 @@ ProxyService().forward_internal(body, model) -> HttpResponse                    
 ProxyService().ask(ctx, routing_model, payload, timeout=None) -> ProbeResponse      # RoutingProbe 实现
 ```
 
-它还拥有内核读取的配置属性（`timeouts`、`max_attempts_per_request`、`context_overflow_output_fallbacks`、`opencode_failure_delay`、`llm_choosing_timeout`）、代表 Dispatch 进行的候选/VIP 选择，以及单节点路径使用的 `_perform_request` 发送接缝。
+它还拥有内核读取的配置属性（`timeouts`、`opencode_failure_delay`、`llm_choosing_timeout`；`max_attempts_per_request` 与 `context_overflow_output_fallbacks` 存放在 Dispatch 上、`tokenizer_enabled` 存放在 Rewrite 上，facade 以属性转发出它们），以及单节点路径使用的 `_perform_request` 发送接缝。候选池 / VIP 池选择、无候选处理与 VIP 缩容（`after_finish`）归 Dispatch；按模型选择后的 tokenizer 计数归 Rewrite。
 
 ---
 
@@ -404,7 +408,7 @@ ProxyService().ask(ctx, routing_model, payload, timeout=None) -> ProbeResponse  
 
 ### 7.3 Handler
 
-`apps.ready()` 调用 `install_request_log_handlers()`，把请求文件 handler（按"上下文中有 request id"过滤）和 ERROR 控制台 handler 挂到发出请求作用域诊断的日志器上（`admission.gate`、`forwarding.paths.pd_disaggregation`、`route_algorithm.prefix_cache_preble`、`services.proxy`）。import 模块从不修改日志层级。
+`apps.ready()` 调用 `install_request_log_handlers()`，把请求文件 handler（按"上下文中有 request id"过滤）和 ERROR 控制台 handler 挂到发出请求作用域诊断的日志器上（`admission.gate`、`forwarding.paths.pd_disaggregation`、`route_algorithm.prefix_cache_preble`、`forwarding.facade`）。import 模块从不修改日志层级。
 
 ### 7.4 事件词表
 

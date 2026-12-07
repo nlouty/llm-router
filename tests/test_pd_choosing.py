@@ -14,8 +14,8 @@ from unittest.mock import MagicMock
 from router.models import Model, RequestRecord, Server
 from router.repositories.requests import LLM_CHOOSING_IP_ID
 from router.route_algorithm.base import ServerSelectionContext
-from router.services.cancellable_upstream import CancellableUpstreamRequest
-from router.services.proxy import ProxyService
+from router.forwarding.transport.cancellable import CancellableUpstreamRequest
+from router.forwarding.facade import ProxyService
 
 
 class _FirstChooser:
@@ -151,7 +151,7 @@ def test_llm_choosing_skips_decoders_and_uses_mixed_server(monkeypatch):
         return upstream
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 
@@ -192,7 +192,7 @@ def test_llm_choosing_does_not_recurse_when_routing_model_has_auto_flag(monkeypa
         return upstream
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 

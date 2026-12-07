@@ -1,8 +1,13 @@
+"""Per-request event-log helpers (design doc §3.11): attempt / route /
+failure events, request-context logging with header and body redaction.
+
+Moved from ``services/proxy_logging.py`` (Phase C2); behaviour unchanged.
+"""
 from __future__ import annotations
 
 import json
 
-from router.forwarding.domain.body import redact_for_log
+from router.observability.redact import redact_for_log
 from router.observability.request_log import append_request_log
 
 

@@ -21,7 +21,6 @@ from router.forwarding.contracts import AttemptDetails, Outcome, PathResult
 from router.forwarding.transport.exchange import EagerResult
 from router.forwarding.domain.outcomes import FailurePolicy, extract_fail_reason
 from router.forwarding.domain.usage import usage_from_json
-from router.services import proxy_logging
 from router.observability.request_log import append_request_log
 
 logger = logging.getLogger(__name__)
@@ -146,10 +145,10 @@ class _ExternalStreamCallbacks(AttemptStreamCallbacks):
         self._finish_success(chunks)
 
     def _finish_success(self, chunks: list[bytes]) -> None:
-        from router.services import proxy_response
-
-        proxy_response.finish_stream_success(
-            self.a.ctx.record, self.status_code, self.reason, chunks, self.target_key,
+        # No model name on the terminal row: a provider-only name must never
+        # create a ``models`` row (``finish_stream_success`` would do so).
+        self.a.ledger.finish_stream_success(
+            self.status_code, self.reason, chunks, self.target_key,
             None, self.a.ctx.state.attempts, self.a.ctx.selection, self.a.ttft_ms,
         )
 
@@ -163,8 +162,6 @@ class _ExternalStreamCallbacks(AttemptStreamCallbacks):
         self._record_failure()
 
     def on_unhandled(self, exc: BaseException) -> None:
-        from router.services import proxy_response
-
         fail_reason = f"unhandled external stream {type(exc).__name__}: {exc}"[:200]
         logger.error(
             "external stream unhandled %s request_id=%s: %s",
@@ -174,7 +171,6 @@ class _ExternalStreamCallbacks(AttemptStreamCallbacks):
             self.a.ledger.finish(502, fail_reason, target_key=self.target_key, attempt_count=self.a.ctx.state.attempts)
         except Exception:  # noqa: BLE001
             logger.exception("failed to finish external streaming record %s after unhandled exception", self.a.ctx.request_id)
-        _ = proxy_response
 
     def _record_failure(self) -> None:
         self.a.servers.record_failure(self.a.target)

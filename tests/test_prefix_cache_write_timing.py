@@ -13,8 +13,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from router.models import Model, Server
-from router.services.cancellable_upstream import CancellableUpstreamRequest
-from router.services.proxy import ProxyService
+from router.forwarding.transport.cancellable import CancellableUpstreamRequest
+from router.forwarding.facade import ProxyService
 
 
 class _SpyChooser:
@@ -63,7 +63,7 @@ def test_non_stream_prefix_cache_write_waits_for_response_close(monkeypatch):
         return upstream
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
     service = ProxyService(chooser=spy)

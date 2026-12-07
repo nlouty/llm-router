@@ -5,7 +5,7 @@ from django.utils import timezone
 from router.config import APP_CONFIG
 from router.models import Server
 from router.repositories.servers import ServerRepository
-from router.services.circuit_breaker import CircuitBreakerService
+from router.governance.breaker import CircuitBreakerService
 
 
 class TestCircuitBreakerFailureCounting:

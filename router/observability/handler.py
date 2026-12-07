@@ -59,7 +59,7 @@ REQUEST_FILE_LOGGER_NAMES = (
     "router.admission.gate",
     "router.forwarding.paths.pd_disaggregation",
     "router.route_algorithm.prefix_cache_preble",
-    "router.services.proxy",
+    "router.forwarding.facade",
 )
 
 

@@ -2,13 +2,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from router.forwarding.domain.body import NON_UTF8_FAIL_REASON, request_non_utf8_fail_reason
+from router.forwarding.ledger import RequestLedger
 from router.repositories.requests import RequestRepository
-from router.services.proxy_response import (
-    NON_UTF8_FAIL_REASON,
-    finish_normal_success,
-    finish_stream_success,
-    request_non_utf8_fail_reason,
-)
 
 
 def _context(body: bytes):
@@ -40,8 +36,8 @@ def test_finish_normal_success_marks_invalid_utf8_request():
     )
     content = b'{"usage": {"prompt_tokens": 1, "completion_tokens": 2}}'
 
-    finish_normal_success(
-        record, content, None, _context(b'{"messages": "bad \xe9"}'),
+    RequestLedger(record).finish_normal_success(
+        content, None, _context(b'{"messages": "bad \xe9"}'),
         200, "OK", "http://upstream", 1,
     )
 
@@ -57,8 +53,8 @@ def test_finish_normal_success_clean_when_request_is_valid_utf8():
     )
     content = b'{"usage": {"prompt_tokens": 1, "completion_tokens": 2}}'
 
-    finish_normal_success(
-        record, content, None, _context('{"messages": "你好"}'.encode("utf-8")),
+    RequestLedger(record).finish_normal_success(
+        content, None, _context('{"messages": "你好"}'.encode("utf-8")),
         200, "OK", "http://upstream", 1,
     )
 
@@ -77,8 +73,8 @@ def test_finish_stream_success_marks_invalid_utf8_request():
         b"data: [DONE]\n\n",
     ]
 
-    finish_stream_success(
-        record, 200, "OK", chunks, "http://upstream", None, 1,
+    RequestLedger(record).finish_stream_success(
+        200, "OK", chunks, "http://upstream", None, 1,
         _context(b'{"messages": "bad \xe9"}'),
     )
 

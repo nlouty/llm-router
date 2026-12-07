@@ -4,7 +4,7 @@ from datetime import datetime
 import pytest
 
 from router.observability import request_log as request_logger
-from router.services import proxy_logging
+from router.observability import events
 
 
 @pytest.fixture(autouse=True)
@@ -43,7 +43,7 @@ def test_log_request_context_drops_messages_keeps_tools_and_options(tmp_path, mo
         "User-Agent": "opencode/1.0",
     }
 
-    proxy_logging.log_request_context(
+    events.log_request_context(
         777, "POST", "/v1/chat/completions", headers, json.dumps(body).encode("utf-8")
     )
 
@@ -68,7 +68,7 @@ def test_log_request_context_drops_messages_keeps_tools_and_options(tmp_path, mo
 def test_log_request_context_handles_non_json_body(tmp_path, monkeypatch):
     monkeypatch.setitem(request_logger.APP_CONFIG, "log_path", str(tmp_path))
 
-    proxy_logging.log_request_context(777, "POST", "/v1/x", {}, b"not-json-payload")
+    events.log_request_context(777, "POST", "/v1/x", {}, b"not-json-payload")
 
     body_str = _log_lines(tmp_path)[0]["request_body"]
     assert body_str == "not-json-payload"
@@ -77,7 +77,7 @@ def test_log_request_context_handles_non_json_body(tmp_path, monkeypatch):
 def test_log_request_context_handles_empty_body(tmp_path, monkeypatch):
     monkeypatch.setitem(request_logger.APP_CONFIG, "log_path", str(tmp_path))
 
-    proxy_logging.log_request_context(777, "POST", "/v1/x", {}, b"")
+    events.log_request_context(777, "POST", "/v1/x", {}, b"")
 
     assert _log_lines(tmp_path)[0]["request_body"] == ""
 
@@ -87,7 +87,7 @@ def test_log_error_detail_redacts_request_but_keeps_response(tmp_path, monkeypat
     body = {"model": "gpt", "messages": [{"role": "user", "content": "hi"}], "tools": [1]}
     response = {"error": {"message": "context too long"}}
 
-    proxy_logging.log_error_detail(
+    events.log_error_detail(
         777, "POST", "http://upstream/v1/chat/completions",
         {"Authorization": "Bearer x", "Content-Type": "application/json"},
         json.dumps(body).encode("utf-8"), 400, json.dumps(response).encode("utf-8"),
@@ -116,7 +116,7 @@ def test_log_request_context_for_derives_from_context(tmp_path, monkeypatch):
         headers = {"User-Agent": "x", "Authorization": "Bearer y"}
         body = b'{"messages": [{"role": "user", "content": "z"}], "tools": []}'
 
-    proxy_logging.log_request_context_for(_Ctx())
+    events.log_request_context_for(_Ctx())
 
     payload = _log_lines(tmp_path)[0]
     assert payload["url"] == "/v1/chat/completions"

@@ -21,7 +21,7 @@ from typing import Any
 from django.http import HttpResponse, StreamingHttpResponse
 from django.utils import timezone
 
-from router.services import proxy_logging
+from router.observability import events
 from router.forwarding.contracts import (
     AttemptDetails,
     AttemptResult,
@@ -37,10 +37,10 @@ from router.forwarding.transport.finish import (
     error_response,
     response_from_headers,
 )
+from router.forwarding.domain.body import request_non_utf8_fail_reason
 from router.forwarding.domain.outcomes import EagerFacts, FailurePolicy, plan_eager
 from router.forwarding.transport.relay import RelayOutcome, relay_sse
 from router.forwarding.domain.usage import find_json_usage, find_sse_usage as find_stream_usage, is_fake_success, usage_from_json
-from router.services import proxy_response
 from router.admission.opencode import OpencodeVersionService
 from router.observability.request_log import flush_request_log
 
@@ -128,7 +128,7 @@ class Attempt:
                     self._mark_fake_success(status, stream=False)
                 elif target.success_policy is SuccessPolicy.IMMEDIATE:
                     self.servers.record_success(target)
-            proxy_logging.maybe_log_multi_server_route(ctx.request_id, ctx.state.attempted_server_ids, target.id)
+            events.maybe_log_multi_server_route(ctx.request_id, ctx.state.attempted_server_ids, target.id)
             self._maybe_delay_opencode(status)
             self.ledger.finish_success(
                 usage,
@@ -138,7 +138,7 @@ class Attempt:
                 model_id=ctx.model_id,
                 attempt_count=ctx.state.attempts,
                 router_result=ctx.router_result,
-                success_note=proxy_response.request_non_utf8_fail_reason(ctx.body),
+                success_note=request_non_utf8_fail_reason(ctx.body),
             )
             self._release()
             self._vip_after_finish()
@@ -151,7 +151,7 @@ class Attempt:
             self._log_status(status)
             if not result.breaker_accounted and ((status or 0) >= 500 or (self.policy & FailurePolicy.BREAKER_ON_4XX)):
                 self.servers.record_failure(target)
-            proxy_logging.maybe_log_multi_server_route(ctx.request_id, ctx.state.attempted_server_ids, target.id)
+            events.maybe_log_multi_server_route(ctx.request_id, ctx.state.attempted_server_ids, target.id)
             self._maybe_delay_opencode(status)
             self._remember_upstream(result, status, fail_reason, upstream_error)
             if retry is not None:
@@ -170,7 +170,7 @@ class Attempt:
             )
             self._release()
             self._vip_after_finish()
-            proxy_logging.log_error_detail(
+            events.log_error_detail(
                 ctx.request_id, ctx.method, self.exchange.url(), ctx.headers, ctx.body, status, result.content
             )
             return AttemptResult(
@@ -188,7 +188,7 @@ class Attempt:
             # per-attempt ``finally``), the record is not finished yet.
             if not result.breaker_accounted:
                 self.servers.record_failure(target)
-            proxy_logging.log_attempt(ctx.request_id, ctx.state.attempts, target.server, "read_timeout", False, reason="ReadTimeout")
+            events.log_attempt(ctx.request_id, ctx.state.attempts, target.server, "read_timeout", False, reason="ReadTimeout")
             ctx.state.last_status, ctx.state.last_reason = 504, "Gateway Timeout"
             self._release()
             return AttemptResult(outcome)
@@ -196,7 +196,7 @@ class Attempt:
         if outcome is Outcome.CONNECT_FAILED:
             if not result.breaker_accounted:
                 self.servers.record_failure(target)
-            proxy_logging.log_attempt(
+            events.log_attempt(
                 ctx.request_id, ctx.state.attempts, target.server, result.error_type or "ConnectionError",
                 retry is not None, reason=(result.fail_reason or "")[:500],
             )
@@ -207,7 +207,7 @@ class Attempt:
         if outcome is Outcome.UPSTREAM_ABORTED:
             if not result.breaker_accounted:
                 self.servers.record_failure(target)
-            proxy_logging.log_attempt(
+            events.log_attempt(
                 ctx.request_id, ctx.state.attempts, target.server, result.error_type or "RequestException",
                 False, reason=(result.fail_reason or "")[:500],
             )
@@ -277,7 +277,7 @@ class Attempt:
     def abort(self, exc: BaseException) -> AttemptResult:
         fail_reason = f"unhandled {type(exc).__name__}: {exc}"[:200]
         logger.error("proxy unhandled %s request_id=%s: %s", type(exc).__name__, self.ctx.request_id, str(exc)[:200])
-        proxy_logging.safe_append_request_log(
+        events.safe_append_request_log(
             self.ctx.request_id, f"proxy unhandled exception: {fail_reason}\n{traceback.format_exc()}"
         )
         self._release()
@@ -289,7 +289,7 @@ class Attempt:
         """The client is gone: nothing this attempt produces will be delivered.
         Finish as 499 (issue #323); no breaker record, no retry."""
         self._release()
-        proxy_response.finish_client_closed(self.ctx.record)
+        self.ledger.finish_client_closed()
         self._vip_after_finish()
         return AttemptResult(Outcome.CLIENT_CLOSED, HttpResponse(status=499))
 
@@ -298,12 +298,12 @@ class Attempt:
     # ------------------------------------------------------------------
 
     def _log_status(self, status: int | None) -> None:
-        proxy_logging.log_attempt(self.ctx.request_id, self.ctx.state.attempts, self.target.server, "status", False, status=status)
+        events.log_attempt(self.ctx.request_id, self.ctx.state.attempts, self.target.server, "status", False, status=status)
 
     def _mark_fake_success(self, status_code: int, *, stream: bool) -> None:
         self.ctx.state.last_status = status_code
         self.ctx.state.last_reason = "fake success"
-        proxy_logging.append_request_log(
+        events.append_request_log(
             self.ctx.request_id,
             json.dumps({
                 "event": "fake_success",
@@ -343,7 +343,7 @@ class Attempt:
             try:
                 hook(server, context, status_code)
             except Exception as exc:  # noqa: BLE001
-                proxy_logging.log_chooser_response_hook_error(context, server, status_code, exc)
+                events.log_chooser_response_hook_error(context, server, status_code, exc)
 
         attach_response_close_hook(response, callback)
 
@@ -392,56 +392,56 @@ class AttemptStreamCallbacks:
         self.a.servers.record_success(self.a.target)
 
     def _finish_success(self, chunks: list[bytes]) -> None:
-        proxy_response.finish_stream_success(
-            self.a.ctx.record, self.status_code, self.reason, chunks, self.target_key,
-            self.a.ctx.selection.model_name if self.a.ctx.selection is not None else None,
-            self.a.ctx.state.attempts, self.a.ctx.selection, self.a.ttft_ms,
+        model_name = self.a.ctx.selection.model_name if self.a.ctx.selection is not None else None
+        self.a.ledger.finish_stream_success(
+            self.status_code, self.reason, chunks, self.target_key,
+            model_name, self.a.ctx.state.attempts, self.a.ctx.selection, self.a.ttft_ms,
         )
 
     # -- timeouts / disconnects ---------------------------------------------------
 
     def on_total_timeout(self) -> None:
         self.a.servers.record_failure(self.a.target)
-        proxy_logging.log_request_context_for(self.a.ctx.selection)
+        events.log_request_context_for(self.a.ctx.selection)
 
     def finish_total_timeout(self) -> None:
-        proxy_response.finish_stream_total_timeout(self.a.ctx.record, self.target_key, self.a.ctx.state.attempts)
+        self.a.ledger.finish_stream_total_timeout(self.target_key, self.a.ctx.state.attempts)
 
     def on_client_closed(self) -> None:
-        proxy_response.finish_stream_client_disconnected(self.a.ctx.record, self.target_key, self.a.ctx.state.attempts)
+        self.a.ledger.finish_stream_client_disconnected(self.target_key, self.a.ctx.state.attempts)
 
     def on_read_timeout(self) -> None:
-        proxy_logging.log_request_context_for(self.a.ctx.selection)
+        events.log_request_context_for(self.a.ctx.selection)
         self.a.servers.record_failure(self.a.target)
         self.a.ctx.state.last_status, self.a.ctx.state.last_reason = 504, "Gateway Timeout"
 
     def finish_read_timeout(self) -> None:
-        proxy_response.finish_stream_read_timeout(
-            self.a.ctx.record, self.target_key, self.a.ctx.state.attempts, self.a.ctx.model, self.a.ctx.selection
+        self.a.ledger.finish_stream_read_timeout(
+            self.target_key, self.a.ctx.state.attempts, self.a.ctx.model, self.a.ctx.selection
         )
 
     def on_request_exception(self) -> None:
-        proxy_logging.log_request_context_for(self.a.ctx.selection)
+        events.log_request_context_for(self.a.ctx.selection)
         self.a.servers.record_failure(self.a.target)
         self.a.ctx.state.last_status, self.a.ctx.state.last_reason = 502, "Bad Gateway"
 
     def finish_request_exception(self) -> None:
-        proxy_response.finish_stream_request_exception(
-            self.a.ctx.record, "502 Bad Gateway", self.target_key, self.a.ctx.state.attempts, self.a.ctx.model, self.a.ctx.selection
+        self.a.ledger.finish_stream_request_exception(
+            "502 Bad Gateway", self.target_key, self.a.ctx.state.attempts, self.a.ctx.model, self.a.ctx.selection
         )
 
     def on_unhandled(self, exc: BaseException) -> None:
         fail_reason = f"unhandled stream {type(exc).__name__}: {exc}"[:200]
         logger.error("proxy stream unhandled %s request_id=%s: %s", type(exc).__name__, self.a.ctx.request_id, str(exc)[:200])
         try:
-            proxy_logging.safe_append_request_log(
+            events.safe_append_request_log(
                 self.a.ctx.request_id, f"proxy stream unhandled exception: {fail_reason}\n{traceback.format_exc()}"
             )
         except Exception:  # noqa: BLE001
             pass
         try:
-            proxy_response.finish_stream_request_exception(
-                self.a.ctx.record, "502 Bad Gateway", self.target_key, self.a.ctx.state.attempts, self.a.ctx.model, self.a.ctx.selection
+            self.a.ledger.finish_stream_request_exception(
+                "502 Bad Gateway", self.target_key, self.a.ctx.state.attempts, self.a.ctx.model, self.a.ctx.selection
             )
         except Exception:  # noqa: BLE001
             logger.exception("failed to finish streaming record %s after unhandled exception", self.a.ctx.request_id)

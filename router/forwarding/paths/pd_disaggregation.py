@@ -8,8 +8,8 @@ legs, phase columns — and talks to the rest of the kernel only through the
 ``servers``). To Proxy it exposes nothing but success-or-failure plus the
 details; Proxy never learns that a PD request has two legs.
 
-Replaces ``services/proxy_pd_forward.py`` (which reached back into
-``ProxyService`` for ten helpers). The leg senders ``_do_prefill`` and
+Replaces the former PD forward service (removed), which reached back into
+``ProxyService`` for ten helpers. The leg senders ``_do_prefill`` and
 ``_post_decode`` keep their signatures: they are the natural exchange points
 and the seams the tests use to inject fakes.
 """
@@ -47,7 +47,7 @@ from router.forwarding.domain.usage import (
     rewrite_sse_chunk_cached_tokens,
     usage_counts,
 )
-from router.services import proxy_logging, proxy_response
+from router.observability import events
 from router.observability.request_log import append_request_log, flush_request_log
 from router.utils.headers import build_upstream_headers
 from router.utils.target import server_target
@@ -295,7 +295,7 @@ class PdDisaggregation:
                 # candidates come from list_pd_holders, issue #248). The
                 # output-budget ladder cannot help a max_tokens=1 probe, so
                 # it is disabled for this overflow.
-                proxy_logging.log_request_context_for(selection)
+                events.log_request_context_for(selection)
                 ctx.ledger.set_phase("processing")
                 return PathResult(Outcome.UPSTREAM_REJECTED, exc.status_code, exc.reason, exc.content, headers,
                                   fail_reason=fail_reason, breaker_accounted=True, allow_output_reduction=False,
@@ -452,7 +452,7 @@ class PdDisaggregation:
                     "status_code": status_code,
                     "recompute_count": recompute_count,
                     "is_error": True,
-                    "response_body": proxy_logging.decode_body_for_log(content)[:5000],
+                    "response_body": events.decode_body_for_log(content)[:5000],
                 }, ensure_ascii=False))
                 fail_reason = extract_fail_reason(content, response.reason or "")
                 state.last_status, state.last_reason = status_code, response.reason or ""
@@ -581,7 +581,7 @@ class PdDisaggregation:
                     if ctx.disconnect.disconnected:
                         # Client gone (issue #323): stop dispatching decoders
                         # and end the stream — nothing further is delivered.
-                        proxy_response.finish_stream_client_disconnected(ctx.record, current_target, state.attempts)
+                        ctx.ledger.finish_stream_client_disconnected(current_target, state.attempts)
                         release_current_decoder()
                         after_finish()
                         return
@@ -595,9 +595,9 @@ class PdDisaggregation:
                             "attempted_decoder_ids": sorted(attempted_decoder_ids),
                             "recompute_count": recompute_count,
                         }, ensure_ascii=False))
-                        proxy_logging.log_request_context_for(selection)
+                        events.log_request_context_for(selection)
                         yield sse_error_frame(message, "server_error")
-                        proxy_response.finish_stream_request_exception(ctx.record, message, current_target, state.attempts, ctx.model, selection)
+                        ctx.ledger.finish_stream_request_exception(message, current_target, state.attempts, ctx.model, selection)
                         after_finish()
                         return
                     attempted_decoder_ids.add(decoder.id)
@@ -635,22 +635,22 @@ class PdDisaggregation:
                                 "status_code": opened.status_code,
                                 "recompute_count": recompute_count,
                                 "is_error": True,
-                                "response_body": proxy_logging.decode_body_for_log(content)[:5000],
+                                "response_body": events.decode_body_for_log(content)[:5000],
                             }, ensure_ascii=False))
-                            proxy_logging.log_request_context_for(selection)
+                            events.log_request_context_for(selection)
                             fail_reason = extract_fail_reason(content, opened.reason or "")
                             self._failure(attempt, decoder_target)
                             if content:
                                 yield content
-                            proxy_response.finish_upstream_error(
-                                ctx.record, opened.status_code, fail_reason, current_target, ctx.model, state.attempts, selection
+                            ctx.ledger.finish_upstream_error(
+                                opened.status_code, fail_reason, current_target, ctx.model, state.attempts, selection
                             )
                             release_current_decoder()
                             after_finish()
                             return
                         # Transport error while opening the decode stream.
                         if ctx.disconnect.disconnected:
-                            proxy_response.finish_stream_client_disconnected(ctx.record, current_target, state.attempts)
+                            ctx.ledger.finish_stream_client_disconnected(current_target, state.attempts)
                             release_current_decoder()
                             after_finish()
                             return
@@ -660,11 +660,11 @@ class PdDisaggregation:
                             "decoder_url": decoder.base_url, "reason": str(opened.exc)[:500],
                             "recompute_count": recompute_count,
                         }, ensure_ascii=False))
-                        proxy_logging.log_request_context_for(selection)
+                        events.log_request_context_for(selection)
                         self._failure(attempt, decoder_target)
                         yield sse_error_frame("502 Bad Gateway", "server_error")
-                        proxy_response.finish_stream_request_exception(
-                            ctx.record, "502 Bad Gateway", current_target, state.attempts, ctx.model, selection
+                        ctx.ledger.finish_stream_request_exception(
+                            "502 Bad Gateway", current_target, state.attempts, ctx.model, selection
                         )
                         release_current_decoder()
                         after_finish()
@@ -698,11 +698,11 @@ class PdDisaggregation:
                                 "recompute_count": recompute_count,
                                 "recompute_max": self.recompute_max,
                             }, ensure_ascii=False))
-                            proxy_logging.log_request_context_for(selection)
+                            events.log_request_context_for(selection)
                             message = "PD recompute limit exceeded"
                             yield sse_error_frame(message, "server_error")
-                            proxy_response.finish_stream_request_exception(
-                                ctx.record, message, current_target, state.attempts, ctx.model, selection
+                            ctx.ledger.finish_stream_request_exception(
+                                message, current_target, state.attempts, ctx.model, selection
                             )
                             after_finish()
                             return
@@ -715,14 +715,14 @@ class PdDisaggregation:
                 fail_reason = f"unhandled pd stream {type(exc).__name__}: {exc}"[:200]
                 logger.error("PD stream unhandled %s request_id=%s: %s", type(exc).__name__, ctx.request_id, str(exc)[:200])
                 try:
-                    proxy_logging.safe_append_request_log(
+                    events.safe_append_request_log(
                         ctx.request_id, f"PD stream unhandled exception: {fail_reason}\n{traceback.format_exc()}"
                     )
                 except Exception:  # noqa: BLE001
                     pass
                 try:
-                    proxy_response.finish_stream_request_exception(
-                        ctx.record, "502 Bad Gateway", current_target, state.attempts, ctx.model, selection
+                    ctx.ledger.finish_stream_request_exception(
+                        "502 Bad Gateway", current_target, state.attempts, ctx.model, selection
                     )
                 except Exception:  # noqa: BLE001
                     logger.exception("failed to finish PD streaming record %s after unhandled exception", ctx.request_id)
@@ -774,7 +774,7 @@ class PdDisaggregation:
         }
         if status_code is not None:
             event["status_code"] = status_code
-            event["response_body"] = proxy_logging.decode_body_for_log(content)[:5000]
+            event["response_body"] = events.decode_body_for_log(content)[:5000]
         if reason:
             event["reason"] = reason
         append_request_log(attempt.ctx.request_id, json.dumps(event, ensure_ascii=False))
@@ -828,14 +828,14 @@ class _PdStreamCallbacks(AttemptStreamCallbacks):
     def on_total_timeout(self) -> None:
         # Same as today's PD stream: the absolute budget is a client-side
         # cut-off, not evidence against the decoder.
-        proxy_logging.log_request_context_for(self.a.ctx.selection)
+        events.log_request_context_for(self.a.ctx.selection)
 
     def on_read_timeout(self) -> None:
-        proxy_logging.log_request_context_for(self.a.ctx.selection)
+        events.log_request_context_for(self.a.ctx.selection)
         self.path._failure(self.a, self.decoder_target)
 
     def on_request_exception(self) -> None:
-        proxy_logging.log_request_context_for(self.a.ctx.selection)
+        events.log_request_context_for(self.a.ctx.selection)
         self.path._failure(self.a, self.decoder_target)
 
     def on_release(self) -> None:

@@ -23,7 +23,7 @@ import requests
 from django.test import Client
 
 from router.models import Model, RequestRecord, Server
-from router.services.cancellable_upstream import CancellableUpstreamRequest
+from router.forwarding.transport.cancellable import CancellableUpstreamRequest
 
 
 def _disable_cmdb(monkeypatch):
@@ -123,7 +123,7 @@ def test_single_node_stream_ttft_anchored_at_request_receipt(monkeypatch):
         upstream.iter_content = lambda chunk_size=8192: gen()
         return upstream
 
-    monkeypatch.setattr("router.services.proxy.ProxyService._perform_request", fake_perform)
+    monkeypatch.setattr("router.forwarding.facade.ProxyService._perform_request", fake_perform)
 
     response = Client().post(
         "/v1/chat/completions",
@@ -146,7 +146,7 @@ def test_single_node_non_stream_records_dispatch_latency_without_ttft(monkeypatc
     model = _seed_single_node(monkeypatch)
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         lambda self, method, url, **kwargs: _normal_upstream(),
     )
 
@@ -259,7 +259,7 @@ def test_single_node_stream_ttft_survives_mid_stream_failure(monkeypatch):
         upstream.iter_content = lambda chunk_size=8192: gen()
         return upstream
 
-    monkeypatch.setattr("router.services.proxy.ProxyService._perform_request", fake_perform)
+    monkeypatch.setattr("router.forwarding.facade.ProxyService._perform_request", fake_perform)
 
     response = Client().post(
         "/v1/chat/completions",
@@ -294,7 +294,7 @@ def test_single_node_stream_failure_before_first_chunk_keeps_ttft_null(monkeypat
         upstream.iter_content = lambda chunk_size=8192: gen()
         return upstream
 
-    monkeypatch.setattr("router.services.proxy.ProxyService._perform_request", fake_perform)
+    monkeypatch.setattr("router.forwarding.facade.ProxyService._perform_request", fake_perform)
 
     response = Client().post(
         "/v1/chat/completions",

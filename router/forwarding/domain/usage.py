@@ -1,7 +1,7 @@
 """Token-usage extraction and rewriting (design doc §3.11 ``shared/usage.py``).
 
 Replaces three copies of the same parser (``proxy_response._usage_counts``,
-``utils.sse.parse_sse_usage`` and ``proxy_pd_forward._parse_usage``) and the
+``utils.sse.parse_sse_usage`` and the former PD forward service's ``_parse_usage``) and the
 PD cached-token rewrite helpers.
 """
 from __future__ import annotations
@@ -103,7 +103,7 @@ def is_fake_success(path: str | None, usage: dict | None) -> bool:
 
 
 # --------------------------------------------------------------------------
-# cached_tokens rewriting (moved from services/proxy_pd_forward.py)
+# cached_tokens rewriting (moved from the former PD forward service)
 # --------------------------------------------------------------------------
 
 def _rewrite_usage_cached_tokens(usage: dict, cached_tokens: int) -> None:

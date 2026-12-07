@@ -438,7 +438,7 @@ class ServerRepository:
 
         WARNING — phase invariant: a PD request's ``target_pod_ip`` equals
         ``"P: {prefiller.base_url}"`` ONLY while it is in the prefill phase;
-        decode start rewrites it to ``"P: X -- D: Y"`` (proxy_pd_forward),
+        decode start rewrites it to ``"P: X -- D: Y"`` (forwarding.paths.pd_disaggregation),
         which the exact-match filter below deliberately excludes — the
         prefiller is already released at that point. Do not change either
         string format without updating this query.

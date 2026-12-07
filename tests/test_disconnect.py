@@ -3,7 +3,7 @@ import threading
 import time
 
 from router.forwarding.transport import relay as disconnect_module
-from router.services.disconnect import ClientDisconnectTracker, DisconnectWatcher
+from router.forwarding.transport.relay import ClientDisconnectTracker, DisconnectWatcher
 
 
 class FakeTracker:

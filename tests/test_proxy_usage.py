@@ -1,5 +1,5 @@
 import json
-from router.services.proxy_response import parse_json_usage
+from router.forwarding.domain.usage import parse_json_usage
 
 def test_parse_json_usage_with_cached_tokens():
     content = json.dumps({

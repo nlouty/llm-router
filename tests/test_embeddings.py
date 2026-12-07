@@ -7,7 +7,7 @@ from django.test import Client
 
 from router.models import Model, RequestRecord, Server
 from router.repositories.requests import LLM_CHOOSING_IP_ID
-from router.services.proxy import ProxyService
+from router.forwarding.facade import ProxyService
 
 
 def _make_upstream(status: int = 200, body: bytes = b"{}"):
@@ -51,7 +51,7 @@ def test_embeddings_skips_auto_router(monkeypatch):
 
     service = ProxyService()
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         lambda self_inner, method, url, **kwargs: _make_upstream(200, b'{"data":[]}'),
     )
 
@@ -81,7 +81,7 @@ def test_embeddings_body_forwarded_unchanged(monkeypatch):
         return _make_upstream(200, b'{"data":[]}')
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 
@@ -112,7 +112,7 @@ def test_embeddings_picks_least_loaded_server(monkeypatch):
         return _make_upstream(200, b'{"data":[]}')
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 
@@ -143,7 +143,7 @@ def test_embeddings_retries_on_failure(monkeypatch):
         return _make_upstream(200, b'{"data":[]}')
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 
@@ -179,7 +179,7 @@ def test_embeddings_does_not_retry_on_non_connection_error(monkeypatch):
         return _make_upstream(200, b'{"data":[]}')
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 
@@ -214,7 +214,7 @@ def test_embeddings_records_path_in_router_result(monkeypatch):
     Model.objects.create(model_name="emb")
     Server.objects.create(base_url="http://e.example", is_online=True)
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         lambda self_inner, method, url, **kwargs: _make_upstream(200, b'{"data":[]}'),
     )
     service = ProxyService()
@@ -228,7 +228,7 @@ def test_models_records_path_in_router_result(monkeypatch):
     """The models endpoint records the path ('models') in router_result, not None."""
     Server.objects.create(base_url="http://m.example", is_online=True)
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         lambda self_inner, method, url, **kwargs: _make_upstream(200, b'{"data":[]}'),
     )
     service = ProxyService()

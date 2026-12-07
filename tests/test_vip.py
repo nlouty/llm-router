@@ -12,8 +12,8 @@ from router.config import APP_CONFIG
 from router.models import Ips, Model, RequestRecord, Server
 from router.repositories.requests import RequestRepository
 from router.repositories.servers import ServerRepository
-from router.services.proxy import ProxyService
-from router.services.vip_channel import VIPChannelService
+from router.forwarding.facade import ProxyService
+from router.governance.vip import VIPChannelService
 from router.views import _is_vip_channel
 
 
@@ -337,7 +337,7 @@ class TestVIPScaleDown:
         make_server(m.id, "http://v1.example", vip=True, vip_cooldown=timezone.now())
         add_vip_processing(m.id)
 
-        with caplog.at_level(logging.ERROR, logger="router.services.vip_channel"):
+        with caplog.at_level(logging.ERROR, logger="router.governance.vip"):
             VIPChannelService().maybe_scale_down(m)
 
         assert any("VIP scale-down" in rec.getMessage() for rec in caplog.records)

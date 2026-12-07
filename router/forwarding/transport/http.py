@@ -3,7 +3,7 @@
 One place for URL building, connection-failure classification, deadline
 clamping and the actual send. ``ProxyService._build_url`` / ``_handle_normal``
 / ``_handle_stream`` / ``_is_connection_failure`` / ``_deadline_timeout`` and
-the copies in the former ``external_proxy.py`` / ``proxy_pd_forward.py`` all collapse into this module.
+the copies in the former external-proxy and PD-forward services all collapse into this module.
 """
 from __future__ import annotations
 

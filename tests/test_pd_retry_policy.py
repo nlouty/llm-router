@@ -23,7 +23,7 @@ from router.forwarding.contracts import Outcome, RetryHint
 from router.models import RequestRecord, Server
 from router.repositories.servers import ServerRepository
 from router.route_algorithm.base import ServerSelectionContext
-from router.services.cancellable_upstream import CancellableUpstreamRequest
+from router.forwarding.transport.cancellable import CancellableUpstreamRequest
 from tests.pd_helpers import make_pd_attempt, plan_for, silence_pd_side_effects
 
 BODY = b'{"messages":[]}'

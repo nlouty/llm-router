@@ -96,7 +96,7 @@ def test_unknown_bearer_key_logs_the_ip_fallback(caplog):
     ip = Ips.objects.create(ip="10.0.0.4")
     UserIP.objects.create(ip_id=ip.id, employee_no="IP-EMP")
 
-    with caplog.at_level("WARNING", logger="router.services.identity"):
+    with caplog.at_level("WARNING", logger="router.admission.identity"):
         identity = IdentityService.resolve(_request_with_auth("Bearer no-such-key"), ip)
 
     assert identity.is_apikey is False
@@ -204,7 +204,7 @@ def _upstream_ok(monkeypatch):
         upstream.headers = {}
         return upstream
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fake_request,
     )
 
@@ -335,7 +335,7 @@ def test_invalid_apikey_request_is_refused(monkeypatch):
         pytest.fail("upstream must not be reached for an invalid apikey")
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fail,
     )
     UserIP.objects.create(ip_id=0, apikey="key-1", employee_no="E001", is_valid=False)
@@ -520,7 +520,7 @@ def test_stale_whitelist_bypass_apikey_is_revoked_and_refused(monkeypatch, stale
         pytest.fail("upstream must not be reached for a stale whitelist apikey")
 
     monkeypatch.setattr(
-        "router.services.cancellable_upstream.CancellableUpstreamRequest.request",
+        "router.forwarding.transport.cancellable.CancellableUpstreamRequest.request",
         fail,
     )
     if stale == "disallowed":

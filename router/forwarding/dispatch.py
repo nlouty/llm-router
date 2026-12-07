@@ -2,16 +2,23 @@
 the disconnect scope (design doc §3.4). Home of today's ``_route_with_retry``
 / ``_handle_upstream_error`` overflow branch / ``_overflow_reduction_retry``
 / ``_retry_failure_response``: paths report facts, Dispatch decides.
+
+Target resolution (the selection view, the candidate pools with their
+per-request memo, the VIP pool and its scale-down) moved here from the
+``ProxyService`` facade in Phase C4a; candidate reads go through the
+``ServerLedger`` port so the kernel never imports ``repositories``.
 """
 from __future__ import annotations
 
 import json
+import random
 import time
 from typing import Any
 
 from django.http import HttpRequest, HttpResponse
 
 from router.config import APP_CONFIG
+from router.governance.vip import VIPChannelService
 from router.forwarding.contexts import AdmittedRequest, DispatchPolicy, RequestContext, Target
 from router.forwarding.domain.body import effective_output_limit, set_output_limit
 from router.forwarding.contracts import LLM_CHOOSING_IP_ID, LLM_CHOOSING_USER_AGENT, Outcome, RetryHint
@@ -33,17 +40,30 @@ from router.observability.context import (
     set_request_id,
 )
 from router.observability.request_log import append_request_log, flush_request_log
+from router.route_algorithm.base import ServerSelectionContext
 from router.route_algorithm.probe import ProbeResponse
-from router.services import proxy_logging, proxy_response
+from router.utils.target import server_target
+from router.observability import events
 from router.admission.opencode import OpencodeVersionService
 from router.admission.parser import RequestParser
 
 
 class Dispatch:
-    def __init__(self, owner: Any, proxy: Proxy, rewrite: Rewrite):
-        self.owner = owner      # the ProxyService facade (candidate selection, VIP pool, chooser)
+    def __init__(self, owner: Any, proxy: Proxy, rewrite: Rewrite, *, servers: Any,
+                 max_attempts_per_request: int, context_overflow_output_fallbacks: list[int]):
+        # ``owner`` is the ProxyService facade: ``forward_admitted`` (probe
+        # re-entry, design D11) and ``auto_router`` (the embeddings workload
+        # chooser). Everything else Dispatch needs it owns itself.
+        self.owner = owner
         self.proxy = proxy
         self.rewrite = rewrite
+        self.servers = servers                                   # ServerLedger (reads + VIP cooldown demotion)
+        self.max_attempts_per_request = int(max_attempts_per_request)
+        self.context_overflow_output_fallbacks = list(context_overflow_output_fallbacks)
+        self.vip_service = VIPChannelService()
+        # Per-request memo for candidate queries (one Dispatch instance
+        # serves exactly one request).
+        self._candidate_cache: dict = {}
 
     # ------------------------------------------------------------------
 
@@ -107,7 +127,7 @@ class Dispatch:
         set_llm_choosing_deadline(deadline)
         try:
             response = self.owner.forward_admitted(
-                admitted, policy=DispatchPolicy.routing_probe(deadline, self.owner.max_attempts_per_request)
+                admitted, policy=DispatchPolicy.routing_probe(deadline, self.max_attempts_per_request)
             )
             content = response_content_bytes(response)
             status_code = int(getattr(response, "status_code", 0) or 0)
@@ -138,13 +158,13 @@ class Dispatch:
                 # the request diverts before auto routing, exactly like the
                 # former early return in views.proxy — the body keeps the
                 # requested model (rewritten to the provider name by the path).
-                ctx.selection = self.owner.selection_context(ctx, auto_model_selection=False)
+                ctx.selection = self.selection_context(ctx, auto_model_selection=False)
                 return
             # resolve() always runs for chat: forced-session routing applies to
             # concrete models too (issue #357); the other rewrites are gated
             # by ``selection.auto_model_selection`` inside the algorithm.
             auto = self.rewrite.should_auto_select(ctx)
-            ctx.selection = self.owner.selection_context(ctx, auto_model_selection=auto)
+            ctx.selection = self.selection_context(ctx, auto_model_selection=auto)
             self.rewrite.resolve(ctx)
             if self.rewrite.external_override(ctx):
                 return
@@ -153,17 +173,17 @@ class Dispatch:
             # Embeddings skip auto routing entirely and select by least
             # connection (random among least-loaded); the body is forwarded
             # unchanged.
-            ctx.selection = self.owner.selection_context(ctx, auto_model_selection=False)
+            ctx.selection = self.selection_context(ctx, auto_model_selection=False)
             ctx.selection.router_result = path
             self._select_candidates(ctx)
             ctx.active_chooser = self.owner.auto_router.workload_chooser
         else:
-            ctx.selection = self.owner.selection_context(ctx, auto_model_selection=False)
+            ctx.selection = self.selection_context(ctx, auto_model_selection=False)
             ctx.selection.router_result = path
             self._select_candidates(ctx)
 
     def _select_candidates(self, ctx: RequestContext) -> None:
-        candidates, served_as_vip = self.owner.select_candidates(
+        candidates, served_as_vip = self.select_candidates(
             ctx.path, ctx.model, ctx.is_vip_channel, ctx.is_identity_vip
         )
         ctx.candidates = candidates
@@ -172,13 +192,97 @@ class Dispatch:
             ctx.ledger.set_vip(True)
 
     # ------------------------------------------------------------------
+    # target resolution: selection view, candidate pools, VIP pool
+    # (moved from the ProxyService facade in Phase C4a)
+    # ------------------------------------------------------------------
+
+    def selection_context(self, ctx: RequestContext, *, auto_model_selection: bool) -> ServerSelectionContext:
+        parsed, record, model = ctx.parsed, ctx.record, ctx.model
+        return ServerSelectionContext(
+            request_id=record.id,
+            ip_id=ctx.ip_id,
+            model_id=model.id if model else 0,
+            model_name=model.model_name if model else None,
+            path=ctx.path,
+            method=ctx.method,
+            is_stream=parsed.stream,
+            body=parsed.body,
+            headers=ctx.headers,
+            origin_model_name=parsed.model_name,
+            auto_model_selection=auto_model_selection,
+            session=getattr(record, "session", None),
+            body_data=getattr(parsed, "data", None),
+            estimate_tokens=int(getattr(parsed, "estimated_full_body_tokens", 0) or 0),
+        )
+
+    def candidates_for_request(self, path: str, model_id: int | None, vip: bool | None = None, min_context_window: int = 0):
+        if path.rstrip("/") == "models" and model_id is None:
+            candidates = self.servers.list_all_online()
+            return [random.choice(candidates)] if candidates else []
+        return self.pd_holders_cached(model_id, vip=vip, min_context_window=min_context_window)
+
+    def pd_holders_cached(self, model_id: int | None, vip: bool | None = None, min_context_window: int = 0) -> list:
+        """list_pd_holders memoized for the lifetime of this request."""
+        key = ("pd_holders", model_id, vip, min_context_window)
+        cached = self._candidate_cache.get(key)
+        if cached is None:
+            cached = self.servers.list_pd_holders(model_id, vip=vip, min_context_window=min_context_window)
+            self._candidate_cache[key] = cached
+        return cached
+
+    def select_candidates(self, path: str, model, is_vip_channel: bool, is_identity_vip: bool = False, min_context_window: int = 0):
+        model_id = model.id if model else None
+        if path.rstrip("/") == "models" and model_id is None:
+            return self.candidates_for_request(path, None), False
+
+        if self.vip_service.is_vip_eligible(model):
+            self.servers.demote_expired_cooldowns(self.vip_service.cooldown_seconds, model.id)
+
+        if (is_vip_channel or is_identity_vip) and self.vip_service.is_vip_eligible(model):
+            return self.vip_service.select_candidates(model)
+        return self.candidates_for_request(path, model_id, vip=False, min_context_window=min_context_window), False
+
+    def larger_window_candidates(self, path, model, served_as_vip, failed_context_window: int) -> list:
+        """Same-model candidates whose context window is strictly larger than
+        ``failed_context_window`` (NULL counts as unlimited)."""
+        candidates, _ = self.select_candidates(
+            path, model, served_as_vip, min_context_window=failed_context_window,
+        )
+        return candidates
+
+    def handle_no_candidates(self, ctx: RequestContext) -> HttpResponse:
+        record, context, model = ctx.record, ctx.selection, ctx.model
+        reason = "no available server"
+        if model is not None:
+            reason = f"no available server for model {model.model_name}"
+        append_request_log(record.id, json.dumps({
+            "event": "no_candidates",
+            "request_id": record.id,
+            "reason": reason,
+            "model": model.model_name if model else None,
+        }, ensure_ascii=False))
+        events.log_request_context_for(context)
+        ctx.ledger.finish_no_candidates(reason, context, model)
+        self._maybe_delay_opencode(ctx, 502)
+        return HttpResponse(
+            json.dumps(error_payload("502 Bad Gateway", "server_error")),
+            status=502,
+            content_type="application/json",
+        )
+
+    def after_finish(self, served_as_vip: bool, model) -> None:
+        """VIP scale-down once the request reached a terminal state."""
+        if served_as_vip and model is not None:
+            self.vip_service.maybe_scale_down(model)
+
+    # ------------------------------------------------------------------
     # the retry loop (today: _route_with_retry)
     # ------------------------------------------------------------------
 
     def _route(self, ctx: RequestContext) -> HttpResponse:
         state = ctx.state
         if ctx.target_override is None and not ctx.candidates:
-            return self.owner.handle_no_candidates(ctx)
+            return self.handle_no_candidates(ctx)
 
         candidates = ctx.candidates
         streaming_response = False
@@ -261,7 +365,7 @@ class Dispatch:
                     # the output-token budget down the configured ladder
                     # (issue #306); once that is exhausted the real upstream
                     # error surfaces.
-                    higher = self.owner.larger_window_candidates(
+                    higher = self.larger_window_candidates(
                         ctx.path, ctx.model, ctx.served_as_vip, result.retry.failed_context_window
                     )
                     if higher:
@@ -300,7 +404,7 @@ class Dispatch:
 
     def _overflow_reduction(self, ctx: RequestContext) -> list | None:
         state = ctx.state
-        fallbacks = self.owner.context_overflow_output_fallbacks
+        fallbacks = self.context_overflow_output_fallbacks
         current = effective_output_limit(ctx.body)
         while state.overflow_reduction_index < len(fallbacks):
             value = fallbacks[state.overflow_reduction_index]
@@ -315,7 +419,7 @@ class Dispatch:
                 "from_max_tokens": current,
                 "to_max_tokens": value,
             }, ensure_ascii=False))
-            candidates, _ = self.owner.select_candidates(ctx.path, ctx.model, ctx.served_as_vip)
+            candidates, _ = self.select_candidates(ctx.path, ctx.model, ctx.served_as_vip)
             if not candidates:
                 return None
             # Each step-down is a materially new request: the same servers may
@@ -336,28 +440,28 @@ class Dispatch:
         caller sees the actual upstream status/body; synthesize 502/504 only
         for failures with no body (today: _retry_failure_response)."""
         state = ctx.state
-        proxy_logging.log_request_context_for(ctx.selection)
+        events.log_request_context_for(ctx.selection)
         final_server_id = state.last_server.id if state.last_server is not None else None
-        proxy_logging.maybe_log_multi_server_route(ctx.request_id, state.attempted_server_ids, final_server_id)
+        events.maybe_log_multi_server_route(ctx.request_id, state.attempted_server_ids, final_server_id)
         final_target = state.last_target_pod_ip or (
-            self.owner.target_identifier(state.last_server) if state.last_server is not None else None
+            server_target(state.last_server) if state.last_server is not None else None
         )
 
         if state.last_upstream is not None and state.last_status >= 400:
-            proxy_logging.log_failure_response(ctx.request_id, final_target, state.last_status, state.last_content)
-            proxy_response.finish_upstream_error(
-                ctx.record, state.last_status, state.last_fail_reason or state.last_reason,
+            events.log_failure_response(ctx.request_id, final_target, state.last_status, state.last_content)
+            ctx.ledger.finish_upstream_error(
+                state.last_status, state.last_fail_reason or state.last_reason,
                 final_target, ctx.model, state.attempts, ctx.selection,
             )
-            self.owner.after_finish(ctx.served_as_vip, ctx.model)
+            self.after_finish(ctx.served_as_vip, ctx.model)
             self._maybe_delay_opencode(ctx, state.last_status)
             return response_from_upstream(state.last_upstream, state.last_content, state.last_status)
 
         status = 504 if state.last_status == 504 else 502
         message = "request timeout" if status == 504 else "502 Bad Gateway"
         reason = state.transport_fail_reason or message
-        proxy_response.finish_retry_failure(ctx.record, status, reason, final_target, state.attempts, ctx.selection)
-        self.owner.after_finish(ctx.served_as_vip, ctx.model)
+        ctx.ledger.finish_retry_failure(status, reason, final_target, state.attempts, ctx.selection)
+        self.after_finish(ctx.served_as_vip, ctx.model)
         error_type = "gateway_timeout_error" if status == 504 else "server_error"
         # The opencode failure delay exists to backpressure retry storms on
         # fast failures. After a 504 the client has already waited the full
@@ -368,8 +472,8 @@ class Dispatch:
         return HttpResponse(json.dumps(error_payload(message, error_type)), status=status, content_type="application/json")
 
     def _client_closed(self, ctx: RequestContext) -> HttpResponse:
-        proxy_response.finish_client_closed(ctx.record)
-        self.owner.after_finish(ctx.served_as_vip, ctx.model)
+        ctx.ledger.finish_client_closed()
+        self.after_finish(ctx.served_as_vip, ctx.model)
         return HttpResponse(status=499)
 
     @staticmethod

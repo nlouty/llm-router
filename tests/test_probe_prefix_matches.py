@@ -441,7 +441,7 @@ def test_sticky_resolution_calls_get_by_id_once_per_unique_model(monkeypatch):
 @pytest.mark.django_db
 def test_pd_holders_cached_reuses_one_query_per_request(monkeypatch):
     from router.repositories.servers import ServerRepository
-    from router.services.proxy import ProxyService
+    from router.forwarding.facade import ProxyService
 
     calls = []
     original = ServerRepository.list_pd_holders

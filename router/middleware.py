@@ -1,7 +1,7 @@
 import logging
 import time
 
-from router.services.disconnect import ClientDisconnectTracker
+from router.forwarding.transport.relay import ClientDisconnectTracker
 
 logger = logging.getLogger(__name__)
 
