@@ -1,0 +1,56 @@
+docs/design.md
+  h_07408582607f7f 224,325-328,354,409
+docs/design.zh-CN.md
+  h_07408582607f7f 224,325-328,354,409
+docs/tests.md
+  h_07408582607f7f 19,47
+router/forwarding/contexts.py
+  h_07408582607f7f 16,24,31-36,319-322,349-352,354,383-385
+router/forwarding/dispatch.py
+  h_07408582607f7f 50-54,62-65,125-127,178
+router/forwarding/facade.py
+  h_07408582607f7f 17-20,50,86-90,129,301-304,315-319
+router/forwarding/ledger.py
+  h_07408582607f7f 53-54,102-105,152,157,159,163-181,429
+router/forwarding/paths/pd_disaggregation.py
+  h_07408582607f7f 30,84-98,269-271,362-368,376,387-401,403-412,415-463,474-476,478-479,482-484,488,495,499,511,533,544,548-549,591,593-598,601,609,646-647,654,657,722,726
+router/forwarding/proxy.py
+  h_07408582607f7f 4-8,20,27
+router/governance/breaker.py
+  h_07408582607f7f 23-36
+router/route_algorithm/auto.py
+  h_07408582607f7f 21,37,39-41,43,412-415
+router/route_algorithm/probe.py
+  h_07408582607f7f 36
+tests/test_architecture.py
+  h_07408582607f7f 225-228,231
+tests/test_auto_availability_fallback.py
+  h_07408582607f7f 17-18,52-53,59-65,68-71,78,107,110,137,150,165,180,195,212,228,242,257,271,300,315,339,354,370,383-384,392-393
+tests/test_path_contract_matrix.py
+  h_07408582607f7f 1-510
+tests/test_pd_phase_latency.py
+  h_07408582607f7f 240
+tests/test_pd_repository.py
+  h_07408582607f7f 229
+tests/test_probe_prefix_matches.py
+  h_07408582607f7f 456-458
+tests/test_proxy.py
+  h_07408582607f7f 14,17,57,107,134-136,141-142,157-162,190,396,462,512,550,603,632,692,727,787,813,847,870,908,1329,1366,1402,1447
+tests/test_proxy_unhandled_exception.py
+  h_07408582607f7f 184
+tests/test_ttft_dispatch_latency.py
+  h_07408582607f7f 109,249,284
+tests/test_vip.py
+  h_07408582607f7f 535,545,555,566
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "6d71c9c6e6355acc95fa58499fdfa9da75022677",
+  "prompts": {},
+  "humans": {
+    "h_07408582607f7f": {
+      "author": "Tianyu Lou <nlouty@gmail.com>"
+    }
+  }
+}
