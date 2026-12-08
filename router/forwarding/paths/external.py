@@ -12,8 +12,6 @@ from __future__ import annotations
 
 import json
 import logging
-import traceback
-from typing import Any
 
 from router.forwarding.attempt import Attempt, AttemptStreamCallbacks
 from router.forwarding.domain.body import rewrite_model

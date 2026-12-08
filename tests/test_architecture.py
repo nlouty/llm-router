@@ -222,13 +222,13 @@ def test_admin_api_stays_out_of_the_forwarding_kernel():
     assert bad == [], "\n".join(bad)
 
 
-# Facade → Dispatch is the normal direction; the only reverse references are
-# the routing-probe re-entry (design D11 / plan R5) and the embeddings
-# workload chooser that lives on the auto router.
-DISPATCH_OWNER_REFERENCES = {"forward_admitted", "auto_router"}
+# Facade → Dispatch is the normal direction; the only reverse reference is
+# the routing-probe re-entry (design D11 / plan R5). The embeddings workload
+# chooser is injected into Dispatch at construction.
+DISPATCH_OWNER_REFERENCES = {"forward_admitted"}
 
 
-def test_dispatch_reaches_back_to_the_facade_only_for_the_probe_and_chooser():
+def test_dispatch_reaches_back_to_the_facade_only_for_the_probe():
     tree = ast.parse((ROOT / "forwarding" / "dispatch.py").read_text(encoding="utf-8"))
     seen = {
         node.attr

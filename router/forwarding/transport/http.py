@@ -123,15 +123,3 @@ def send(
     method = getattr(django_request, "method", "POST") or "POST"
     data = body if (is_stream or method.upper() not in {"GET", "HEAD"}) else None
     return upstream_client.request(method, upstream_url, headers=req_headers, data=data, timeout=timeout)
-
-
-class LegacySend:
-    """Transitional adapter: routes the mixed path through
-    ``ProxyService._perform_request`` (the method the existing tests
-    monkeypatch) which computes its own timeout from ``is_stream``."""
-
-    def __init__(self, legacy: Callable[..., Any]):
-        self._legacy = legacy
-
-    def __call__(self, django_request, server, upstream_url, headers, body, is_stream, upstream_client, timeout):
-        return self._legacy(django_request, server, upstream_url, headers, body, is_stream, upstream_client)

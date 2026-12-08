@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import logging
-import time
 import traceback
 from types import SimpleNamespace
 from typing import Any
@@ -33,7 +32,6 @@ from router.forwarding.contracts import (
 from router.forwarding.transport.exchange import Exchange, OpenedStream
 from router.forwarding.transport.finish import (
     attach_response_close_hook,
-    error_payload,
     error_response,
     response_from_headers,
 )
@@ -41,7 +39,6 @@ from router.forwarding.domain.body import request_non_utf8_fail_reason
 from router.forwarding.domain.outcomes import EagerFacts, FailurePolicy, plan_eager
 from router.forwarding.transport.relay import RelayOutcome, relay_sse
 from router.forwarding.domain.usage import find_json_usage, find_sse_usage as find_stream_usage, is_fake_success, usage_from_json
-from router.admission.opencode import OpencodeVersionService
 from router.observability.request_log import flush_request_log
 
 logger = logging.getLogger(__name__)

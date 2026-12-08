@@ -18,7 +18,7 @@ from router.route_algorithm.least_connection import (
     LeastConnectionServerChooser,
     effective_weight,
 )
-from router.route_algorithm.probe import LegacyProxyProbe, ProbeResponse, RoutingProbe
+from router.route_algorithm.probe import ProbeResponse, RoutingProbe
 
 
 @dataclass
@@ -34,15 +34,13 @@ class AutoRouteAlgorithm:
     ROUTING_USER_PROMPT_COLLAPSE_MULTIPLIER = 3
     ROUTING_USER_PROMPT_MESSAGE_LIMIT = 20
 
-    def __init__(self, chooser=None, proxy=None, probe: RoutingProbe | None = None):
+    def __init__(self, chooser=None, probe: RoutingProbe | None = None, holders_for_model: Any = None):
         self.chooser = chooser
-        # ``proxy`` is accepted for compatibility with callers/tests that hand
-        # in an object exposing ``forward_internal`` (and ``_pd_holders_cached``);
-        # it is adapted to the RoutingProbe port. New wiring passes ``probe``.
-        self.proxy = proxy
+        # The routing LLM is reached through the RoutingProbe port (design
+        # D11) and the candidate pool through an injected per-request memo.
+        # Neither is a proxy object: route_algorithm holds no kernel reference.
         self.probe: RoutingProbe | None = probe
-        if self.probe is None and proxy is not None:
-            self.probe = LegacyProxyProbe(proxy)
+        self.holders_for_model = holders_for_model
         self.workload_chooser = LeastConnectionServerChooser.for_server_workload()
         self._router_system_prompt = None
 
@@ -411,10 +409,10 @@ class AutoRouteAlgorithm:
         return None
 
     def _model_pool(self, model_id: int) -> list:
-        # Reuse the proxy's per-request candidate memo so the later
-        # _select_candidates for the same model does not re-query the DB.
-        if self.proxy is not None and hasattr(self.proxy, "_pd_holders_cached"):
-            return self.proxy._pd_holders_cached(model_id)
+        # Reuse the per-request candidate memo the dispatcher hands in, so the
+        # later candidate selection for the same model does not re-query the DB.
+        if self.holders_for_model is not None:
+            return self.holders_for_model(model_id)
         return ServerRepository.list_pd_holders(model_id, vip=False)
 
     def _model_is_healthy(self, model_id: int) -> bool:

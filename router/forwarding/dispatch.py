@@ -33,10 +33,8 @@ from router.forwarding.domain.outcomes import extract_fail_reason
 from router.forwarding.proxy import Proxy
 from router.forwarding.rewrite import Rewrite
 from router.observability.context import (
-    clear_llm_choosing_deadline,
     clear_request_id,
     get_request_id,
-    set_llm_choosing_deadline,
     set_request_id,
 )
 from router.observability.request_log import append_request_log, flush_request_log
@@ -44,16 +42,16 @@ from router.route_algorithm.base import ServerSelectionContext
 from router.route_algorithm.probe import ProbeResponse
 from router.utils.target import server_target
 from router.observability import events
-from router.admission.opencode import OpencodeVersionService
 from router.admission.parser import RequestParser
 
 
 class Dispatch:
     def __init__(self, owner: Any, proxy: Proxy, rewrite: Rewrite, *, servers: Any,
-                 max_attempts_per_request: int, context_overflow_output_fallbacks: list[int]):
-        # ``owner`` is the ProxyService facade: ``forward_admitted`` (probe
-        # re-entry, design D11) and ``auto_router`` (the embeddings workload
-        # chooser). Everything else Dispatch needs it owns itself.
+                 max_attempts_per_request: int, context_overflow_output_fallbacks: list[int],
+                 workload_chooser: Any = None):
+        # ``owner`` is the ProxyService facade and is reached for exactly one
+        # thing: ``forward_admitted``, the probe re-entry (design D11).
+        # Everything else Dispatch needs it owns itself.
         self.owner = owner
         self.proxy = proxy
         self.rewrite = rewrite
@@ -61,6 +59,10 @@ class Dispatch:
         self.max_attempts_per_request = int(max_attempts_per_request)
         self.context_overflow_output_fallbacks = list(context_overflow_output_fallbacks)
         self.vip_service = VIPChannelService()
+        # The embeddings path selects by least connection (random among the
+        # least-loaded servers by ``servers.workload``); injected by the
+        # composition root so Dispatch never reaches into the auto router.
+        self.workload_chooser = workload_chooser
         # Per-request memo for candidate queries (one Dispatch instance
         # serves exactly one request).
         self._candidate_cache: dict = {}
@@ -120,11 +122,9 @@ class Dispatch:
         )
         deadline = time.monotonic() + timeout
         previous_request_id = get_request_id()
-        # The contextvar is still what exempts choosing failures from the
-        # circuit breaker (CircuitBreakerService has no ctx in hand) and what
-        # the legacy ``_deadline_timeout`` reads; the policy carries the same
-        # deadline for the kernel's explicit timeout clamping.
-        set_llm_choosing_deadline(deadline)
+        # The policy carries the deadline: the probe's context clamps every
+        # leg's socket timeouts to it (RequestContext.*_timeout) and its
+        # ledger view exempts its failures from the circuit breaker (D11).
         try:
             response = self.owner.forward_admitted(
                 admitted, policy=DispatchPolicy.routing_probe(deadline, self.max_attempts_per_request)
@@ -140,7 +140,6 @@ class Dispatch:
         except Exception as exc:  # noqa: BLE001 — the probe reports, the router decides
             return ProbeResponse(ok=False, fail_reason=str(exc))
         finally:
-            clear_llm_choosing_deadline()
             if previous_request_id is not None:
                 set_request_id(previous_request_id)
             else:
@@ -176,7 +175,7 @@ class Dispatch:
             ctx.selection = self.selection_context(ctx, auto_model_selection=False)
             ctx.selection.router_result = path
             self._select_candidates(ctx)
-            ctx.active_chooser = self.owner.auto_router.workload_chooser
+            ctx.active_chooser = self.workload_chooser
         else:
             ctx.selection = self.selection_context(ctx, auto_model_selection=False)
             ctx.selection.router_result = path

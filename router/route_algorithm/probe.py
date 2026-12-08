@@ -33,30 +33,4 @@ class RoutingProbe(Protocol):
         ...
 
 
-class LegacyProxyProbe:
-    """Adapts an object exposing the historical ``forward_internal(body,
-    model)`` method (test stubs) to the ``RoutingProbe`` port."""
-
-    def __init__(self, proxy: Any):
-        self._proxy = proxy
-
-    def ask(self, ctx, routing_model, payload: dict, *, timeout: float | None = None) -> ProbeResponse:
-        import json
-
-        from router.forwarding.domain.outcomes import extract_fail_reason
-
-        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        response = self._proxy.forward_internal(body, routing_model)
-        content = getattr(response, "content", b"") or b""
-        if isinstance(content, str):
-            content = content.encode("utf-8", errors="replace")
-        reason = getattr(response, "reason", "") or ""
-        status_code = int(getattr(response, "status_code", 0) or 0)
-        ok = status_code == 200
-        return ProbeResponse(
-            ok=ok, content=bytes(content), status_code=status_code, reason=reason,
-            fail_reason=None if ok else extract_fail_reason(bytes(content), reason),
-        )
-
-
-__all__ = ["LegacyProxyProbe", "ProbeResponse", "RoutingProbe"]
+__all__ = ["ProbeResponse", "RoutingProbe"]

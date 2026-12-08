@@ -221,7 +221,7 @@ decode loop (eager or stream)
   └─ success → decoder success (or fake-success failure), prefiller success, finish with prefiller's cached_tokens; client body rewritten
 ```
 
-The prefill probe uses `(prefill_connect_timeout_seconds, None)` — no read timeout, because a queued prefill is not a failure. The stream budget spans all recompute rounds (one `request_start` per stream).
+The prefill probe uses `(prefill_connect_timeout_seconds, None)` — no read timeout, because a queued prefill is not a failure. The stream budget spans all recompute rounds (one `request_start` per stream). The eager and stream decode drivers share their bookkeeping — `_open_decode_round` (pick → log → reserve → phase → decode target → `record_attempt`), `_log_recompute` / `_recompute_limit_exceeded` and `_decode_details` — and differ only in I/O (one POST vs. the SSE relay) and terminal delivery (a `PathResult` vs. SSE frames + a ledger finish).
 
 ### 4.7 External provider (`paths/external.py`)
 
@@ -322,8 +322,10 @@ relay_sse(upstream, *, request_start, total_timeout, client_disconnected, scope_
 ```python
 class ServerLedger(Protocol):                 # server-side state; implemented over repositories
     reserve(target) · release(target) · reserve_decoder(decoder, prompt_tokens) · release_decoder(...)
-    pick_decoder(group_id, attempted_ids) · record_success(node) · record_failure(node)
-class Breaker(Protocol):                      success() · failure()
+    pick_decoder(group_id, attempted_ids) · record_success(node) · record_failure(node, *, exempt=False)
+    RepositoryServerLedger(...)              # over ServerRepository / the breakers
+    RequestServerLedger(inner, probe=...)    # ctx.server_ledger: the request's view — a routing probe's failures are exempt (D11)
+class Breaker(Protocol):                      success() · failure(exempt=False)
     ServerBreaker(server) · ProviderBreaker(route)
 class RequestLedger:                          # every write to the requests row
     create_processing(...) · set_route(...) · set_router_result(...) · set_vip(...) · set_estimate_tokens(...)
@@ -349,7 +351,7 @@ ProxyService().forward_internal(body, model) -> HttpResponse                    
 ProxyService().ask(ctx, routing_model, payload, timeout=None) -> ProbeResponse      # RoutingProbe implementation
 ```
 
-It also owns the configuration attributes the kernel reads (`timeouts`, `opencode_failure_delay`, `llm_choosing_timeout`; `max_attempts_per_request` and `context_overflow_output_fallbacks` live on Dispatch and `tokenizer_enabled` on Rewrite, exposed by the facade as properties), and the `_perform_request` send seam used by the single-node path. Candidate-pool / VIP-pool selection, the no-candidates response and VIP scale-down (`after_finish`) belong to Dispatch; the post-selection tokenizer count belongs to Rewrite.
+It also owns the configuration attributes the kernel reads (`timeouts`, `opencode_failure_delay`, `llm_choosing_timeout`; `max_attempts_per_request` and `context_overflow_output_fallbacks` live on Dispatch and `tokenizer_enabled` on Rewrite, exposed by the facade as properties), and the `_perform_request` send seam used by the single-node path (it receives the leg's explicit `timeout`, already clamped to a routing probe's deadline by the context). Candidate-pool / VIP-pool selection, the no-candidates response and VIP scale-down (`after_finish`) belong to Dispatch; the post-selection tokenizer count belongs to Rewrite. The auto router is wired with two injected dependencies only — `probe` (the facade's `ask`) and `holders_for_model` (Dispatch's per-request candidate memo) — and holds no proxy object.
 
 ---
 
@@ -404,7 +406,7 @@ Per-employee provider routes; breaker columns are updated for the whole `base_ur
 
 ### 7.2 Request identity
 
-`observability/context.py` holds two contextvars: `request_id` (routes log records and events to the right file) and `llm_choosing_deadline` (published while a routing probe runs; exempts probe failures from the circuit breaker). The facade sets/clears the request id around a request; `Dispatch.ask()` restores the outer id after a probe.
+`observability/context.py` holds one contextvar: `request_id` (routes log records and events to the right file). The facade sets/clears it around a request; `Dispatch.ask()` restores the outer id after a probe. The routing probe's deadline travels on `DispatchPolicy.deadline` (`ctx.effective_deadline()`), and its breaker exemption is a property of the request's `ServerLedger` view (`RequestServerLedger`, `policy.kind is ROUTING_PROBE`) — no second contextvar.
 
 ### 7.3 Handlers
 

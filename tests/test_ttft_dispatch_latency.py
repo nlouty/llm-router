@@ -106,7 +106,7 @@ def _decode_error_response():
 def test_single_node_stream_ttft_anchored_at_request_receipt(monkeypatch):
     model = _seed_single_node(monkeypatch)
 
-    def fake_perform(self, django_request, server, upstream_url, headers, body, is_stream, upstream_client):
+    def fake_perform(self, django_request, server, upstream_url, headers, body, is_stream, upstream_client, timeout=None):
         # 50ms elapses between the upstream send and the response headers /
         # first chunk. The old anchor (streaming generator entry) excluded this
         # window; the receipt anchor must include it.
@@ -246,7 +246,7 @@ def test_pd_stream_ttft_includes_prefill_phase(monkeypatch):
 def test_single_node_stream_ttft_survives_mid_stream_failure(monkeypatch):
     model = _seed_single_node(monkeypatch)
 
-    def fake_perform(self, django_request, server, upstream_url, headers, body, is_stream, upstream_client):
+    def fake_perform(self, django_request, server, upstream_url, headers, body, is_stream, upstream_client, timeout=None):
         upstream = MagicMock()
         upstream.status_code = 200
         upstream.reason = "OK"
@@ -281,7 +281,7 @@ def test_single_node_stream_ttft_survives_mid_stream_failure(monkeypatch):
 def test_single_node_stream_failure_before_first_chunk_keeps_ttft_null(monkeypatch):
     model = _seed_single_node(monkeypatch)
 
-    def fake_perform(self, django_request, server, upstream_url, headers, body, is_stream, upstream_client):
+    def fake_perform(self, django_request, server, upstream_url, headers, body, is_stream, upstream_client, timeout=None):
         upstream = MagicMock()
         upstream.status_code = 200
         upstream.reason = "OK"

@@ -237,7 +237,7 @@ def test_pd_stream_decode_failure_keeps_prefill_tokens(monkeypatch):
 def test_single_node_request_leaves_phase_latencies_null(monkeypatch):
     model = _seed_single_node(monkeypatch)
 
-    def fake_perform(self, django_request, server, upstream_url, headers, body, is_stream, upstream_client):
+    def fake_perform(self, django_request, server, upstream_url, headers, body, is_stream, upstream_client, timeout=None):
         upstream = MagicMock()
         upstream.status_code = 200
         upstream.reason = "OK"

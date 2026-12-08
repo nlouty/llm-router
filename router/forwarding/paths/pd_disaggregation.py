@@ -27,7 +27,7 @@ from django.utils import timezone
 
 from router.config import APP_CONFIG
 from router.forwarding.attempt import Attempt, AttemptStreamCallbacks
-from router.forwarding.contexts import KV_TRANSFER_FAIL_TAG, Target
+from router.forwarding.contexts import Target
 from router.forwarding.transport import http
 from router.forwarding.domain.body import (
     build_decode_body,
@@ -50,7 +50,6 @@ from router.forwarding.domain.usage import (
 from router.observability import events
 from router.observability.request_log import append_request_log, flush_request_log
 from router.utils.headers import build_upstream_headers
-from router.utils.target import server_target
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +79,21 @@ class PrefillResult:
     cached_tokens: int
     ttft_ms: int | None
     elapsed_ms: int
+
+
+@dataclass(frozen=True)
+class _DecodeRound:
+    """One decoder dispatch: the server row, its URL and the decoder as a
+    ``Target`` (whose ``key`` is the decode-phase string written to the
+    request row). Built by ``PdDisaggregation._open_decode_round``."""
+
+    decoder: Any
+    url: str
+    target: Target
+
+    @property
+    def key(self) -> str:
+        return self.target.key
 
 
 # --------------------------------------------------------------------------
@@ -252,7 +266,9 @@ class PdDisaggregation:
         # Attempt.begin already reserved the prefiller, recorded the attempt
         # and the choosing latency, and set task_status=prefilling.
         try:
-            prefill_json, prompt_tokens, cached_tokens = self._do_prefill(prefiller, prefiller_url, ctx.headers, body, ctx.disconnect)
+            prefill_json, prompt_tokens, cached_tokens = self._do_prefill(
+                prefiller, prefiller_url, ctx.headers, body, ctx.disconnect, timeout=ctx.prefill_timeout(),
+            )
         except requests.exceptions.ReadTimeout:
             if ctx.disconnect.disconnected:
                 return self._prefill_client_closed(attempt)
@@ -343,18 +359,21 @@ class PdDisaggregation:
         attempt.release_target()
         return PathResult(Outcome.CLIENT_CLOSED, details=AttemptDetails(failed_leg="prefill"))
 
-    def _do_prefill(self, prefiller, prefiller_url: str, headers: dict, body: bytes, disconnect_scope):
-        """Phase 1 send: prefill-only body, unbounded read timeout clamped to
-        the llm-choosing deadline, through the cancellable client."""
+    def _do_prefill(self, prefiller, prefiller_url: str, headers: dict, body: bytes, disconnect_scope, *, timeout=None):
+        """Phase 1 send: prefill-only body through the cancellable client.
+        ``timeout`` is the leg's socket plan — (connect, None) clamped to a
+        routing probe's deadline by ``RequestContext.prefill_timeout``; the
+        default is the unclamped plan."""
+        if timeout is None:
+            timeout = self.prefill_timeout
         prefill_body = build_prefill_body(body)
         req_headers = build_upstream_headers(headers, prefiller)
-        from router.observability.context import get_llm_choosing_deadline
         response = disconnect_scope.upstream_client.request(
             "POST",
             prefiller_url,
             headers=req_headers,
             data=prefill_body,
-            timeout=http.deadline_timeout(self.prefill_timeout, get_llm_choosing_deadline()),
+            timeout=timeout,
         )
         if response.status_code >= 400:
             raise _PrefillHttpError(response.status_code, response.reason or "", response, response.content)
@@ -365,11 +384,83 @@ class PdDisaggregation:
         prompt_tokens, _completion, cached_tokens = usage_counts(prefill_json.get("usage"))
         return prefill_json, prompt_tokens, cached_tokens
 
-    # -- Phase 2 (non-stream): eager recompute loop -----------------------------------
+    # -- Phase 2: the decode loop ------------------------------------------------------
+    # Two drivers — eager (``_normal_decode``) and stream (``_stream_decode``) —
+    # share all of the bookkeeping: opening a decoder round, the recompute
+    # accounting and the decode-leg details. Only the I/O (one POST vs. the SSE
+    # relay) and the terminal delivery (a ``PathResult`` vs. SSE frames + a
+    # ledger finish) differ. The stream driver keeps a loop of its own because
+    # its recompute state must survive across ``yield`` (design R1).
 
-    def _normal_decode(self, attempt: Attempt, body: bytes, prefill: PrefillResult) -> PathResult:
+    @staticmethod
+    def _decode_details(prefill: PrefillResult, recompute_count: int, **extra) -> AttemptDetails:
+        """The details every decode-phase ``PathResult`` carries."""
+        return AttemptDetails(
+            ttft_ms=prefill.ttft_ms, prefill_latency_ms=prefill.elapsed_ms,
+            recompute_count=recompute_count, failed_leg="decode", **extra,
+        )
+
+    def _open_decode_round(
+        self, attempt: Attempt, prefill: PrefillResult, attempted_decoder_ids: set[int], *, recompute_count: int,
+    ) -> "_DecodeRound | None":
+        """Pick the next decoder of the prefiller's cluster and do the round's
+        opening bookkeeping, once for both drivers: the tried decoders are
+        excluded, the choice is logged, workload + active tokens are reserved,
+        the phase switches to ``decoding`` and the decode-phase target
+        (``P: X -- D: Y[ -- KV_TRANS_FAIL]``) is recorded as the attempt.
+        ``None`` when the cluster has no routable decoder left (logged; the
+        terminal reason is set on the request state)."""
         ctx, target = attempt.ctx, attempt.target
         prefiller, state, selection = target.server, ctx.state, ctx.selection
+        decoder = ctx.server_ledger.pick_decoder(prefiller.group_id, attempted_decoder_ids)
+        if decoder is None:
+            logger.error("No routable decoder in cluster %s for PD request", prefiller.group_id)
+            append_request_log(ctx.request_id, json.dumps({
+                "event": "pd_no_decoder",
+                "group_id": prefiller.group_id,
+                "attempted_decoder_ids": sorted(attempted_decoder_ids),
+                "recompute_count": recompute_count,
+            }, ensure_ascii=False))
+            state.last_status, state.last_reason = 502, "no routable decoder in cluster"
+            return None
+        attempted_decoder_ids.add(decoder.id)
+        append_request_log(ctx.request_id, json.dumps({
+            "event": "pd_decoder_chosen",
+            "decoder_id": decoder.id,
+            "decoder_url": decoder.base_url,
+            "active_tokens": float(getattr(decoder, "active_tokens", 0.0) or 0.0),
+            "recompute_count": recompute_count,
+        }, ensure_ascii=False))
+        state.last_server = decoder
+        ctx.server_ledger.reserve_decoder(decoder, float(prefill.prompt_tokens or 0))
+        ctx.ledger.set_phase("decoding")
+        decoder_target = Target.decoder(decoder, target.key, recompute_count > 0)
+        state.last_target_pod_ip = decoder_target.key
+        ctx.ledger.record_attempt(decoder_target.key, state.attempts, getattr(selection, "prefix_cache", None), getattr(selection, "last_match", None))
+        return _DecodeRound(decoder, http.build_url(decoder.base_url, ctx.path, ""), decoder_target)
+
+    def _log_recompute(self, attempt: Attempt, decoder_url: str, recompute_count: int) -> None:
+        append_request_log(attempt.ctx.request_id, json.dumps({
+            "event": "pd_recompute",
+            "decoder_url": decoder_url,
+            "recompute_count": recompute_count,
+            "recompute_max": self.recompute_max,
+        }, ensure_ascii=False))
+
+    def _recompute_limit_exceeded(self, attempt: Attempt, recompute_count: int) -> str:
+        """The limit branch both drivers share — the error log, the event and
+        the terminal reason. Returns the fail reason to surface."""
+        logger.error("PD recompute limit (%s) exceeded for request %s", self.recompute_max, attempt.ctx.request_id)
+        append_request_log(attempt.ctx.request_id, json.dumps({
+            "event": "pd_recompute_limit_exceeded",
+            "recompute_count": recompute_count,
+            "recompute_max": self.recompute_max,
+        }, ensure_ascii=False))
+        attempt.ctx.state.last_status, attempt.ctx.state.last_reason = 502, "PD recompute limit exceeded"
+        return "PD recompute limit exceeded"
+
+    def _normal_decode(self, attempt: Attempt, body: bytes, prefill: PrefillResult) -> PathResult:
+        ctx, target, state = attempt.ctx, attempt.target, attempt.ctx.state
         decode_body = build_decode_body(body, prefill.kv_params)
         generated = ""
         completion_tokens = 0
@@ -380,56 +471,32 @@ class PdDisaggregation:
         while True:
             if ctx.disconnect.disconnected:
                 # Client gone: no further decoder dispatch (issue #323).
-                return PathResult(Outcome.CLIENT_CLOSED, details=AttemptDetails(ttft_ms=prefill.ttft_ms, prefill_latency_ms=prefill.elapsed_ms, failed_leg="decode"))
-            decoder = ctx.server_ledger.pick_decoder(prefiller.group_id, attempted_decoder_ids)
-            if decoder is None:
-                logger.error("No routable decoder in cluster %s for PD request", prefiller.group_id)
-                append_request_log(ctx.request_id, json.dumps({
-                    "event": "pd_no_decoder",
-                    "group_id": prefiller.group_id,
-                    "attempted_decoder_ids": sorted(attempted_decoder_ids),
-                    "recompute_count": recompute_count,
-                }, ensure_ascii=False))
-                state.last_status, state.last_reason = 502, "no routable decoder in cluster"
+                return PathResult(Outcome.CLIENT_CLOSED, details=self._decode_details(prefill, recompute_count))
+            leg = self._open_decode_round(attempt, prefill, attempted_decoder_ids, recompute_count=recompute_count)
+            if leg is None:
                 return PathResult(Outcome.UPSTREAM_ABORTED, fail_reason="no routable decoder in cluster", breaker_accounted=True,
-                                  details=AttemptDetails(ttft_ms=prefill.ttft_ms, prefill_latency_ms=prefill.elapsed_ms, recompute_count=recompute_count, failed_leg="decode"))
-            attempted_decoder_ids.add(decoder.id)
-            append_request_log(ctx.request_id, json.dumps({
-                "event": "pd_decoder_chosen",
-                "decoder_id": decoder.id,
-                "decoder_url": decoder.base_url,
-                "active_tokens": float(getattr(decoder, "active_tokens", 0.0) or 0.0),
-                "recompute_count": recompute_count,
-            }, ensure_ascii=False))
-            state.last_server = decoder
-            ctx.server_ledger.reserve_decoder(decoder, float(prefill.prompt_tokens or 0))
-            ctx.ledger.set_phase("decoding")
-            current_target = f"{target.key} -- D: {server_target(decoder)}"
-            if recompute_count > 0:
-                current_target += KV_TRANSFER_FAIL_TAG
-            state.last_target_pod_ip = current_target
-            ctx.ledger.record_attempt(current_target, state.attempts, getattr(selection, "prefix_cache", None), getattr(selection, "last_match", None))
-            decoder_url = http.build_url(decoder.base_url, ctx.path, "")
-            decoder_target = Target.decoder(decoder, target.key, recompute_count > 0)
+                                  details=self._decode_details(prefill, recompute_count))
+            decoder, decoder_url, decoder_target, current_target = leg.decoder, leg.url, leg.target, leg.key
 
             try:
-                response, content, status_code = self._post_decode(decoder, decoder_url, ctx.headers, decode_body, ctx.disconnect)
+                response, content, status_code = self._post_decode(
+                    decoder, decoder_url, ctx.headers, decode_body, ctx.disconnect, timeout=ctx.decode_eager_timeout(),
+                )
             except requests.exceptions.ReadTimeout:
                 ctx.server_ledger.release_decoder(decoder, float(prefill.prompt_tokens or 0))
                 if ctx.disconnect.disconnected:
-                    return PathResult(Outcome.CLIENT_CLOSED, details=AttemptDetails(ttft_ms=prefill.ttft_ms, prefill_latency_ms=prefill.elapsed_ms, recompute_count=recompute_count, failed_leg="decode"))
+                    return PathResult(Outcome.CLIENT_CLOSED, details=self._decode_details(prefill, recompute_count))
                 append_request_log(ctx.request_id, json.dumps({
                     "event": "pd_decode_error", "error_type": "read_timeout",
                     "decoder_url": decoder.base_url, "recompute_count": recompute_count,
                 }, ensure_ascii=False))
                 self._failure(attempt, decoder_target)
                 state.last_status, state.last_reason = 504, "Gateway Timeout"
-                return PathResult(Outcome.READ_TIMEOUT, breaker_accounted=True,
-                                  details=AttemptDetails(ttft_ms=prefill.ttft_ms, prefill_latency_ms=prefill.elapsed_ms, recompute_count=recompute_count, failed_leg="decode"))
+                return PathResult(Outcome.READ_TIMEOUT, breaker_accounted=True, details=self._decode_details(prefill, recompute_count))
             except requests.RequestException as exc:
                 ctx.server_ledger.release_decoder(decoder, float(prefill.prompt_tokens or 0))
                 if ctx.disconnect.disconnected:
-                    return PathResult(Outcome.CLIENT_CLOSED, details=AttemptDetails(ttft_ms=prefill.ttft_ms, prefill_latency_ms=prefill.elapsed_ms, recompute_count=recompute_count, failed_leg="decode"))
+                    return PathResult(Outcome.CLIENT_CLOSED, details=self._decode_details(prefill, recompute_count))
                 is_connection = http.is_connection_failure(exc)
                 logger.warning("PD decode %s on %s: %s", "connection error" if is_connection else "request error", decoder.base_url, exc)
                 append_request_log(ctx.request_id, json.dumps({
@@ -441,7 +508,7 @@ class PdDisaggregation:
                 return PathResult(
                     Outcome.CONNECT_FAILED if is_connection else Outcome.UPSTREAM_ABORTED,
                     fail_reason=str(exc)[:500], error_type=type(exc).__name__, breaker_accounted=True, allow_overflow_retry=False,
-                    details=AttemptDetails(ttft_ms=prefill.ttft_ms, prefill_latency_ms=prefill.elapsed_ms, recompute_count=recompute_count, failed_leg="decode"),
+                    details=self._decode_details(prefill, recompute_count),
                 )
 
             if status_code >= 400:
@@ -463,7 +530,7 @@ class PdDisaggregation:
                 return PathResult(
                     Outcome.UPSTREAM_REJECTED, status_code, response.reason or "", content, self._safe_headers(response),
                     fail_reason=fail_reason, breaker_accounted=True, allow_overflow_retry=False, target_key=current_target,
-                    details=AttemptDetails(ttft_ms=prefill.ttft_ms, prefill_latency_ms=prefill.elapsed_ms, recompute_count=recompute_count, decoder_key=current_target, failed_leg="decode"),
+                    details=self._decode_details(prefill, recompute_count, decoder_key=current_target),
                 )
 
             data = _json_or_none(content)
@@ -474,24 +541,12 @@ class PdDisaggregation:
 
             if data and choice and _is_recomputed(choice):
                 recompute_count += 1
-                append_request_log(ctx.request_id, json.dumps({
-                    "event": "pd_recompute",
-                    "decoder_url": decoder.base_url,
-                    "recompute_count": recompute_count,
-                    "recompute_max": self.recompute_max,
-                }, ensure_ascii=False))
+                self._log_recompute(attempt, decoder.base_url, recompute_count)
                 ctx.server_ledger.release_decoder(decoder, float(prefill.prompt_tokens or 0))
                 ctx.ledger.set_phase("processing")
                 if recompute_count > self.recompute_max:
-                    logger.error("PD recompute limit (%s) exceeded for request %s", self.recompute_max, ctx.request_id)
-                    append_request_log(ctx.request_id, json.dumps({
-                        "event": "pd_recompute_limit_exceeded",
-                        "recompute_count": recompute_count,
-                        "recompute_max": self.recompute_max,
-                    }, ensure_ascii=False))
-                    state.last_status, state.last_reason = 502, "PD recompute limit exceeded"
-                    return PathResult(Outcome.UPSTREAM_ABORTED, fail_reason="PD recompute limit exceeded", breaker_accounted=True,
-                                      details=AttemptDetails(ttft_ms=prefill.ttft_ms, prefill_latency_ms=prefill.elapsed_ms, recompute_count=recompute_count, decoder_key=current_target, failed_leg="decode"))
+                    return PathResult(Outcome.UPSTREAM_ABORTED, fail_reason=self._recompute_limit_exceeded(attempt, recompute_count),
+                                      breaker_accounted=True, details=self._decode_details(prefill, recompute_count, decoder_key=current_target))
                 decode_body = extend_for_recompute(body, generated, origin_max_tokens, completion_tokens, recompute_count)
                 continue
 
@@ -533,14 +588,17 @@ class PdDisaggregation:
                 breaker_accounted=True, target_key=current_target,
             )
 
-    def _post_decode(self, decoder, decoder_url: str, headers: dict, decode_body: bytes, disconnect_scope):
+    def _post_decode(self, decoder, decoder_url: str, headers: dict, decode_body: bytes, disconnect_scope, *, timeout=None):
         """Phase 2 send (eager): through the cancellable client so a client
-        cancel aborts the in-flight decode POST."""
+        cancel aborts the in-flight decode POST. ``timeout`` is the leg's
+        socket plan clamped to a routing probe's deadline by
+        ``RequestContext.decode_eager_timeout``; the default is the normal
+        (connect, read) plan from config."""
+        if timeout is None:
+            timeout = self._normal_timeout()
         req_headers = build_upstream_headers(headers, decoder)
-        from router.observability.context import get_llm_choosing_deadline
         response = disconnect_scope.upstream_client.request(
-            "POST", decoder_url, headers=req_headers, data=decode_body,
-            timeout=http.deadline_timeout(self._normal_timeout(), get_llm_choosing_deadline()),
+            "POST", decoder_url, headers=req_headers, data=decode_body, timeout=timeout,
         )
         return response, response.content, response.status_code
 
@@ -548,7 +606,7 @@ class PdDisaggregation:
 
     def _stream_decode(self, attempt: Attempt, body: bytes, prefill: PrefillResult):
         ctx, target = attempt.ctx, attempt.target
-        prefiller, state, selection = target.server, ctx.state, ctx.selection
+        state, selection = ctx.state, ctx.selection
         decode_body = build_decode_body(body, prefill.kv_params)
         origin_max_tokens = effective_output_limit(body)
 
@@ -585,41 +643,18 @@ class PdDisaggregation:
                         release_current_decoder()
                         after_finish()
                         return
-                    decoder = ctx.server_ledger.pick_decoder(prefiller.group_id, attempted_decoder_ids)
-                    if decoder is None:
-                        logger.error("No routable decoder in cluster %s for PD request", prefiller.group_id)
+                    leg = self._open_decode_round(attempt, prefill, attempted_decoder_ids, recompute_count=recompute_count)
+                    if leg is None:
                         message = "No routable decoder in PD cluster"
-                        append_request_log(ctx.request_id, json.dumps({
-                            "event": "pd_no_decoder",
-                            "group_id": prefiller.group_id,
-                            "attempted_decoder_ids": sorted(attempted_decoder_ids),
-                            "recompute_count": recompute_count,
-                        }, ensure_ascii=False))
                         events.log_request_context_for(selection)
                         yield sse_error_frame(message, "server_error")
                         ctx.ledger.finish_stream_request_exception(message, current_target, state.attempts, ctx.model, selection)
                         after_finish()
                         return
-                    attempted_decoder_ids.add(decoder.id)
-                    append_request_log(ctx.request_id, json.dumps({
-                        "event": "pd_decoder_chosen",
-                        "decoder_id": decoder.id,
-                        "decoder_url": decoder.base_url,
-                        "active_tokens": float(getattr(decoder, "active_tokens", 0.0) or 0.0),
-                        "recompute_count": recompute_count,
-                    }, ensure_ascii=False))
+                    decoder, decoder_target = leg.decoder, leg.target
                     current_decoder = decoder
                     decoder_released = False
-                    state.last_server = decoder
-                    ctx.server_ledger.reserve_decoder(decoder, float(prefill.prompt_tokens or 0))
-                    ctx.ledger.set_phase("decoding")
-                    current_target = f"{target.key} -- D: {server_target(decoder)}"
-                    if recompute_count > 0:
-                        current_target += KV_TRANSFER_FAIL_TAG
-                    state.last_target_pod_ip = current_target
-                    ctx.ledger.record_attempt(current_target, state.attempts, getattr(selection, "prefix_cache", None), getattr(selection, "last_match", None))
-                    decoder_url = http.build_url(decoder.base_url, ctx.path, "")
-                    decoder_target = Target.decoder(decoder, target.key, recompute_count > 0)
+                    current_target = leg.key
                     callbacks.bind_decoder(decoder_target, current_target)
 
                     opened = attempt.exchange_for(decoder_target).open_stream(decode_body, timeout=ctx.stream_timeout, query="")
@@ -684,22 +719,11 @@ class PdDisaggregation:
                     release_current_decoder()
                     if result.outcome is RelayOutcome.TAPPED:
                         recompute_count += 1
-                        append_request_log(ctx.request_id, json.dumps({
-                            "event": "pd_recompute",
-                            "decoder_url": decoder.base_url,
-                            "recompute_count": recompute_count,
-                            "recompute_max": self.recompute_max,
-                        }, ensure_ascii=False))
+                        self._log_recompute(attempt, decoder.base_url, recompute_count)
                         ctx.ledger.set_phase("processing")
                         if recompute_count > self.recompute_max:
-                            logger.error("PD recompute limit (%s) exceeded for request %s", self.recompute_max, ctx.request_id)
-                            append_request_log(ctx.request_id, json.dumps({
-                                "event": "pd_recompute_limit_exceeded",
-                                "recompute_count": recompute_count,
-                                "recompute_max": self.recompute_max,
-                            }, ensure_ascii=False))
                             events.log_request_context_for(selection)
-                            message = "PD recompute limit exceeded"
+                            message = self._recompute_limit_exceeded(attempt, recompute_count)
                             yield sse_error_frame(message, "server_error")
                             ctx.ledger.finish_stream_request_exception(
                                 message, current_target, state.attempts, ctx.model, selection

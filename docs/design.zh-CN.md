@@ -221,7 +221,7 @@ decode 循环（eager 或 stream）
   └─ 成功 → decoder 成功（或假成功失败）、prefiller 成功、以 prefiller 的 cached_tokens 写终态；客户端响应体已改写
 ```
 
-prefill 探针使用 `(prefill_connect_timeout_seconds, None)`——没有读超时，因为排队中的 prefill 不是失败。流式预算覆盖所有 recompute 轮次（每条流一个 `request_start`）。
+prefill 探针使用 `(prefill_connect_timeout_seconds, None)`——没有读超时，因为排队中的 prefill 不是失败。流式预算覆盖所有 recompute 轮次（每条流一个 `request_start`）。eager 与 stream 两个解码驱动共享全部簿记——`_open_decode_round`（选 → 日志 → 预留 → 阶段 → decode 目标串 → `record_attempt`）、`_log_recompute` / `_recompute_limit_exceeded` 与 `_decode_details`——只在 I/O（一次 POST vs. SSE 中继）与终态投递（`PathResult` vs. SSE 帧 + 账本 finish）上不同。
 
 ### 4.7 外部供应商（`paths/external.py`）
 
@@ -322,8 +322,10 @@ relay_sse(upstream, *, request_start, total_timeout, client_disconnected, scope_
 ```python
 class ServerLedger(Protocol):                 # 服务器侧状态；由仓储实现
     reserve(target) · release(target) · reserve_decoder(decoder, prompt_tokens) · release_decoder(...)
-    pick_decoder(group_id, attempted_ids) · record_success(node) · record_failure(node)
-class Breaker(Protocol):                      success() · failure()
+    pick_decoder(group_id, attempted_ids) · record_success(node) · record_failure(node, *, exempt=False)
+    RepositoryServerLedger(...)              # 基于 ServerRepository 与熔断器
+    RequestServerLedger(inner, probe=...)    # ctx.server_ledger：请求自己的视图——路由探针的失败不计入熔断（D11）
+class Breaker(Protocol):                      success() · failure(exempt=False)
     ServerBreaker(server) · ProviderBreaker(route)
 class RequestLedger:                          # 对 requests 行的每一次写入
     create_processing(...) · set_route(...) · set_router_result(...) · set_vip(...) · set_estimate_tokens(...)
@@ -349,7 +351,7 @@ ProxyService().forward_internal(body, model) -> HttpResponse                    
 ProxyService().ask(ctx, routing_model, payload, timeout=None) -> ProbeResponse      # RoutingProbe 实现
 ```
 
-它还拥有内核读取的配置属性（`timeouts`、`opencode_failure_delay`、`llm_choosing_timeout`；`max_attempts_per_request` 与 `context_overflow_output_fallbacks` 存放在 Dispatch 上、`tokenizer_enabled` 存放在 Rewrite 上，facade 以属性转发出它们），以及单节点路径使用的 `_perform_request` 发送接缝。候选池 / VIP 池选择、无候选处理与 VIP 缩容（`after_finish`）归 Dispatch；按模型选择后的 tokenizer 计数归 Rewrite。
+它还拥有内核读取的配置属性（`timeouts`、`opencode_failure_delay`、`llm_choosing_timeout`；`max_attempts_per_request` 与 `context_overflow_output_fallbacks` 存放在 Dispatch 上、`tokenizer_enabled` 存放在 Rewrite 上，facade 以属性转发出它们），以及单节点路径使用的 `_perform_request` 发送接缝（它接收该腿显式的 `timeout`——上下文已将其夹到路由探针的 deadline）。候选池 / VIP 池选择、无候选处理与 VIP 缩容（`after_finish`）归 Dispatch；按模型选择后的 tokenizer 计数归 Rewrite。auto 路由器只注入两个依赖——`probe`（facade 的 `ask`）与 `holders_for_model`（Dispatch 的按请求候选 memo）——不再持有任何 proxy 对象。
 
 ---
 
@@ -404,7 +406,7 @@ ProxyService().ask(ctx, routing_model, payload, timeout=None) -> ProbeResponse  
 
 ### 7.2 请求身份
 
-`observability/context.py` 持有两个 contextvar：`request_id`（把日志记录与事件路由到正确文件）和 `llm_choosing_deadline`（路由探针运行期间发布；使探针失败不计入熔断）。facade 在请求前后设置/清除 request id；`Dispatch.ask()` 在探针结束后恢复外层 id。
+`observability/context.py` 持有一个 contextvar：`request_id`（把日志记录与事件路由到正确文件）。facade 在请求前后设置/清除它；`Dispatch.ask()` 在探针结束后恢复外层 id。路由探针的 deadline 随 `DispatchPolicy.deadline` 携带（`ctx.effective_deadline()`），其熔断豁免则是请求自己的 `ServerLedger` 视图（`RequestServerLedger`，`policy.kind is ROUTING_PROBE`）的属性——不再有第二个 contextvar。
 
 ### 7.3 Handler
 
