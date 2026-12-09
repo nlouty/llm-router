@@ -17,6 +17,7 @@ from router.reporting.time_buckets import (  # noqa: F401
     fill_series,
     format_bucket,
     latency_boxplot,
+    latency_percentile_map,
     next_bucket,
     parse_beijing_date,
     parse_beijing_datetime,

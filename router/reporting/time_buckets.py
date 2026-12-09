@@ -151,6 +151,29 @@ def percentile_linear(values: list[float], percentile: float) -> float | None:
     return values[lower] + (values[upper] - values[lower]) * (position - lower)
 
 
+LATENCY_PERCENTILE_KEYS = [
+    ("100%", 1.0),
+    ("99%", 0.99),
+    ("95%", 0.95),
+    ("90%", 0.90),
+    ("75%", 0.75),
+    ("50%", 0.50),
+    ("25%", 0.25),
+    ("0%", 0.0),
+]
+
+
+def latency_percentile_map(raw_values: list[int]) -> dict:
+    """Aggregate raw latencies into a percentile map.
+
+    Unlike :func:`latency_boxplot`, this keeps the whole range: no 890s drop
+    and no top-1% trim. Every percentile key maps to a latency in milliseconds
+    (``None`` when there are no samples).
+    """
+    values = sorted(float(value) for value in raw_values)
+    return {key: percentile_linear(values, percentile) for key, percentile in LATENCY_PERCENTILE_KEYS}
+
+
 def latency_boxplot(raw_values: list[int]) -> dict:
     raw_count = len(raw_values)
     over_threshold_count = sum(1 for value in raw_values if value > 890000)
