@@ -21,7 +21,7 @@ Request handling includes:
 - client IP creation from `X-Forwarded-For` or `REMOTE_ADDR`
 - permission checks through `user_ips`, `departments`, and `whitelist`
 - opencode version blocking
-- JSON body parsing, `max_tokens` defaulting, and streaming `include_usage` injection
+- JSON body parsing, `max_tokens` defaulting (sent on both `max_tokens` and `max_completion_tokens`), and streaming `include_usage` injection
 - exact `model: auto` and concrete-model auto routing
 - normal-port small-request routing
 - VIP-channel eligibility and pool scaling

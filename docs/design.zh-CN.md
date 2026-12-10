@@ -217,7 +217,7 @@ decode 循环（eager 或 stream）
   ├─ 预留 decoder workload + active_tokens(prompt_tokens)；记录 "P: <prefiller> -- D: <decoder>[ -- KV_TRANS_FAIL]"
   ├─ decode 请求体 = 原始请求体 + kv_transfer_params
   ├─ stop_reason == "recomputed" → 释放 decoder、把已生成文本拼回请求体、recompute_count++（≤ pd.recompute_max）→ 循环
-  ├─ ≥400 → 终态，记在 decoder 上
+  ├─ ≥400 且点名窗口 → 溢出，在更大窗口 prefiller 上重试；其他 ≥400 → 终态，记在 decoder 上
   └─ 成功 → decoder 成功（或假成功失败）、prefiller 成功、以 prefiller 的 cached_tokens 写终态；客户端响应体已改写
 ```
 
@@ -236,7 +236,7 @@ chat 请求的解析链依次为：多模态检测 → 强制会话（配置的�
 
 ### 4.9 上下文溢出
 
-响应 400 且响应体点名服务器的 `context_window` 即为溢出。Dispatch 在同模型的更大窗口服务器上重试（绝不换模型）；没有更大窗口时沿 `context_overflow_output_fallbacks` 降生成长度并重置尝试预算。PD prefill 溢出只做更大窗口重试（探针 `max_tokens = 1`，阶梯无用）；PD decode 错误为终态。
+响应 400 且响应体点名服务器的 `context_window` 即为溢出。Dispatch 在同模型的更大窗口服务器上重试（绝不换模型）；没有更大窗口时沿 `context_overflow_output_fallbacks` 降生成长度并重置尝试预算。PD prefill 溢出只做更大窗口重试（探针 `max_tokens = 1`，阶梯无用）。PD decode 返回点名窗口的 400 同样是溢出：prefill 探针无法发现「prompt 放得下但没有输出预算空间」的请求，这类请求只会在 decode 阶段暴露，并在更大窗口 prefiller 上重试。
 
 ### 4.10 客户端断连与时限
 

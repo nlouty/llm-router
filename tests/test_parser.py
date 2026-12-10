@@ -14,6 +14,9 @@ def test_parser_injects_stream_options_and_default_max_tokens():
     assert parsed.tokenizer_latency_ms == 0
     assert data["stream_options"] == {"include_usage": True}
     assert data["max_tokens"] == 8528
+    # The effective budget is sent on both aliases so an upstream that only
+    # validates max_completion_tokens still rejects instead of clamping.
+    assert data["max_completion_tokens"] == 8528
 
 
 def test_parser_estimates_tokens_from_body():
@@ -50,6 +53,7 @@ def test_parser_bumps_up_max_tokens_when_below_default():
     data = json.loads(parsed.body.decode())
     assert parsed.max_tokens == 58528
     assert data["max_tokens"] == 58528
+    assert data["max_completion_tokens"] == 58528
 
 
 def test_parser_does_not_bump_up_max_tokens_for_vip():
@@ -88,7 +92,8 @@ def test_parser_uses_max_completion_tokens_as_effective_limit():
     data = json.loads(parsed.body.decode())
     assert parsed.max_tokens == 100000
     assert data["max_completion_tokens"] == 100000
-    assert "max_tokens" not in data
+    # Both aliases carry the same budget.
+    assert data["max_tokens"] == 100000
 
 
 def test_parser_max_completion_tokens_overrides_max_tokens():
@@ -97,8 +102,8 @@ def test_parser_max_completion_tokens_overrides_max_tokens():
     )
     data = json.loads(parsed.body.decode())
     assert parsed.max_tokens == 100000
-    # The overridden alias is left untouched; the server ignores it anyway.
-    assert data["max_tokens"] == 5000
+    # The alias the server actually honors wins; the other is synced.
+    assert data["max_tokens"] == 100000
     assert data["max_completion_tokens"] == 100000
 
 

@@ -24,6 +24,7 @@ Tests use SQLite when `USE_SQLITE_FOR_TESTS=1` (see `tests/conftest.py`).
 | `test_config.py` | `PREFIX_CACHE_*` and `EMP_TOKEN_SECRET_KEY` env overrides applied by `load_config` |
 | `test_contracts_frozen.py` | Forwarding contracts are frozen dataclasses; `PathResult` carries facts only (no retry decision); `AttemptResult` is the Proxy → Dispatch contract; every `Outcome` is classified |
 | `test_context_overflow.py` | Context-overflow retry to a same-model larger-window server; no model switch; real error surfaces when exhausted |
+| `test_forwarded_output_limit.py` | The forwarded body sends the effective budget on both `max_tokens` and `max_completion_tokens` (pd-mix, PD prefill probe, PD decode), and the reported 400000-vs-1000000 context error retries on the larger-window server on both paths |
 | `test_disconnect.py` | `DisconnectWatcher` event/callback semantics |
 | `test_errors.py` | Error payload shape and SSE timeout event format |
 | `test_fake_success.py` | Fake-success detection (issue #353): zero-output-token chat completions count as circuit-breaker failures on mixed and PD paths without changing the client response; detection keys on the reported usage frame everywhere, so reasoning-content-only streams and usage-less streams are not flagged |
