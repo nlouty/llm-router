@@ -360,8 +360,13 @@ SCENARIOS = [
         {
             # Dispatch decides: larger window, else the output-budget ladder
             MIXED: Expect(Outcome.UPSTREAM_REJECTED, retry=RetryHint.CONTEXT_OVERFLOW),
-            # a decode-leg / provider overflow cannot be helped by a bigger window: surface it
-            PD: Expect(Outcome.UPSTREAM_REJECTED, failures=1, finish=400),
+            # #374: a decode-leg 400 naming the window is a capacity overflow too —
+            # the prefill probe (max_tokens=1) cannot see a prompt that fits but
+            # leaves no room for the output budget. Dispatch retries on a
+            # larger-window prefiller; an overflow is a routing fact, so neither
+            # node takes a breaker failure (the plain-4xx cell above still counts).
+            PD: Expect(Outcome.UPSTREAM_REJECTED, retry=RetryHint.CONTEXT_OVERFLOW),
+            # a provider overflow cannot be helped by a bigger window: surface it
             EXTERNAL: Expect(Outcome.UPSTREAM_REJECTED, finish=400),
         },
     ),

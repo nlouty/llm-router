@@ -512,7 +512,9 @@ class PdDisaggregation:
                 )
 
             if status_code >= 400:
-                # 5xx: record failure on the node, NO retry — return error.
+                # No retry on this server: a 400 naming the window is handed to
+                # Dispatch as an overflow (below); any other error is terminal
+                # and counts on the decoder.
                 append_request_log(ctx.request_id, json.dumps({
                     "event": "pd_decode_response",
                     "decoder_url": decoder.base_url,
@@ -526,10 +528,19 @@ class PdDisaggregation:
                 state.last_content, state.last_fail_reason = content, fail_reason
                 state.last_upstream = response
                 ctx.server_ledger.release_decoder(decoder, float(prefill.prompt_tokens or 0))
-                self._failure(attempt, decoder_target)
+                # A 400 naming the context window is a capacity overflow, not a
+                # health failure: let Dispatch retry on a larger-window
+                # prefiller. The prefill probe uses max_tokens=1, so a prompt
+                # that fits the prefiller but leaves no room for the output
+                # budget only overflows here, on the decode leg.
+                decoder_window = getattr(decoder, "context_window", None)
+                overflow_window = decoder_window if decoder_window is not None else target.context_window
+                is_overflow = check_context_overflow(status_code, overflow_window, fail_reason)
+                if not is_overflow:
+                    self._failure(attempt, decoder_target)
                 return PathResult(
                     Outcome.UPSTREAM_REJECTED, status_code, response.reason or "", content, self._safe_headers(response),
-                    fail_reason=fail_reason, breaker_accounted=True, allow_overflow_retry=False, target_key=current_target,
+                    fail_reason=fail_reason, breaker_accounted=True, allow_overflow_retry=is_overflow, target_key=current_target,
                     details=self._decode_details(prefill, recompute_count, decoder_key=current_target),
                 )
 

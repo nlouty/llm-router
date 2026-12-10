@@ -4,16 +4,16 @@ from zoneinfo import ZoneInfo
 from django.test import Client
 from django.utils import timezone
 
-from router.models import Model, RequestRecord
+from router.models import Model, RequestRecord, UserIP
 
 
 def _dt(value):
     return timezone.make_aware(datetime.strptime(value, "%Y-%m-%d %H:%M:%S"), ZoneInfo("Asia/Shanghai"))
 
 
-def _request(model, send_time, task_status="success", latency=100, ip_id=1, router_result=None):
+def _request(model, send_time, task_status="success", latency=100, ip_id=1, router_result=None, user_agent=None, user_ip_id=1):
     return RequestRecord.objects.create(
-        user_ip_id=1,
+        user_ip_id=user_ip_id,
         ip_id=ip_id,
         send_time=_dt(send_time),
         end_time=_dt(send_time),
@@ -21,6 +21,7 @@ def _request(model, send_time, task_status="success", latency=100, ip_id=1, rout
         model_id=model.id,
         task_status=task_status,
         router_result=router_result,
+        user_agent=user_agent,
         input_token_cnt=0,
         output_token_cnt=0,
     )
@@ -173,6 +174,102 @@ def test_boxplot_filters_over_limit_truncates_top_one_percent_and_interpolates()
         "over_threshold_count": [1],
         "over_threshold_ratio": [0.1667],
     }
+
+
+def test_latency_stats_returns_percentile_map_without_bucketing_or_trim():
+    client = Client()
+    model = Model.objects.create(model_name="model-a", concurrent_limit=3)
+    for latency in [100, 200, 300, 400]:
+        _request(model, "2026-01-01 00:10:00", latency=latency)
+
+    response = client.get(
+        "/api/model_latency_stats",
+        {"start_time": "2026-01-01 00:00:00", "end_time": "2026-01-01 01:00:00", "model_names": "model-a"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["start_time"] == "2026-01-01 00:00:00"
+    assert body["end_time"] == "2026-01-01 01:00:00"
+    assert body["latency_data"]["model-a"] == {
+        "100%": 400.0,
+        "99%": 397.0,
+        "95%": 385.0,
+        "90%": 370.0,
+        "75%": 325.0,
+        "50%": 250.0,
+        "25%": 175.0,
+        "0%": 100.0,
+    }
+
+
+def test_latency_stats_keeps_over_890s_and_excludes_external_rows():
+    client = Client()
+    model = Model.objects.create(model_name="model-a", concurrent_limit=3)
+    _request(model, "2026-01-01 00:10:00", latency=100)
+    _request(model, "2026-01-01 00:20:00", latency=900001)
+    _request(model, "2026-01-01 00:30:00", latency=5000, router_result="external:prov-a:model-a")
+
+    response = client.get(
+        "/api/model_latency_stats",
+        {"start_time": "2026-01-01 00:00:00", "end_time": "2026-01-01 01:00:00", "model_names": "model-a"},
+    )
+
+    stats = response.json()["latency_data"]["model-a"]
+    assert stats["100%"] == 900001.0
+    assert stats["0%"] == 100.0
+
+
+def test_user_agent_stats_groups_success_by_raw_user_agent():
+    client = Client()
+    model = Model.objects.create(model_name="model-a", concurrent_limit=3)
+    _request(model, "2026-01-01 00:10:00", user_agent="opencode/1.2.3", ip_id=5)
+    _request(model, "2026-01-01 00:20:00", user_agent="opencode/1.2.3", ip_id=5)
+    _request(model, "2026-01-01 00:30:00", user_agent="claude-cli/0.5", ip_id=5)
+    _request(model, "2026-01-01 00:40:00", user_agent="claude-cli/0.5", ip_id=5, task_status="failed")
+    # Internal routing rows (ip_id=0) are excluded.
+    _request(model, "2026-01-01 00:50:00", user_agent="llm-choosing", ip_id=0)
+
+    response = client.get(
+        "/api/user_agent_stats",
+        {"start_time": "2026-01-01 00:00:00", "end_time": "2026-01-01 01:00:00"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["start_time"] == "2026-01-01 00:00:00"
+    assert body["end_time"] == "2026-01-01 01:00:00"
+    assert body["employee"] is None
+    assert body["stats"] == {"opencode/1.2.3": 2, "claude-cli/0.5": 1}
+
+
+def test_user_agent_stats_filters_by_employee_footprint_without_time_range():
+    client = Client()
+    model = Model.objects.create(model_name="model-a", concurrent_limit=3)
+    UserIP.objects.create(ip_id=5, apikey="", employee_no="E1")
+    UserIP.objects.create(ip_id=6, apikey="", employee_no="E2")
+    _request(model, "2026-01-01 00:10:00", user_agent="opencode/1.2.3", ip_id=5, user_ip_id=0)
+    _request(model, "2026-01-01 00:20:00", user_agent="opencode/1.2.3", ip_id=6, user_ip_id=0)
+
+    response = client.get("/api/user_agent_stats", {"employee": "E1"})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["start_time"] is None
+    assert body["end_time"] is None
+    assert body["employee"] == "E1"
+    assert body["stats"] == {"opencode/1.2.3": 1}
+
+
+def test_user_agent_stats_rejects_reversed_time_range():
+    client = Client()
+
+    response = client.get(
+        "/api/user_agent_stats",
+        {"start_time": "2026-01-02 00:00:00", "end_time": "2026-01-01 00:00:00"},
+    )
+
+    assert response.status_code == 400
 
 
 def test_validation_errors():

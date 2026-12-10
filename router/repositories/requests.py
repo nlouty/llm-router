@@ -29,6 +29,29 @@ def internal_only_q() -> models.Q:
     )
 
 
+def employee_scope_q(employee_no: str) -> models.Q | None:
+    """Request filter for one employee's footprint, or ``None`` when unknown.
+
+    Mirrors the concurrency scope (issue #301): every non-deleted ``user_ips``
+    row of the employee contributes its id (apikey or IP-backed) and, when
+    IP-backed, its ``ip_id``. Invalidated rows are kept as tombstones so
+    historical requests whose ``user_ip_id`` points at them still resolve.
+    """
+    from router.models import UserIP
+
+    user_ip_ids: set[int] = set()
+    ip_ids: set[int] = set()
+    for row in UserIP.objects.filter(
+        employee_no__iexact=employee_no, deleted_at__isnull=True
+    ).values("id", "ip_id"):
+        user_ip_ids.add(row["id"])
+        if row["ip_id"] and row["ip_id"] > 0:
+            ip_ids.add(row["ip_id"])
+    if not user_ip_ids and not ip_ids:
+        return None
+    return concurrency_scope_q(sorted(user_ip_ids), sorted(ip_ids))
+
+
 def concurrency_scope_q(user_ip_ids: list[int] | None, ip_ids: list[int] | None) -> models.Q:
     """Rows belonging to a concurrency scope: any of the ``user_ips`` row ids
     OR any of the bound IP ids (issue #301). Falsy when both lists are empty;
@@ -425,6 +448,38 @@ class RequestRepository:
             .values("model_id")
             .annotate(count=models.Count("id"))
         }
+
+    @staticmethod
+    def count_success_by_user_agent(
+        start: datetime | None = None,
+        end: datetime | None = None,
+        employee_no: str | None = None,
+    ) -> dict[str, int]:
+        """Successful requests grouped by raw ``user_agent`` (agent type).
+
+        Internal routing rows (``ip_id = 0``) are excluded. The time bounds and
+        the employee filter are optional; an unknown employee yields ``{}``.
+        """
+        qs = RequestRepository.external_requests().filter(task_status="success")
+        if start is not None:
+            qs = qs.filter(send_time__gte=start)
+        if end is not None:
+            qs = qs.filter(send_time__lte=end)
+        if employee_no:
+            scope = employee_scope_q(employee_no)
+            if scope is None:
+                return {}
+            qs = qs.filter(scope)
+
+        counts: dict[str, int] = {}
+        for row in (
+            qs.values("user_agent")
+            .annotate(count=models.Count("id"))
+            .order_by("-count")
+        ):
+            key = row["user_agent"] or ""
+            counts[key] = counts.get(key, 0) + row["count"]
+        return counts
 
     @staticmethod
     def average_latency_by_bucket(start: datetime, end: datetime, bucket_expr, model_id: int | None = None) -> dict:

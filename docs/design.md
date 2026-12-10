@@ -217,7 +217,7 @@ decode loop (eager or stream)
   ├─ reserve decoder workload + active_tokens(prompt_tokens); record "P: <prefiller> -- D: <decoder>[ -- KV_TRANS_FAIL]"
   ├─ decode body = original body + kv_transfer_params
   ├─ stop_reason == "recomputed" → release decoder, extend body with generated text, recompute_count++ (≤ pd.recompute_max) → loop
-  ├─ ≥400 → terminal, counts on the decoder
+  ├─ ≥400 naming the window → overflow retry on a larger-window prefiller; other ≥400 → terminal, counts on the decoder
   └─ success → decoder success (or fake-success failure), prefiller success, finish with prefiller's cached_tokens; client body rewritten
 ```
 
@@ -236,7 +236,7 @@ For chat requests the resolution chain is, in order: multimodal detection → fo
 
 ### 4.9 Context overflow
 
-A 400 whose body names the server's `context_window` is an overflow. Dispatch retries on a same-model server with a strictly larger window (never a different model); if none is left it steps the generation limit down `context_overflow_output_fallbacks` and restarts the attempt budget. PD prefill overflows only use the larger-window retry (the probe has `max_tokens = 1`, so the ladder cannot help); PD decode errors are terminal.
+A 400 whose body names the server's `context_window` is an overflow. Dispatch retries on a same-model server with a strictly larger window (never a different model); if none is left it steps the generation limit down `context_overflow_output_fallbacks` and restarts the attempt budget. PD prefill overflows only use the larger-window retry (the probe has `max_tokens = 1`, so the ladder cannot help). A PD decode 400 naming the window is also an overflow: the prefill probe cannot detect a prompt that fits but leaves no room for the output budget, so that case surfaces on the decode leg and retries on a larger-window prefiller.
 
 ### 4.10 Client disconnect and deadlines
 

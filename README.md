@@ -18,7 +18,7 @@ A Django + Gunicorn based reverse-proxy / API gateway that sits in front of one 
 - **Reverse Proxy / Gateway**
   - `/v1/<path>` catch-all proxy for OpenAI-compatible APIs (all HTTP methods, CSRF-exempt)
   - Streaming (SSE) and non-streaming forwarding with independent connect / read / total timeouts
-  - Request body parsing: extracts `model` / `stream` / `max_tokens`, injects `stream_options.include_usage=true`, defaults missing `max_tokens`
+  - Request body parsing: extracts `model` / `stream` / `max_tokens`, injects `stream_options.include_usage=true`, defaults missing `max_tokens`, and sends the effective budget on both `max_tokens` and `max_completion_tokens` so an upstream that only validates the latter rejects instead of clamping the output
   - Hop-by-hop / `Host` / `Content-Length` / `Content-Encoding` header stripping; per-server `csb-token` injection
   - Client-disconnect tracking via `gunicorn.socket` + `MSG_PEEK`; a background watcher cancels the in-flight upstream request in every phase — single-node, PD prefill, PD decode, streaming (even while blocked on a silent upstream), and external providers — and records HTTP 499 / `agent_disconnected` (issue #323)
   - Cancellable upstream HTTP client (custom urllib3 `PoolManager`/`Connection` that force-closes sockets on cancel)
@@ -74,6 +74,8 @@ A Django + Gunicorn based reverse-proxy / API gateway that sits in front of one 
   - `request_time_stats`, `model_request_time_stats` (bucketed average latency)
   - `model_request_count_by_period`, `model_ip_count_by_period` (bucketed counts)
   - `model_latency_boxplot`: min/Q1/median/Q3/max + over-limit ratio, drops > 890s, trims top 1%
+  - `model_latency_stats`: whole-range percentile map per model (`100%`…`0%`), no bucketing, no 890s drop, no trim
+  - `user_agent_stats`: successful request counts per raw `user_agent`, optionally filtered by `start_time`/`end_time` and employee number
   - Latency stats and `model_request_count_by_period` exclude external-provider requests (rows with `router_result` `external:…`, issue #308); every other stats query keeps them
   - `models`, `model_online_list`, `model_info` model catalog endpoints; automatic hour/day/month granularity selection in Asia/Shanghai
   - MR live review and CodeHub review ingestion/list/statistics endpoints

@@ -54,12 +54,16 @@ def effective_output_limit(body: bytes) -> int | None:
 
 
 def set_output_limit(body: bytes, value: int) -> bytes | None:
-    """Body copy with the generation limit lowered to ``value`` in the field
-    the upstream honours. None when the body is not a JSON object."""
+    """Body copy with the generation limit lowered to ``value``.
+
+    Both aliases are kept in sync: an upstream may honor either field, and the
+    two must never disagree about the budget. None when the body is not a JSON
+    object."""
     data = load_json_object(body)
     if data is None:
         return None
-    data[effective_token_key(data)] = value
+    data["max_tokens"] = value
+    data["max_completion_tokens"] = value
     return dumps(data)
 
 
@@ -115,10 +119,11 @@ def build_prefill_body(body: bytes) -> bytes:
         "remote_port": None,
     }
     data["stream"] = False
+    # Both aliases: an upstream that only honors max_completion_tokens must
+    # still see the one-token probe instead of generating a full completion.
     data["max_tokens"] = 1
+    data["max_completion_tokens"] = 1
     data["min_tokens"] = 1
-    if "max_completion_tokens" in data:
-        data["max_completion_tokens"] = 1
     data.pop("stream_options", None)
     return dumps(data)
 
@@ -162,7 +167,9 @@ def extend_for_recompute(
     if data is None:
         return body
     if origin_max_tokens is not None:
-        data[effective_token_key(data)] = max(1, origin_max_tokens - completion_tokens + recompute_count)
+        remaining = max(1, origin_max_tokens - completion_tokens + recompute_count)
+        data["max_tokens"] = remaining
+        data["max_completion_tokens"] = remaining
     return dumps(data)
 
 

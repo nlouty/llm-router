@@ -21,7 +21,7 @@ Request handling includes:
 - client IP creation from `X-Forwarded-For` or `REMOTE_ADDR`
 - permission checks through `user_ips`, `departments`, and `whitelist`
 - opencode version blocking
-- JSON body parsing, `max_tokens` defaulting, and streaming `include_usage` injection
+- JSON body parsing, `max_tokens` defaulting (sent on both `max_tokens` and `max_completion_tokens`), and streaming `include_usage` injection
 - exact `model: auto` and concrete-model auto routing
 - normal-port small-request routing
 - VIP-channel eligibility and pool scaling
@@ -126,6 +126,8 @@ The range is inclusive. Bucketed endpoints choose granularity automatically: hou
 | `/api/model_request_count_by_period` | GET | `start_time`, `end_time` | `model_name`; omit for all models | Bucketed successful request count, optionally filtered by model. |
 | `/api/model_ip_count_by_period` | GET | `start_time`, `end_time` | `model_name`; omit for all models | Bucketed distinct IP count, optionally filtered by model. |
 | `/api/model_latency_boxplot` | GET | `start_time`, `end_time` | `model_names` comma list | Per-model latency boxplot data. Drops latencies above 890 seconds from quartiles and reports their ratio. |
+| `/api/model_latency_stats` | GET | `start_time`, `end_time` | `model_names` comma list | Per-model latency percentile map (`100%`/`99%`/`95%`/`90%`/`75%`/`50%`/`25%`/`0%`) aggregated over the whole range. No bucketing, no 890s drop, no top-1% trim. |
+| `/api/user_agent_stats` | GET | — | `start_time`, `end_time` (both optional, filter `send_time`); `employee` (optional, employee number) | Successful request counts grouped by raw `user_agent`, as `{user_agent: count}`, descending. Excludes internal routing rows (`ip_id = 0`). |
 | `/api/access_stats_by_department` | GET | `start_time`, `end_time` | `dept1`, `dept2`, `dept3`, `dept4`, `employee_no`, `user_name`, `ip`; use `all` or omit department params for any department. `employee_no`, `user_name`, `ip` support multiple values via comma-separated (`employee_no=EMP001,EMP002`) or repeated params (`employee_no=EMP001&employee_no=EMP002`) | Aggregates successful requests by `<employee_no, ip>` with token usage (count, prefix-cache, input, output). Employee number resolved from the request's apikey first, then the IP's, else `stale`. Filters by department levels and optional user/IP filters when provided. |
 
 ### Input Token Cache Statistics

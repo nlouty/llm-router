@@ -24,6 +24,8 @@ from router.api.stats import (
     fill_series,
     format_bucket,
     latency_boxplot,
+    latency_percentile_map,
+    parse_beijing_datetime,
     parse_time_range,
 )
 from router.models import Model, Server, ServerOperation
@@ -656,6 +658,38 @@ def model_ip_count_by_period(request):
 
 
 @require_http_methods(["GET"])
+def user_agent_stats(request):
+    """统计每个 user_agent 类型的成功请求次数。
+
+    查询参数（均可选）：
+    - start_time / end_time: 北京时间（YYYY-MM-DD HH:mm:ss），过滤 send_time
+    - employee: 员工工号，按该员工的使用足迹过滤（apikey 行 + 绑定 IP）
+
+    返回：
+    - stats: {user_agent: count}，按次数降序；不含内部路由行（ip_id=0）
+    """
+    parsed = _optional_time_range_or_error(request)
+    if isinstance(parsed, JsonResponse):
+        return parsed
+    start, end = parsed
+
+    employee = request.GET.get("employee")
+    employee = employee.strip() if employee and employee.strip() else None
+
+    counts = RequestRepository.count_success_by_user_agent(start, end, employee)
+
+    return JsonResponse(
+        {
+            "code": 200,
+            "start_time": start.astimezone(BEIJING_TZ).strftime(TIME_FORMAT) if start else None,
+            "end_time": end.astimezone(BEIJING_TZ).strftime(TIME_FORMAT) if end else None,
+            "employee": employee,
+            "stats": counts,
+        }
+    )
+
+
+@require_http_methods(["GET"])
 def model_latency_boxplot(request):
     parsed = _time_range_or_error(request)
     if isinstance(parsed, JsonResponse):
@@ -714,6 +748,40 @@ def model_latency_boxplot(request):
 
 
 @require_http_methods(["GET"])
+def model_latency_stats(request):
+    parsed = _time_range_or_error(request)
+    if isinstance(parsed, JsonResponse):
+        return parsed
+    start, end = parsed
+    models_or_response = _models_for_boxplot(request.GET.get("model_names"))
+    if isinstance(models_or_response, JsonResponse):
+        return models_or_response
+    selected_models = models_or_response
+    model_by_id = {model.id: model for model in selected_models}
+    grouped = defaultdict(list)
+
+    for row in RequestRepository.latency_rows_for_boxplot(start, end, list(model_by_id.keys())):
+        model = model_by_id.get(row["model_id"])
+        if model is None:
+            continue
+        grouped[model.model_name].append(row["latency"])
+
+    latency_data = {
+        model.model_name: latency_percentile_map(grouped.get(model.model_name, []))
+        for model in selected_models
+    }
+
+    return JsonResponse(
+        {
+            "code": 200,
+            "start_time": start.astimezone(BEIJING_TZ).strftime(TIME_FORMAT),
+            "end_time": end.astimezone(BEIJING_TZ).strftime(TIME_FORMAT),
+            "latency_data": latency_data,
+        }
+    )
+
+
+@require_http_methods(["GET"])
 def download_ai_assistant(request):
     if not DOWNLOAD_FILE_PATH.exists() or not DOWNLOAD_FILE_PATH.is_file():
         return JsonResponse({"code": 404, "error": "file not found"}, status=404)
@@ -730,6 +798,19 @@ def _time_range_or_error(request):
         return parse_time_range(request.GET)
     except APIValidationError as exc:
         return _bad_request(str(exc))
+
+
+def _optional_time_range_or_error(request):
+    start_raw = request.GET.get("start_time")
+    end_raw = request.GET.get("end_time")
+    try:
+        start = parse_beijing_datetime(start_raw, "start_time") if start_raw else None
+        end = parse_beijing_datetime(end_raw, "end_time") if end_raw else None
+    except APIValidationError as exc:
+        return _bad_request(str(exc))
+    if start is not None and end is not None and start > end:
+        return _bad_request("start_time must be earlier than or equal to end_time")
+    return start, end
 
 
 def _model_or_error(model_name: str | None):
