@@ -18,7 +18,7 @@ A Django + Gunicorn based reverse-proxy / API gateway that sits in front of one 
 - **Reverse Proxy / Gateway**
   - `/v1/<path>` catch-all proxy for OpenAI-compatible APIs (all HTTP methods, CSRF-exempt)
   - Streaming (SSE) and non-streaming forwarding with independent connect / read / total timeouts
-  - Request body parsing: extracts `model` / `stream` / `max_tokens`, injects `stream_options.include_usage=true`, defaults missing `max_tokens`
+  - Request body parsing: extracts `model` / `stream` / `max_tokens`, injects `stream_options.include_usage=true`, defaults missing `max_tokens`, and sends the effective budget on both `max_tokens` and `max_completion_tokens` so an upstream that only validates the latter rejects instead of clamping the output
   - Hop-by-hop / `Host` / `Content-Length` / `Content-Encoding` header stripping; per-server `csb-token` injection
   - Client-disconnect tracking via `gunicorn.socket` + `MSG_PEEK`; a background watcher cancels the in-flight upstream request in every phase — single-node, PD prefill, PD decode, streaming (even while blocked on a silent upstream), and external providers — and records HTTP 499 / `agent_disconnected` (issue #323)
   - Cancellable upstream HTTP client (custom urllib3 `PoolManager`/`Connection` that force-closes sockets on cancel)

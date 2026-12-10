@@ -391,5 +391,6 @@ def test_context_overflow_reduction_rewrites_max_completion_tokens(monkeypatch):
 
     assert response.status_code == 200
     assert [body["max_completion_tokens"] for body in sent] == [58528, 38528]
-    assert all("max_tokens" not in body for body in sent)
+    # The ladder keeps both aliases in sync.
+    assert [body["max_tokens"] for body in sent] == [58528, 38528]
 

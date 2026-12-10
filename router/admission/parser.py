@@ -68,6 +68,18 @@ class RequestParser:
                 if existing is not None and existing < self.default_max_tokens:
                     data[effective_token_key_name] = self.default_max_tokens
 
+            # Mirror the effective budget into both aliases. vLLM gives
+            # max_completion_tokens precedence, but an upstream that only
+            # checks the context limit against max_completion_tokens clamps
+            # max_tokens to its remaining context instead of returning the
+            # overflow 400 the larger-window retry keys on. With the same
+            # value on both fields, either alias enforces the budget and the
+            # server can reject an oversized request instead of truncating it.
+            limit = self._safe_int(data.get(effective_token_key_name))
+            if limit is not None:
+                data["max_tokens"] = limit
+                data["max_completion_tokens"] = limit
+
         max_tokens = self._safe_int(data.get(effective_token_key_name))
 
         model_name = data.get("model") if isinstance(data.get("model"), str) else None
