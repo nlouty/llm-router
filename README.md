@@ -54,7 +54,7 @@ A Django + Gunicorn based reverse-proxy / API gateway that sits in front of one 
   - Permission chain: `user_ips` → `departments.is_allowed` → `whitelist.is_allowed`, with a configurable fallback when user info is missing; whitelist-bypass apikeys (`department_id = 0`) are re-checked against the whitelist on every request and revoked once no entry rescues them (issue #337)
   - `check_max_tokens`: rejects when request exceeds model's `max_tokens` (or `unknown_model_max_tokens`); auto-routed requests (`model: auto` or `models.auto = TRUE`) are capped by `proxy.auto_max_tokens`
   - `check_concurrency`: per-(IP, model) limit using `ceil(model.concurrent_limit × ip.concurrent_multiplier)`; exact `auto` requests use `router.auto_concurrent_limit`; limits are multiplied by 4 overnight (22:00–09:00 Beijing time), from 19:00 on Wednesdays, Fridays and Saturdays, and all day Sunday
-  - Auto routing: `model: auto` is case-insensitive; concrete models with `models.auto = TRUE` also enter auto routing on the normal port. Text targets are models with valid complexity bounds; multimodal targets are models with `multimodal = TRUE` (both ignore `deprecation`). Complexity matching is availability-aware: targets need a closed-circuit routable server, an unavailable matched model receives a circuit-pacing half-open probe or traffic diverts to the healthy survivor (`availability_probe` / `availability_fallback` router results, both session-sticky anchors). See [Auto Routing](docs/auto_routing.md) for the full selection sequence.
+  - Auto routing: `model: auto` is case-insensitive; concrete models with `models.auto = TRUE` also enter auto routing on the normal port. Text targets are models with valid complexity bounds; multimodal targets are models with `multimodal = TRUE` (both ignore `deprecation`). Complexity matching is availability-aware: targets need a closed-circuit routable server, an unavailable matched model receives a circuit-pacing half-open probe or traffic diverts to the healthy survivor (`availability_probe` / `availability_fallback` router results, both session-sticky anchors). Whenever this yields no usable target — the routing LLM gives no score, or the score has no unique target (overlapping ranges, a range gap) — the request is routed as complexity 1 (`complexity:1:fallback:<reason>`, also a sticky anchor); there is no fallback model to configure. See [Auto Routing](docs/auto_routing.md) for the full selection sequence.
 
 - **Opencode Client Compatibility**
   - Parses `opencode/<X.Y.Z>` from `User-Agent`
@@ -104,7 +104,7 @@ A Django + Gunicorn based reverse-proxy / API gateway that sits in front of one 
 
 - **Configuration**
   - `config.yaml` (overridable via `LLM_ROUTER_CONFIG`) deep-merged onto built-in defaults
-  - Optional `router` config for auto-routing fallback model, classifier prompt path, and exact-auto concurrency
+  - Optional `router` config for the classifier prompt path, exact-auto concurrency, availability probes, and forced routing sessions
   - Env-var overrides for DB, Redis, `HTTP_PORT`, `VIP_PORT`, prefix-cache thresholds, Django secret/debug, test SQLite mode
   - `start_prod.sh` (ports 8001+8008, Redis 6379, 8×64) and `start_test.sh` (ports 9000+9001, Redis 6380, 1×8) gunicorn launchers
   - WSGI entrypoint validates DB connectivity on boot; `ClientDisconnectMiddleware` registered globally

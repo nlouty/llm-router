@@ -4,17 +4,17 @@ import pytest
 from django.test import Client
 from router.models import Model, Server, RequestRecord
 
-def test_context_overflow_does_not_switch_to_fallback_when_auto(monkeypatch):
+def test_context_overflow_does_not_switch_model_when_auto(monkeypatch):
     # Issue #224: when an auto-selected model overflows and no larger-window
-    # same-model server exists, the router must not switch to the fallback
-    # model. The real upstream overflow error surfaces instead.
+    # same-model server exists, the router must not switch to another model.
+    # The real upstream overflow error surfaces instead.
     other_model = Model.objects.create(
         model_name="Other-Model",
         auto=True,
         complexity_min=1,
         complexity_max=10,
     )
-    flash_model = Model.objects.create(model_name="DeepSeek-V4-Flash")
+    spare_model = Model.objects.create(model_name="Spare-Model")
 
     Server.objects.create(
         model_id=other_model.id,
@@ -22,7 +22,7 @@ def test_context_overflow_does_not_switch_to_fallback_when_auto(monkeypatch):
         is_online=True,
         context_window=1000,
     )
-    Server.objects.create(model_id=flash_model.id, base_url="http://flash.example", is_online=True)
+    Server.objects.create(model_id=spare_model.id, base_url="http://spare.example", is_online=True)
 
     def fake_query_routing_llm(self, body, record, context, active_models, model_names, target_models=None):
         return other_model, "router_decision"
@@ -51,14 +51,14 @@ def test_context_overflow_does_not_switch_to_fallback_when_auto(monkeypatch):
         HTTP_X_FORWARDED_FOR="1.2.3.4"
     )
 
-    # The real upstream overflow error surfaces; the fallback is never contacted.
+    # The real upstream overflow error surfaces; the spare model is never contacted.
     assert response.status_code == 400
     assert b"context window 1000 exceeded" in response.content
-    assert not any("flash.example" in u for u in contacted)
+    assert not any("spare.example" in u for u in contacted)
 
 def test_context_overflow_does_not_switch_when_explicit_model(monkeypatch):
     # Setup models
-    flash_model = Model.objects.create(model_name="DeepSeek-V4-Flash")
+    spare_model = Model.objects.create(model_name="Spare-Model")
     other_model = Model.objects.create(model_name="Other-Model", max_tokens=65536)
 
     # The explicit model server advertises a small window.
@@ -68,7 +68,7 @@ def test_context_overflow_does_not_switch_when_explicit_model(monkeypatch):
         is_online=True,
         context_window=1000,
     )
-    Server.objects.create(model_id=flash_model.id, base_url="http://flash.example", is_online=True)
+    Server.objects.create(model_id=spare_model.id, base_url="http://spare.example", is_online=True)
 
     # Mock requests to fail with 400 and context overflow
     attempt_count = 0
@@ -97,14 +97,14 @@ def test_context_overflow_does_not_switch_when_explicit_model(monkeypatch):
 
     assert response.status_code == 400
     assert b"context window 1000 exceeded" in response.content
-    # It must NOT switch to flash_model; only the explicit model server is tried.
+    # It must NOT switch to spare_model; only the explicit model server is tried.
     assert attempt_count >= 1
 
 
 def test_context_overflow_retries_same_model_larger_window(monkeypatch):
-    # Issue #153: on overflow, first retry on a same-model server with a larger
-    # context window before falling back to a different model.
-    flash_model = Model.objects.create(model_name="DeepSeek-V4-Flash")
+    # Issue #153: on overflow, retry on a same-model server with a larger
+    # context window — never on a different model.
+    spare_model = Model.objects.create(model_name="Spare-Model")
     other_model = Model.objects.create(
         model_name="Other-Model",
         auto=True,
@@ -125,8 +125,8 @@ def test_context_overflow_retries_same_model_larger_window(monkeypatch):
         is_online=True,
         context_window=100000,
     )
-    # Flash exists but must NOT be contacted: a larger-window same-model server exists.
-    Server.objects.create(model_id=flash_model.id, base_url="http://flash.example", is_online=True)
+    # The spare model exists but must NOT be contacted: a larger-window same-model server exists.
+    Server.objects.create(model_id=spare_model.id, base_url="http://spare.example", is_online=True)
 
     def fake_query_routing_llm(self, body, record, context, active_models, model_names, target_models=None):
         return other_model, "router_decision"
@@ -161,18 +161,18 @@ def test_context_overflow_retries_same_model_larger_window(monkeypatch):
     )
 
     assert response.status_code == 200
-    # The large-window same-model server was contacted, and flash never was.
+    # The large-window same-model server was contacted, and the spare model never was.
     assert any("other-large.example" in u for u in contacted)
-    assert not any("flash.example" in u for u in contacted)
+    assert not any("spare.example" in u for u in contacted)
 
 
 def test_context_overflow_returns_real_body_when_retries_exhausted(monkeypatch):
     # Issue #224: when an auto-selected model overflows and no larger-window
     # same-model server exists, the client must receive the actual upstream
-    # overflow error, not a synthetic 502 and not the fallback model's response.
-    # The fallback server is configured to overflow differently so we can prove
-    # it is never contacted.
-    flash_model = Model.objects.create(model_name="DeepSeek-V4-Flash")
+    # overflow error, not a synthetic 502 and not another model's response.
+    # The spare model's server is configured to overflow differently so we can
+    # prove it is never contacted.
+    spare_model = Model.objects.create(model_name="Spare-Model")
     other_model = Model.objects.create(
         model_name="Other-Model",
         auto=True,
@@ -187,8 +187,8 @@ def test_context_overflow_returns_real_body_when_retries_exhausted(monkeypatch):
         context_window=1000,
     )
     Server.objects.create(
-        model_id=flash_model.id,
-        base_url="http://flash.example",
+        model_id=spare_model.id,
+        base_url="http://spare.example",
         is_online=True,
         context_window=2000,
     )
@@ -206,7 +206,7 @@ def test_context_overflow_returns_real_body_when_retries_exhausted(monkeypatch):
             upstream.status_code = 400
             upstream.reason = "Bad Request"
             upstream.content = b'{"error": {"message": "context window 1000 exceeded"}}'
-        else:  # would only happen if the fallback were wrongly contacted
+        else:  # would only happen if the spare model were wrongly contacted
             upstream.status_code = 400
             upstream.reason = "Bad Request"
             upstream.content = b'{"error": {"message": "context window 2000 exceeded"}}'
@@ -225,11 +225,11 @@ def test_context_overflow_returns_real_body_when_retries_exhausted(monkeypatch):
         HTTP_X_FORWARDED_FOR="1.2.3.4",
     )
 
-    # The original model's overflow error surfaces; the fallback is untouched.
+    # The original model's overflow error surfaces; the spare model is untouched.
     assert response.status_code == 400
     assert b"1000 exceeded" in response.content
     assert b"2000 exceeded" not in response.content
-    assert not any("flash.example" in u for u in contacted)
+    assert not any("spare.example" in u for u in contacted)
 
 
 def test_sync_500_error_returns_real_body_when_retries_exhausted(monkeypatch):

@@ -232,7 +232,7 @@ prefill 探针使用 `(prefill_connect_timeout_seconds, None)`——没有读超
 
 ### 4.8 Auto 路由（`route_algorithm/auto.py`，经 `Rewrite`）
 
-chat 请求的解析链依次为：多模态检测 → 强制会话（配置的会话总是拿到路由模型）→ 小请求路由 → auto 选择（健康目标 → 会话粘性模型 → 前缀缓存命中 → 由路由 LLM 得出复杂度；当所有匹配模型都不可用时做可用性探测/回退）。路由 LLM 经 `RoutingProbe` 端口调用：`Dispatch.ask()` 以 `DispatchPolicy.ROUTING_PROBE` 重入管线（`skip_rewrite=True` 使递归不可能），遵循 `ip_id = 0` / `user_agent = "llm-choosing"` 约定，受 `llm_choosing_timeout_seconds` 约束。每个决策写为 `router_result = "<入口模型>:<决策>"`；准入按第一个 `:` 之前的前缀给 in-flight 请求分桶。
+chat 请求的解析链依次为：多模态检测 → 强制会话（配置的会话总是拿到路由模型）→ 小请求路由 → auto 选择（健康目标 → 会话粘性模型 → 前缀缓存命中 → 由路由 LLM 得出复杂度，得不出分数或分数无唯一目标时回退为复杂度 1；当所有匹配模型都不可用时做可用性探测/回退）。路由 LLM 经 `RoutingProbe` 端口调用：`Dispatch.ask()` 以 `DispatchPolicy.ROUTING_PROBE` 重入管线（`skip_rewrite=True` 使递归不可能），遵循 `ip_id = 0` / `user_agent = "llm-choosing"` 约定，受 `llm_choosing_timeout_seconds` 约束。每个决策写为 `router_result = "<入口模型>:<决策>"`；准入按第一个 `:` 之前的前缀给 in-flight 请求分桶。
 
 ### 4.9 上下文溢出
 
@@ -442,7 +442,7 @@ ProxyService().ask(ctx, routing_model, payload, timeout=None) -> ProbeResponse  
 | `prefix_cache.*` | 前缀缓存 chooser 阈值与 Redis |
 | `pd.recompute_max`、`pd.prefill_connect_timeout_seconds` | PD recompute 预算与 prefill 连接超时 |
 | `vip.*`、`server.vip_port` | VIP 池行为 |
-| `router.forced_routing_sessions`、`router.auto_concurrent_limit`、`router.fallback_model` | auto 路由策略 |
+| `router.forced_routing_sessions`、`router.auto_concurrent_limit` | auto 路由策略 |
 | `admission.*`、`opencode.*` | 准入策略 |
 
 ---

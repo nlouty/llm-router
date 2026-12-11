@@ -24,7 +24,7 @@ Configure server rows with:
 | Field | Meaning |
 |-------|---------|
 | `model_id` | The model served by this upstream. |
-| `context_window` | Optional per-server context-window ceiling. Not used to pre-filter servers. When an upstream rejects a request with an overflow error that contains this value, the router retries on a larger-window server of the same model (or the fallback model). `NULL` means unlimited. |
+| `context_window` | Optional per-server context-window ceiling. Not used to pre-filter servers. When an upstream rejects a request with an overflow error that contains this value, the router retries on a larger-window server of the same model — never a different model. `NULL` means unlimited. |
 | `vip` | Routing-classifier calls and small-request routing use non-VIP servers. VIP-channel concrete model requests do not enter auto selection. |
 
 ## Configuration
@@ -33,14 +33,13 @@ Optional `router` configuration keys:
 
 ```yaml
 router:
-  fallback_model: DeepSeek-V4-Flash
   system_prompt_path: router/assets/router_system_prompt.md
   auto_concurrent_limit: 8
   availability_probe_enabled: true
   forced_routing_sessions: [dsh-pet, chrys-judge, chrys-pet]
 ```
 
-- `fallback_model` is used when the routing LLM cannot produce a unique complexity target.
+- There is no fallback model to configure: whenever the classifier yields no usable target (no score, overlapping ranges, a range gap) the request is routed as complexity 1 — see step 9.
 - `system_prompt_path` points to the classifier prompt. If it cannot be read, a built-in compact JSON classifier prompt is used.
 - `auto_concurrent_limit` is the admission-control limit base for requests whose input model is exactly `auto`.
 - `availability_probe_enabled` (default `true`) controls the in-band recovery probe for unavailable complexity targets (see step 9).
@@ -105,7 +104,7 @@ For each accepted proxy request, the router creates a `requests` row in `process
 
    `models.auto` is not required for target eligibility. A model can be an auto target with `auto = FALSE`.
 
-   If there are no text targets, `router_result` records `routing_failed:missing_target_model:no auto-routing target model for auto request`. No fallback model is applied at this step.
+   If there are no text targets, `router_result` records `routing_failed:missing_target_model:no auto-routing target model for auto request`. There is no fallback model: with no text target there is nothing an auto request can be routed to.
 
 6. Check session-sticky selection, then prefix-cache model hits.
 
@@ -121,7 +120,7 @@ For each accepted proxy request, the router creates a `requests` row in `process
 
    The routing model is the model with `is_routing_model = TRUE` whose PD-aware candidate pool is the least loaded. The pool is built like any request's: `list_pd_holders` returns only `role = 'mixed'` servers and prefiller servers whose cluster still has a routable decoder; decoders are never candidates. Within each model the pool's load is its minimum `servers.workload / weight`, with random tie breaking across models. The original request's context-window estimate is not applied to this classifier lookup because the classifier payload is bounded to a small prompt.
 
-   The choosing request is not sent to an upstream directly. It re-enters the router's own pipeline in-process (`ProxyService.forward_internal`), so it follows the exact same logic as a client request: the active chooser (cluster-aware for prefillers) picks the server, and a chosen prefiller is served through the two-phase prefill → decode PD path. Auto selection is skipped for the internal call, so a routing model with `auto = TRUE` cannot recurse into the choosing algorithm. The whole choosing request is capped at `proxy.llm_choosing_timeout_seconds` (default 10s): each attempt's socket timeouts are clamped to the remaining budget, so a hung routing server is disconnected at the deadline, the choosing record ends as a 504, and the original request falls back to the default model. Choosing-request failures are not counted toward the circuit breaker: a routing server busy prefilling large client requests answers slower than the 10s budget without being unhealthy, and counting those probe timeouts would open its circuit and drop it from every pool. A successful choosing request still records a success and closes an open circuit.
+   The choosing request is not sent to an upstream directly. It re-enters the router's own pipeline in-process (`ProxyService.forward_internal`), so it follows the exact same logic as a client request: the active chooser (cluster-aware for prefillers) picks the server, and a chosen prefiller is served through the two-phase prefill → decode PD path. Auto selection is skipped for the internal call, so a routing model with `auto = TRUE` cannot recurse into the choosing algorithm. The whole choosing request is capped at `proxy.llm_choosing_timeout_seconds` (default 10s): each attempt's socket timeouts are clamped to the remaining budget, so a hung routing server is disconnected at the deadline, the choosing record ends as a 504, and the original request is routed as the fallback complexity (1). Choosing-request failures are not counted toward the circuit breaker: a routing server busy prefilling large client requests answers slower than the 10s budget without being unhealthy, and counting those probe timeouts would open its circuit and drop it from every pool. A successful choosing request still records a success and closes an open circuit.
 
    The routing request is a non-streaming `/chat/completions` call with:
 
@@ -145,13 +144,17 @@ For each accepted proxy request, the router creates a `requests` row in `process
 
    The classified complexity is matched against ranges (inclusive) in this order:
 
-   - Exactly one healthy match: select that model and record `complexity:<score>` (this also resolves overlapping ranges: a dead overlap participant no longer forces the multiple-match fallback).
-   - Multiple healthy matches: use `router.fallback_model` and record `routing_failed:multiple_models_for_complexity:...`.
+   - Exactly one healthy match: select that model and record `complexity:<score>` (this also resolves overlapping ranges: a dead overlap participant no longer forces the fallback complexity).
+   - Multiple healthy matches (overlapping ranges, so the score has no unique target): route as the fallback complexity — the last rule — recording `complexity:1:fallback:routing_failed:multiple_models_for_complexity:...`.
    - No healthy match, but some unfiltered target covers the complexity (its pool is dead or probe-only):
      1. **Probe** (`router.availability_probe_enabled`, default on): the first (lowest-id) unavailable matched model whose pool still has probe capacity receives the request, recorded as `complexity:<score>:availability_probe`. This is the in-band recovery path: the existing circuit-breaker machinery paces it (cooldown expiry reopens the probe window, `half_open_probe_limit` caps concurrent probes, failure re-opens the circuit with doubled cooldown), so one request per window risks a client-visible error while a model is down.
      2. **Divert**: otherwise the healthy survivor serves the request — the single healthy target, or the least-loaded pool when several remain — recorded as `complexity:<score>:availability_fallback:targets unavailable (<names>)`.
-   - No target covers the complexity at all (a range gap, not an outage): use `router.fallback_model` and record `routing_failed:no_model_for_complexity:...`.
-   - Routing LLM unavailable, non-200, exception, or invalid output: use `router.fallback_model` and record a `routing_failed` or `routing_error` result — classifier failures keep the classic blind fallback and never trigger the availability ladder.
+   - No target covers the complexity at all (a range gap, not an outage): route as the fallback complexity, recording `complexity:1:fallback:routing_failed:no_model_for_complexity:...`.
+   - **Fallback complexity** — applied whenever there is no usable score or target: the routing LLM is missing or unavailable, answers non-200, raises, returns invalid output, or has no user query to classify; or the scored complexity hit one of the two ambiguous cases above. The request is routed as **complexity 1** (`AutoRouteAlgorithm.FALLBACK_COMPLEXITY`) instead of to a fallback model — there is none:
+     - a unique healthy match (the normal case) is selected, recorded as `complexity:1:fallback:<reason>` with the original `routing_failed` / `routing_error` / `no_user_query` / ambiguity reason as the detail;
+     - ranges overlapping complexity 1 as well are settled by lowest id, with the same result;
+     - covered only by unavailable targets: the probe and divert rules above apply for complexity 1 (`complexity:1:availability_probe`, `complexity:1:availability_fallback:...`);
+     - covered by no target at all (the configured scale does not start at 1): the simplest configured tier — lowest `complexity_min`, then lowest id — is selected.
 
 10. Rewrite the original request.
 
@@ -181,7 +184,7 @@ The router never switches to a different model on a context overflow (issue #224
 The original client request row records:
 
 - `model_id`: updated to the selected concrete model when one is chosen.
-- `router_result`: original model prefix plus the route decision, capped at 300 characters. This is persisted during processing (together with `model_id`) as soon as a model is resolved, not only at request finish. `AdmissionService.check_concurrency` reads the prefix (everything before the first `:`) to bucket in-flight requests by their entrance model, so the origin prefix must not be removed or reordered. Availability decisions keep this shape (`auto:complexity:7:availability_fallback:...`, `auto:complexity:7:availability_probe`); both count as session-sticky anchors, so a session diverted to a survivor model keeps it until that model stops serving — diverted traffic therefore does not revisit the recovered model on its own, and circuit recovery relies on the step-9 probes, non-auto traffic, and the health probing command. A forced-session rewrite (`<name>:forced_session_routing`, step 3) keeps the requested model as prefix and is never a sticky anchor.
+- `router_result`: original model prefix plus the route decision, capped at 300 characters. This is persisted during processing (together with `model_id`) as soon as a model is resolved, not only at request finish. `AdmissionService.check_concurrency` reads the prefix (everything before the first `:`) to bucket in-flight requests by their entrance model, so the origin prefix must not be removed or reordered. Availability decisions and the fallback-complexity decisions keep this shape (`auto:complexity:7:availability_fallback:...`, `auto:complexity:7:availability_probe`, `auto:complexity:1:fallback:routing_failed:...`); all count as session-sticky anchors, so a session diverted to a survivor model keeps it until that model stops serving — diverted traffic therefore does not revisit the recovered model on its own, and circuit recovery relies on the step-9 probes, non-auto traffic, and the health probing command. A forced-session rewrite (`<name>:forced_session_routing`, step 3) keeps the requested model as prefix and is never a sticky anchor.
 - `estimate_tokens`: fast heuristic estimate (`fast_estimate_tokens`) before model selection, replaced by a real tokenizer count after model selection when `tokenizer.enabled` is on.
 - `model_choosing_latency`: elapsed milliseconds from request receipt to the first upstream send, recorded for every dispatched request (not only auto ones); auto-selection and small-request-routing time is included in that window.
 - `prefix_cache` and `last_match`: server-selection prefix-cache data for the final upstream attempt.

@@ -29,6 +29,11 @@ class AutoRouteDecision:
 
 class AutoRouteAlgorithm:
     SMALL_REQUEST_ROUTING_TOKEN_LIMIT = 3000
+    # Complexity assumed whenever auto routing has no usable complexity
+    # target: the classifier produced no score, or the scored complexity has
+    # no unique target (overlapping ranges, a range gap). The request is then
+    # routed like a complexity-1 answer — there is no fallback model.
+    FALLBACK_COMPLEXITY = 1
     PREFIX_CACHE_AUTO_HIT_THRESHOLD = 0.7
     ROUTING_USER_PROMPT_CHAR_LIMIT = 500
     ROUTING_USER_PROMPT_COLLAPSE_MULTIPLIER = 3
@@ -478,20 +483,27 @@ class AutoRouteAlgorithm:
             model_names,
         )
         if complexity is None:
-            return self._get_default_model(), router_result
+            # The classifier produced no usable complexity (no routing model
+            # or probe, non-200, exception, invalid output, or no user query
+            # to classify).
+            return self._resolve_fallback_complexity(
+                active_models, target_models, router_result
+            )
 
         matched = self._models_for_complexity(active_models, complexity)
         if len(matched) == 1:
             return matched[0], router_result
         if len(matched) > 1:
-            return (
-                self._get_default_model(),
+            # Overlapping ranges: the score has no unique target.
+            return self._resolve_fallback_complexity(
+                active_models,
+                target_models,
                 self._multiple_models_for_complexity_result(complexity, matched),
             )
 
         if target_models is None:
-            return self._get_default_model(), self._no_model_for_complexity_result(
-                complexity
+            return self._resolve_fallback_complexity(
+                active_models, None, self._no_model_for_complexity_result(complexity)
             )
         return self._resolve_unavailable_complexity(
             complexity, active_models, target_models
@@ -513,9 +525,11 @@ class AutoRouteAlgorithm:
         matched_targets = self._models_for_complexity(target_models, complexity)
         if not matched_targets:
             # No target range covers this complexity at all: a configuration
-            # gap, not an outage — keep the classic fallback-model result.
-            return self._get_default_model(), self._no_model_for_complexity_result(
-                complexity
+            # gap, not an outage — route as the fallback complexity.
+            return self._resolve_fallback_complexity(
+                healthy_models,
+                target_models,
+                self._no_model_for_complexity_result(complexity),
             )
 
         # Every model covering this complexity is unavailable. Its half-open
@@ -538,6 +552,46 @@ class AutoRouteAlgorithm:
         )
         return survivor, self._availability_fallback_result(
             complexity, matched_targets
+        )
+
+    def _resolve_fallback_complexity(
+        self,
+        healthy_models: list[Any],
+        target_models: list[Any] | None,
+        reason_result: str | None,
+    ) -> tuple[Any, str | None]:
+        """Route a request without a usable complexity target as ``FALLBACK_COMPLEXITY``.
+
+        Reached when the classifier produced no score, or when the scored
+        complexity has no unique target (overlapping ranges, a range gap).
+        ``reason_result`` says which and is kept as the detail of the
+        recorded decision. There is no fallback model: the request goes to
+        whatever target serves the fallback complexity, through the same
+        availability rules as a real score.
+        """
+        complexity = self.FALLBACK_COMPLEXITY
+        router_result = self._fallback_complexity_result(complexity, reason_result)
+        matched = self._models_for_complexity(healthy_models, complexity)
+        if matched:
+            # Normally exactly one target covers the fallback complexity.
+            # Ranges overlapping it as well are settled by lowest id rather
+            # than reported as another ambiguity.
+            return matched[0], router_result
+        if target_models and self._models_for_complexity(target_models, complexity):
+            # Covered only by unavailable targets: the regular availability
+            # ladder (half-open probe, then divert to a survivor) applies.
+            return self._resolve_unavailable_complexity(
+                complexity, healthy_models, target_models
+            )
+        # Nothing covers the fallback complexity (the configured scale does
+        # not start at 1): the simplest configured tier is the nearest target.
+        return (
+            min(
+                healthy_models,
+                key=lambda model: (model.complexity_min, model.id),
+                default=None,
+            ),
+            router_result,
         )
 
     def _query_routing_complexity(
@@ -688,6 +742,14 @@ class AutoRouteAlgorithm:
             "no_model_for_complexity",
             f"complexity {complexity} has no matching auto-routing target model",
         )
+
+    @staticmethod
+    def _fallback_complexity_result(complexity: int, reason_result: str | None) -> str:
+        # Same shape as the availability decisions (complexity:<score>:<kind>:
+        # <detail>), with the reason there is no usable target as the detail.
+        # Like them it is a session-sticky anchor.
+        detail = AutoRouteAlgorithm._compact_router_message(reason_result) or "routing_failed"
+        return f"complexity:{complexity}:fallback:{detail}"[:300]
 
     @staticmethod
     def _availability_probe_result(complexity: int) -> str:
@@ -913,13 +975,6 @@ class AutoRouteAlgorithm:
             + f" ... collapsed {omitted} chars ... "
             + content[-limit:]
         )
-
-    def _get_default_model(self) -> Any:
-        return ModelRepository.get_by_name(self.fallback_model_name())
-
-    @staticmethod
-    def fallback_model_name() -> str:
-        return APP_CONFIG.get("router", {}).get("fallback_model", "DeepSeek-V4-Flash")
 
     @staticmethod
     def check_context_overflow(status_code: int, context_window: int | None, fail_reason: str) -> bool:

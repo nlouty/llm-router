@@ -164,8 +164,7 @@ def test_llm_choosing_clamps_pd_prefill_and_decode_timeouts_to_budget(monkeypatc
 
 
 def test_llm_choosing_deadline_exhaustion_skips_upstream_and_falls_back(monkeypatch):
-    fallback_model = Model.objects.create(model_name="DeepSeek-V4-Flash")
-    target_model, routing_model = _routing_models()
+    target_model, routing_model = _routing_models()  # target-model covers complexity 1
     Server.objects.create(
         model_id=routing_model.id, base_url="http://m.example", is_online=True
     )
@@ -183,8 +182,9 @@ def test_llm_choosing_deadline_exhaustion_skips_upstream_and_falls_back(monkeypa
     body = b'{"model":"auto","messages":[{"role":"user","content":"hello"}]}'
     model, router_result = _query_routing(service, body, [target_model])
 
-    assert model == fallback_model
-    assert "routing_failed" in router_result
+    # No complexity at the deadline: routed as the fallback complexity (1).
+    assert model == target_model
+    assert router_result.startswith("complexity:1:fallback:routing_failed")
     record = RequestRecord.objects.get(ip_id=LLM_CHOOSING_IP_ID)
     assert record.task_status == "failed"
 
@@ -199,7 +199,6 @@ def test_llm_choosing_timeouts_do_not_accumulate_circuit_failures(monkeypatch):
     from every pool (the exact scenario in test_circuit_breaker_timeout.py,
     where the same timeout on a client request must open the circuit).
     """
-    fallback_model = Model.objects.create(model_name="DeepSeek-V4-Flash")
     target_model, routing_model = _routing_models()
     server = Server.objects.create(
         model_id=routing_model.id, base_url="http://busy-prefill.example", is_online=True
@@ -218,8 +217,9 @@ def test_llm_choosing_timeouts_do_not_accumulate_circuit_failures(monkeypatch):
     body = b'{"model":"auto","messages":[{"role":"user","content":"hello"}]}'
     for _ in range(3):  # three failed probes: at or above failure_threshold
         model, router_result = _query_routing(service, body, [target_model])
-        assert model == fallback_model
-        assert "routing_failed" in router_result
+        # Routed as the fallback complexity (1), not the hardcoded fallback.
+        assert model == target_model
+        assert router_result.startswith("complexity:1:fallback:routing_failed")
 
     server.refresh_from_db()
     assert server.consecutive_failures == 0

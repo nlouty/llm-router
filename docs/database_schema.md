@@ -172,7 +172,7 @@ ALTER TABLE models ADD COLUMN model_path VARCHAR(500) NULL;
 
 `auto` controls auto-routing entry, not target eligibility. Exact `model: auto` requests enter auto routing case-insensitively. On the normal port, requests for a concrete model with `auto = TRUE` also enter auto routing. On the VIP port, concrete model requests keep the requested model.
 
-`complexity_min` and `complexity_max` are text auto-routing target bounds. Both must be non-NULL, between 1 and 10, and `complexity_min <= complexity_max`. A returned complexity score must match exactly one target model; otherwise the router uses `router.fallback_model` where applicable and records the reason in `requests.router_result`.
+`complexity_min` and `complexity_max` are text auto-routing target bounds. Both must be non-NULL, between 1 and 10, and `complexity_min <= complexity_max`. A returned complexity score must match exactly one target model. When it does not (overlapping ranges, a range gap), or when the routing LLM yields no score at all, the request is routed as complexity 1 — so the range covering 1 is what every fallback relies on — and the reason is recorded in `requests.router_result`.
 
 `multimodal` marks the model as eligible for auto-routed requests that contain `image_url` chat parts.
 

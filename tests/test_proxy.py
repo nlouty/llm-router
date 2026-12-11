@@ -384,9 +384,11 @@ def test_auto_route_choosing_skips_decoder_only_routing_model():
     assert picked == healthy
 
 
-def test_auto_route_choosing_exception_falls_back_to_default_model():
-    fallback_model = Model.objects.create(model_name="DeepSeek-V4-Flash")
-    target_model = Model.objects.create(model_name="target-model", auto=True, complexity_min=1, complexity_max=10)
+def test_auto_route_choosing_exception_falls_back_to_complexity_one():
+    # No usable complexity from the routing LLM: the request is routed like a
+    # complexity-1 answer, never to a hardcoded fallback model.
+    simple_model = Model.objects.create(model_name="simple-model", auto=True, complexity_min=1, complexity_max=3)
+    hard_model = Model.objects.create(model_name="hard-model", auto=True, complexity_min=4, complexity_max=10)
     routing_model = Model.objects.create(model_name="router-model", is_routing_model=True)
     Server.objects.create(model_id=routing_model.id, base_url="http://router.example", is_online=True)
 
@@ -405,16 +407,17 @@ def test_auto_route_choosing_exception_falls_back_to_default_model():
         body=b'{"model":"auto","messages":[{"role":"user","content":"hello"}]}',
     )
 
+    targets = [simple_model, hard_model]
     model, router_result = service._query_routing_llm(
         context.body,
         MagicMock(id=123),
         context,
-        [target_model],
-        [target_model.model_name],
+        targets,
+        [target.model_name for target in targets],
     )
 
-    assert model == fallback_model
-    assert router_result == "routing_error:exception:routing down"
+    assert model == simple_model
+    assert router_result == "complexity:1:fallback:routing_error:exception:routing down"
     # The internal pipeline never ran, so no llm-choosing record was created.
     assert not RequestRecord.objects.filter(ip_id=LLM_CHOOSING_IP_ID).exists()
 
@@ -1303,10 +1306,11 @@ def test_model_auto_flag_keeps_original_model_on_vip_channel(monkeypatch):
     assert not RequestRecord.objects.filter(ip_id=LLM_CHOOSING_IP_ID).exists()
 
 
-def test_auto_route_multiple_matching_complexity_ranges_use_fallback(monkeypatch):
+def test_auto_route_multiple_matching_complexity_ranges_fall_back_to_complexity_one(monkeypatch):
+    # Both healthy ranges cover 7: the score has no unique target, so the
+    # request is routed as the fallback complexity (only broad covers 1).
     broad_model = Model.objects.create(model_name="broad-model", auto=True, complexity_min=1, complexity_max=10)
     narrow_model = Model.objects.create(model_name="narrow-model", auto=True, complexity_min=7, complexity_max=8)
-    fallback_model = Model.objects.create(model_name="DeepSeek-V4-Flash")
     routing_model = Model.objects.create(model_name="router-model", is_routing_model=True)
     Server.objects.create(model_id=routing_model.id, base_url="http://router.example", is_online=True)
 
@@ -1334,16 +1338,17 @@ def test_auto_route_multiple_matching_complexity_ranges_use_fallback(monkeypatch
         [broad_model.model_name, narrow_model.model_name],
     )
 
-    assert model == fallback_model
+    assert model == broad_model
     assert router_result == (
-        "routing_failed:multiple_models_for_complexity:"
+        "complexity:1:fallback:routing_failed:multiple_models_for_complexity:"
         "complexity 7 matched multiple auto-routing target models: broad-model,narrow-model"
     )
 
 
-def test_auto_route_without_matching_complexity_uses_fallback(monkeypatch):
+def test_auto_route_without_matching_complexity_falls_back_to_complexity_one(monkeypatch):
+    # 8 is covered by no range (1-3 only): the request is routed as the
+    # fallback complexity, i.e. to the model whose range starts at 1.
     target_model = Model.objects.create(model_name="target-model", auto=True, complexity_min=1, complexity_max=3)
-    fallback_model = Model.objects.create(model_name="DeepSeek-V4-Flash")
     routing_model = Model.objects.create(model_name="router-model", is_routing_model=True)
     Server.objects.create(model_id=routing_model.id, base_url="http://router.example", is_online=True)
 
@@ -1371,15 +1376,15 @@ def test_auto_route_without_matching_complexity_uses_fallback(monkeypatch):
         [target_model.model_name],
     )
 
-    assert model == fallback_model
+    assert model == target_model
     assert router_result == (
-        "routing_failed:no_model_for_complexity:complexity 8 has no matching auto-routing target model"
+        "complexity:1:fallback:routing_failed:no_model_for_complexity:"
+        "complexity 8 has no matching auto-routing target model"
     )
 
 
-def test_auto_route_invalid_complexity_uses_fallback(monkeypatch):
+def test_auto_route_invalid_complexity_falls_back_to_complexity_one():
     target_model = Model.objects.create(model_name="target-model", auto=True, complexity_min=1, complexity_max=10)
-    fallback_model = Model.objects.create(model_name="DeepSeek-V4-Flash")
     routing_model = Model.objects.create(model_name="router-model", is_routing_model=True)
     Server.objects.create(model_id=routing_model.id, base_url="http://router.example", is_online=True)
 
@@ -1407,9 +1412,10 @@ def test_auto_route_invalid_complexity_uses_fallback(monkeypatch):
         [target_model.model_name],
     )
 
-    assert model == fallback_model
+    assert model == target_model
     assert router_result == (
-        "routing_failed:invalid_routing_result:router returned no valid complexity: target-model"
+        "complexity:1:fallback:routing_failed:invalid_routing_result:"
+        "router returned no valid complexity: target-model"
     )
 
 
@@ -1499,14 +1505,17 @@ def test_small_counted_request_uses_routing_model_before_complexity(monkeypatch)
     assert record.router_result == "user-model:small_request_routing"
 
 
-def test_auto_route_without_routing_model_uses_fallback_and_records_router_result(monkeypatch):
-    fallback_model = Model.objects.create(model_name="DeepSeek-V4-Flash", auto=True, complexity_min=1, complexity_max=10)
-    Server.objects.create(model_id=fallback_model.id, base_url="http://deepseek.example", is_online=True)
+def test_auto_route_without_routing_model_falls_back_to_complexity_one_and_records_router_result(monkeypatch):
+    # No routing model at all: the request is routed like a complexity-1
+    # answer; a higher-tier target is never chosen.
+    simple_model = Model.objects.create(model_name="simple-model", auto=True, complexity_min=1, complexity_max=3)
+    Model.objects.create(model_name="hard-model", auto=True, complexity_min=4, complexity_max=10)
+    Server.objects.create(model_id=simple_model.id, base_url="http://simple.example", is_online=True)
 
     def fake_request(self_inner, method, url, **kwargs):
-        assert url == "http://deepseek.example/chat/completions"
+        assert url == "http://simple.example/chat/completions"
         data = json.loads(kwargs["data"].decode("utf-8"))
-        assert data["model"] == "DeepSeek-V4-Flash"
+        assert data["model"] == "simple-model"
         upstream = MagicMock()
         upstream.status_code = 200
         upstream.reason = "OK"
@@ -1530,10 +1539,10 @@ def test_auto_route_without_routing_model_uses_fallback_and_records_router_resul
 
     assert response.status_code == 200
     record = _external_request_record()
-    assert record.model_id == fallback_model.id
+    assert record.model_id == simple_model.id
     assert record.task_status == "success"
     assert record.router_result == (
-        "auto:routing_failed:missing_routing_model:no routing model configured"
+        "auto:complexity:1:fallback:routing_failed:missing_routing_model:no routing model configured"
     )
 
 
@@ -1843,15 +1852,18 @@ def test_small_counted_request_routes_directly_to_routing_server(monkeypatch):
     assert record.router_result == "user-model:small_request_routing"
 
 
-def test_auto_route_without_routing_server_uses_fallback_and_records_router_result(monkeypatch):
-    fallback_model = Model.objects.create(model_name="DeepSeek-V4-Flash", auto=True, complexity_min=1, complexity_max=10)
+def test_auto_route_without_routing_server_falls_back_to_complexity_one_and_records_router_result(monkeypatch):
+    # A routing model exists but has no routable server, so no complexity is
+    # produced: the request is routed like a complexity-1 answer.
+    simple_model = Model.objects.create(model_name="simple-model", auto=True, complexity_min=1, complexity_max=3)
+    Model.objects.create(model_name="hard-model", auto=True, complexity_min=4, complexity_max=10)
     Model.objects.create(model_name="router-model", is_routing_model=True)
-    Server.objects.create(model_id=fallback_model.id, base_url="http://deepseek.example", is_online=True)
+    Server.objects.create(model_id=simple_model.id, base_url="http://simple.example", is_online=True)
 
     def fake_request(self_inner, method, url, **kwargs):
-        assert url == "http://deepseek.example/chat/completions"
+        assert url == "http://simple.example/chat/completions"
         data = json.loads(kwargs["data"].decode("utf-8"))
-        assert data["model"] == "DeepSeek-V4-Flash"
+        assert data["model"] == "simple-model"
         upstream = MagicMock()
         upstream.status_code = 200
         upstream.reason = "OK"
@@ -1875,10 +1887,10 @@ def test_auto_route_without_routing_server_uses_fallback_and_records_router_resu
 
     assert response.status_code == 200
     record = _external_request_record()
-    assert record.model_id == fallback_model.id
+    assert record.model_id == simple_model.id
     assert record.task_status == "success"
     assert record.router_result == (
-        "auto:routing_failed:missing_routing_server:no available routing server"
+        "auto:complexity:1:fallback:routing_failed:missing_routing_server:no available routing server"
     )
 
 
