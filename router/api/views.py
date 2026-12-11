@@ -25,7 +25,6 @@ from router.api.stats import (
     format_bucket,
     latency_boxplot,
     latency_percentile_map,
-    parse_beijing_datetime,
     parse_time_range,
 )
 from router.models import Model, Server, ServerOperation
@@ -661,14 +660,16 @@ def model_ip_count_by_period(request):
 def user_agent_stats(request):
     """统计每个 user_agent 类型的成功请求次数。
 
-    查询参数（均可选）：
-    - start_time / end_time: 北京时间（YYYY-MM-DD HH:mm:ss），过滤 send_time
-    - employee: 员工工号，按该员工的使用足迹过滤（apikey 行 + 绑定 IP）
+    查询参数：
+    - start_time / end_time: 北京时间（YYYY-MM-DD HH:mm:ss），过滤 send_time，必填。
+      与其他统计接口一致；无时间范围时 GROUP BY user_agent 会顺序扫描整张
+      requests 表（没有可用索引），所以这里不接受无界查询。
+    - employee: 可选，员工工号，按该员工的使用足迹过滤（apikey 行 + 绑定 IP）
 
     返回：
     - stats: {user_agent: count}，按次数降序；不含内部路由行（ip_id=0）
     """
-    parsed = _optional_time_range_or_error(request)
+    parsed = _time_range_or_error(request)
     if isinstance(parsed, JsonResponse):
         return parsed
     start, end = parsed
@@ -681,8 +682,8 @@ def user_agent_stats(request):
     return JsonResponse(
         {
             "code": 200,
-            "start_time": start.astimezone(BEIJING_TZ).strftime(TIME_FORMAT) if start else None,
-            "end_time": end.astimezone(BEIJING_TZ).strftime(TIME_FORMAT) if end else None,
+            "start_time": start.astimezone(BEIJING_TZ).strftime(TIME_FORMAT),
+            "end_time": end.astimezone(BEIJING_TZ).strftime(TIME_FORMAT),
             "employee": employee,
             "stats": counts,
         }
@@ -798,19 +799,6 @@ def _time_range_or_error(request):
         return parse_time_range(request.GET)
     except APIValidationError as exc:
         return _bad_request(str(exc))
-
-
-def _optional_time_range_or_error(request):
-    start_raw = request.GET.get("start_time")
-    end_raw = request.GET.get("end_time")
-    try:
-        start = parse_beijing_datetime(start_raw, "start_time") if start_raw else None
-        end = parse_beijing_datetime(end_raw, "end_time") if end_raw else None
-    except APIValidationError as exc:
-        return _bad_request(str(exc))
-    if start is not None and end is not None and start > end:
-        return _bad_request("start_time must be earlier than or equal to end_time")
-    return start, end
 
 
 def _model_or_error(model_name: str | None):
