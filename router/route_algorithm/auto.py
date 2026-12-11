@@ -19,6 +19,7 @@ from router.route_algorithm.least_connection import (
     effective_weight,
 )
 from router.route_algorithm.probe import ProbeResponse, RoutingProbe
+from router.utils.session import is_forced_routing_session as _is_forced_routing_session
 
 
 @dataclass
@@ -214,7 +215,9 @@ class AutoRouteAlgorithm:
         # when it names a concrete model. Those agents only issue trivial
         # requests, so the model their client was configured with is
         # overridden. Unlike small-request routing this is neither auto- nor
-        # size-gated. It still runs after multimodal detection, and an
+        # size-gated. The trivial chrys roles (issue #376) take the same
+        # path: they are stored as "{role}/{id}" and matched by a "role/*"
+        # entry. It still runs after multimodal detection, and an
         # image-bearing request is never forced onto the text-only routing
         # model (same rationale as issue #324). VIP-port requests keep their
         # model, like every other auto-routing rewrite. With no routing model
@@ -258,14 +261,12 @@ class AutoRouteAlgorithm:
 
     @staticmethod
     def is_forced_routing_session(session: str | None) -> bool:
-        """True when ``session`` — the raw session-header value returned by
-        ``extract_session_id`` — is listed in ``router.forced_routing_sessions``
-        (issue #357). Exact match after stripping, like the session-sticky
-        lookup; an unset or non-string session never matches."""
-        if not isinstance(session, str) or not session.strip():
-            return False
-        configured = APP_CONFIG.get("router", {}).get("forced_routing_sessions") or []
-        return session.strip() in {str(name).strip() for name in configured}
+        """True when ``session`` — the value returned by ``extract_session_id``
+        — is a forced session (issue #357). The rule lives next to the session
+        format in ``router.utils.session``: an exact entry, or a ``role/*``
+        entry covering the ``{role}/{id}`` sessions of the trivial chrys
+        purposes (issue #376). An unset or non-string session never matches."""
+        return _is_forced_routing_session(session)
 
     def _apply_resolved_model(
         self,
