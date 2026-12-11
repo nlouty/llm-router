@@ -4,7 +4,6 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from django.http import HttpResponse
 from django.test import Client
 from django.utils import timezone
 
@@ -12,8 +11,10 @@ from router.config import APP_CONFIG
 from router.models import Ips, Model, RequestRecord, Server
 from router.route_algorithm.auto import AutoRouteAlgorithm
 from router.route_algorithm.base import ServerSelectionContext
+from router.route_algorithm.probe import ProbeResponse
 from router.repositories.requests import LLM_CHOOSING_IP_ID
 from router.admission.checks import AdmissionResult
+from router.forwarding.domain.outcomes import extract_fail_reason
 from router.forwarding.facade import ProxyService
 from router.utils import token_count
 
@@ -53,7 +54,7 @@ def test_v1_models_routes_to_random_online_server_without_model_id(monkeypatch):
 
     monkeypatch.setattr("router.forwarding.dispatch.random.choice", choose)
 
-    candidates = service._candidates_for_request("models", None)
+    candidates = service.dispatch.candidates_for_request("models", None)
 
     assert candidates == [shared_server]
     assert choices == [[model_server, shared_server]]
@@ -103,7 +104,7 @@ def test_non_models_request_without_model_id_uses_null_model_servers():
     Server.objects.create(model_id=1, base_url="http://model.example", is_online=True)
     shared_server = Server.objects.create(model_id=None, base_url="http://shared.example", is_online=True)
 
-    candidates = ProxyService()._candidates_for_request("chat/completions", None)
+    candidates = ProxyService().dispatch.candidates_for_request("chat/completions", None)
 
     assert candidates == [shared_server]
 
@@ -130,16 +131,15 @@ class _FailingPrefixCacheChooser(_RoutingChooser):
         raise AssertionError("prefix-cache ratios should not be checked")
 
 
-class _StubProxy:
-    """Adapts the legacy fake_post(url, json, headers, timeout) contract to the
-    in-process forward_internal entry the choosing path now uses."""
+class _StubProbe:
+    """``RoutingProbe`` test double: adapts the fake_post(url, json, headers,
+    timeout) contract to the probe port's ``ask(ctx, routing_model, payload)``."""
 
     def __init__(self, post_fn):
         self._post = post_fn
 
-    def forward_internal(self, body, model, path="chat/completions"):
-        payload = json.loads(body)
-        response = self._post(f"stub://{model.model_name}/{path}", payload, {}, None)
+    def ask(self, ctx, routing_model, payload, *, timeout=None):
+        response = self._post(f"stub://{routing_model.model_name}/chat/completions", payload, {}, timeout)
         content = response.content
         if not isinstance(content, (bytes, bytearray)):
             try:
@@ -154,7 +154,12 @@ class _StubProxy:
             status = int(response.status_code)
         except (TypeError, ValueError):
             status = 200
-        return HttpResponse(content, status=status)
+        ok = status == 200
+        reason = getattr(response, "reason", "") or ""
+        return ProbeResponse(
+            ok=ok, content=bytes(content), status_code=status, reason=reason,
+            fail_reason=None if ok else extract_fail_reason(bytes(content), reason),
+        )
 
 
 def _external_request_record():
@@ -182,7 +187,7 @@ def test_auto_route_request_disables_thinking():
         response.json.return_value = {"choices": [{"message": {"content": '{"complexity":5}'}}]}
         return response
 
-    service = AutoRouteAlgorithm(_RoutingChooser(), proxy=_StubProxy(fake_post))
+    service = AutoRouteAlgorithm(_RoutingChooser(), probe=_StubProbe(fake_post))
     context = ServerSelectionContext(
         request_id=123,
         ip_id=None,
@@ -388,7 +393,7 @@ def test_auto_route_choosing_exception_falls_back_to_default_model():
     def boom(url, json, headers, timeout):
         raise RuntimeError("routing down")
 
-    service = AutoRouteAlgorithm(_RoutingChooser(), proxy=_StubProxy(boom))
+    service = AutoRouteAlgorithm(_RoutingChooser(), probe=_StubProbe(boom))
     context = ServerSelectionContext(
         request_id=123,
         ip_id=None,
@@ -454,7 +459,7 @@ def test_auto_route_payload_only_forwards_user_role_messages():
         body=body,
     )
 
-    model, router_result = AutoRouteAlgorithm(_RoutingChooser(), proxy=_StubProxy(fake_post))._query_routing_llm(
+    model, router_result = AutoRouteAlgorithm(_RoutingChooser(), probe=_StubProbe(fake_post))._query_routing_llm(
         body,
         MagicMock(id=123),
         context,
@@ -504,7 +509,7 @@ def test_auto_route_payload_forwards_medium_user_messages_in_full():
         "messages": [{"role": "user", "content": medium_content}],
     }).encode("utf-8")
 
-    model, router_result = AutoRouteAlgorithm(_RoutingChooser(), proxy=_StubProxy(fake_post))._query_routing_llm(
+    model, router_result = AutoRouteAlgorithm(_RoutingChooser(), probe=_StubProbe(fake_post))._query_routing_llm(
         body,
         MagicMock(id=123),
         MagicMock(),
@@ -542,7 +547,7 @@ def test_auto_route_payload_collapses_very_long_user_messages():
         "messages": [{"role": "user", "content": long_content}],
     }).encode("utf-8")
 
-    model, router_result = AutoRouteAlgorithm(_RoutingChooser(), proxy=_StubProxy(fake_post))._query_routing_llm(
+    model, router_result = AutoRouteAlgorithm(_RoutingChooser(), probe=_StubProbe(fake_post))._query_routing_llm(
         body,
         MagicMock(id=123),
         MagicMock(),
@@ -595,7 +600,7 @@ def test_auto_route_complexity_can_select_auto_false_target():
         response.json.return_value = {"choices": [{"message": {"content": '{"complexity":1}'}}]}
         return response
 
-    model, router_result = AutoRouteAlgorithm(_RoutingChooser(), proxy=_StubProxy(fake_post))._get_auto_route_model(
+    model, router_result = AutoRouteAlgorithm(_RoutingChooser(), probe=_StubProbe(fake_post))._get_auto_route_model(
         b'{"model":"auto","messages":[{"role":"user","content":"simple"}]}',
         MagicMock(id=123),
         MagicMock(),
@@ -624,7 +629,7 @@ def test_text_only_content_parts_do_not_use_multimodal_bypass():
         response.json.return_value = {"choices": [{"message": {"content": '{"complexity":5}'}}]}
         return response
 
-    model, router_result = AutoRouteAlgorithm(_RoutingChooser(), proxy=_StubProxy(fake_post))._get_auto_route_model(
+    model, router_result = AutoRouteAlgorithm(_RoutingChooser(), probe=_StubProbe(fake_post))._get_auto_route_model(
         body,
         MagicMock(id=123),
         MagicMock(),
@@ -684,7 +689,7 @@ def test_chat_image_content_parts_use_multimodal_bypass():
         ],
     }).encode("utf-8")
 
-    decision = AutoRouteAlgorithm(_RoutingChooser(), proxy=_StubProxy(fail_if_called)).resolve(
+    decision = AutoRouteAlgorithm(_RoutingChooser(), probe=_StubProbe(fail_if_called)).resolve(
         _parsed_auto_request(body),
         MagicMock(id=123),
         _auto_selection_context(body),
@@ -719,7 +724,7 @@ def test_separate_image_message_uses_multimodal_bypass():
         ],
     }).encode("utf-8")
 
-    decision = AutoRouteAlgorithm(_RoutingChooser(), proxy=_StubProxy(fail_if_called)).resolve(
+    decision = AutoRouteAlgorithm(_RoutingChooser(), probe=_StubProbe(fail_if_called)).resolve(
         _parsed_auto_request(body),
         MagicMock(id=123),
         _auto_selection_context(body),
@@ -779,7 +784,7 @@ def test_auto_route_prefix_cache_uses_only_auto_selectable_models():
     def fail_if_called(*args, **kwargs):
         raise AssertionError("routing request should not be sent on prefix-cache hit")
 
-    service = AutoRouteAlgorithm(_PrefixCacheChooser({"router-model": 0.99, "target-model": 0.95}), proxy=_StubProxy(fail_if_called))
+    service = AutoRouteAlgorithm(_PrefixCacheChooser({"router-model": 0.99, "target-model": 0.95}), probe=_StubProbe(fail_if_called))
     model, router_result = service._get_auto_route_model(
         b'{"model":"auto","messages":[{"role":"user","content":"earlier"},{"role":"user","content":"hello"}]}',
         MagicMock(id=123),
@@ -805,7 +810,7 @@ def test_auto_route_prefix_cache_can_select_auto_false_target():
     def fail_if_called(*args, **kwargs):
         raise AssertionError("routing request should not be sent on prefix-cache hit")
 
-    service = AutoRouteAlgorithm(_PrefixCacheChooser({"low-model": 0.95, "high-model": 0.5}), proxy=_StubProxy(fail_if_called))
+    service = AutoRouteAlgorithm(_PrefixCacheChooser({"low-model": 0.95, "high-model": 0.5}), probe=_StubProbe(fail_if_called))
     model, router_result = service._get_auto_route_model(
         b'{"model":"auto","messages":[{"role":"user","content":"earlier"},{"role":"user","content":"hello"}]}',
         MagicMock(id=123),
@@ -839,7 +844,7 @@ def test_auto_route_prefix_cache_multiple_hits_uses_routing_llm():
         response.json.return_value = {"choices": [{"message": {"content": '{"complexity":1}'}}]}
         return response
 
-    service = AutoRouteAlgorithm(_PrefixCacheChooser({"low-model": 0.95, "high-model": 0.9}), proxy=_StubProxy(fake_post))
+    service = AutoRouteAlgorithm(_PrefixCacheChooser({"low-model": 0.95, "high-model": 0.9}), probe=_StubProbe(fake_post))
     model, router_result = service._get_auto_route_model(
         b'{"model":"auto","messages":[{"role":"user","content":"earlier"},{"role":"user","content":"hello"}]}',
         MagicMock(id=123),
@@ -862,7 +867,7 @@ def test_auto_route_single_user_prompt_skips_prefix_cache_and_uses_routing_llm(m
         response.json.return_value = {"choices": [{"message": {"content": '{"complexity":5}'}}]}
         return response
 
-    model, router_result = AutoRouteAlgorithm(_FailingPrefixCacheChooser(), proxy=_StubProxy(fake_post))._get_auto_route_model(
+    model, router_result = AutoRouteAlgorithm(_FailingPrefixCacheChooser(), probe=_StubProbe(fake_post))._get_auto_route_model(
         b'{"model":"auto","messages":[{"role":"user","content":"hello"}]}',
         MagicMock(id=123),
         # No session id: this test isolates the single-user-prompt skip, which
@@ -900,7 +905,7 @@ def test_auto_route_session_sticky_miss_skips_prefix_cache_and_uses_routing_llm(
         response.json.return_value = {"choices": [{"message": {"content": '{"complexity":1}'}}]}
         return response
 
-    model, router_result = AutoRouteAlgorithm(_FailingPrefixCacheChooser(), proxy=_StubProxy(fake_post))._get_auto_route_model(
+    model, router_result = AutoRouteAlgorithm(_FailingPrefixCacheChooser(), probe=_StubProbe(fake_post))._get_auto_route_model(
         b'{"model":"auto","messages":[{"role":"user","content":"earlier"},{"role":"user","content":"hello"}]}',
         MagicMock(id=123),
         MagicMock(session="sess-1"),
@@ -1321,7 +1326,7 @@ def test_auto_route_multiple_matching_complexity_ranges_use_fallback(monkeypatch
         is_stream=False,
         body=b'{"model":"auto","messages":[{"role":"user","content":"hard task"}]}',
     )
-    model, router_result = AutoRouteAlgorithm(_RoutingChooser(), proxy=_StubProxy(fake_post))._query_routing_llm(
+    model, router_result = AutoRouteAlgorithm(_RoutingChooser(), probe=_StubProbe(fake_post))._query_routing_llm(
         context.body,
         MagicMock(id=123),
         context,
@@ -1358,7 +1363,7 @@ def test_auto_route_without_matching_complexity_uses_fallback(monkeypatch):
         is_stream=False,
         body=b'{"model":"auto","messages":[{"role":"user","content":"hard task"}]}',
     )
-    model, router_result = AutoRouteAlgorithm(_RoutingChooser(), proxy=_StubProxy(fake_post))._query_routing_llm(
+    model, router_result = AutoRouteAlgorithm(_RoutingChooser(), probe=_StubProbe(fake_post))._query_routing_llm(
         context.body,
         MagicMock(id=123),
         context,
@@ -1394,7 +1399,7 @@ def test_auto_route_invalid_complexity_uses_fallback(monkeypatch):
         is_stream=False,
         body=b'{"model":"auto","messages":[{"role":"user","content":"hello"}]}',
     )
-    model, router_result = AutoRouteAlgorithm(_RoutingChooser(), proxy=_StubProxy(fake_post))._query_routing_llm(
+    model, router_result = AutoRouteAlgorithm(_RoutingChooser(), probe=_StubProbe(fake_post))._query_routing_llm(
         context.body,
         MagicMock(id=123),
         context,
@@ -1439,7 +1444,7 @@ def test_routing_payload_requests_structured_output(monkeypatch):
         is_stream=False,
         body=b'{"model":"auto","messages":[{"role":"user","content":"hello"}]}',
     )
-    AutoRouteAlgorithm(_RoutingChooser(), proxy=_StubProxy(fake_post))._query_routing_llm(
+    AutoRouteAlgorithm(_RoutingChooser(), probe=_StubProbe(fake_post))._query_routing_llm(
         context.body,
         MagicMock(id=123),
         context,

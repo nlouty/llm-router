@@ -13,7 +13,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from django.http import HttpRequest
 
@@ -21,15 +21,18 @@ from router.config import APP_CONFIG
 from router.forwarding.transport import http
 from router.forwarding.domain.body import load_json_object
 from router.forwarding.contracts import Outcome, RetryPolicy, SuccessPolicy, TargetKind
-from router.forwarding.ledger import ProviderBreaker, RequestLedger, ServerLedger
+from router.forwarding.ledger import ProviderBreaker, RequestLedger, RequestServerLedger, ServerLedger
 from router.forwarding.transport.relay import DisconnectScope
 from router.models import Ips, Model, RequestRecord
 from router.route_algorithm.base import ServerSelectionContext
-from router.admission.identity import RequestIdentity
-from router.admission.parser import ParsedRequest
-from router.observability.context import get_llm_choosing_deadline
 from router.utils.headers import filter_request_headers
 from router.utils.target import server_target
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    # Annotation-only: importing ``router.admission`` from here would run the
+    # admission package's ``__init__`` (→ gate → this module) mid-initialisation.
+    from router.admission.identity import RequestIdentity
+    from router.admission.parser import ParsedRequest
 
 KV_TRANSFER_FAIL_TAG = " -- KV_TRANS_FAIL"
 
@@ -313,12 +316,10 @@ class RequestContext:
     # -- deadlines -------------------------------------------------------------
 
     def effective_deadline(self) -> float | None:
-        """The probe deadline from the policy, or the contextvar set by
-        ``forward_internal`` (transitional; the contextvar disappears once
-        the RoutingProbe port lands)."""
-        if self.policy.deadline is not None:
-            return self.policy.deadline
-        return get_llm_choosing_deadline()
+        """The absolute deadline of a routing probe (``DispatchPolicy.ROUTING_PROBE``),
+        the one request kind that carries a budget of its own. Client requests
+        have none here: their budget is the per-leg socket timeouts."""
+        return self.policy.deadline
 
     def deadline_reached(self) -> bool:
         deadline = self.effective_deadline()
@@ -345,11 +346,12 @@ class RequestContext:
     # -- send seam ----------------------------------------------------------------
 
     def send_for(self, target: Target) -> Callable[..., Any]:
-        """Mixed targets go through the legacy ``_perform_request`` while it
-        exists (the method the existing tests monkeypatch); every other
-        target uses the shared send with its explicit timeout."""
+        """Mixed targets go through the legacy ``_perform_request`` seam while
+        it exists (the method the existing tests monkeypatch); every other
+        target uses the shared send. Both take the leg's explicit ``timeout``
+        — already clamped to a routing probe's deadline by the context."""
         if target.kind is TargetKind.MIXED and self.legacy_send is not None:
-            return http.LegacySend(self.legacy_send)
+            return self.legacy_send
         return http.send
 
     # -- construction -------------------------------------------------------------
@@ -378,7 +380,9 @@ class RequestContext:
             model=admitted.model,
             record=admitted.record,
             ledger=RequestLedger(admitted.record),
-            server_ledger=server_ledger,
+            # The request's view of the server ledger knows the request kind:
+            # a routing probe's failures never count toward the breaker (D11).
+            server_ledger=RequestServerLedger(server_ledger, probe=policy.kind is RequestKind.ROUTING_PROBE),
             selection=selection,
             served_as_vip=served_as_vip,
             policy=policy,

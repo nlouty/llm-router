@@ -532,7 +532,7 @@ class TestProxyVIPRouting:
         normal = make_server(m.id, "http://n.example", vip=False)
         make_server(m.id, "http://v.example", vip=True)
 
-        candidates, served = ProxyService()._select_candidates("chat/completions", m, is_vip_channel=False)
+        candidates, served = ProxyService().dispatch.select_candidates("chat/completions", m, is_vip_channel=False)
 
         assert candidates == [normal]
         assert served is False
@@ -542,7 +542,7 @@ class TestProxyVIPRouting:
         normal = make_server(m.id, "http://n.example", vip=False)
         make_server(m.id, "http://v.example", vip=True)
 
-        candidates, served = ProxyService()._select_candidates("chat/completions", m, is_vip_channel=True)
+        candidates, served = ProxyService().dispatch.select_candidates("chat/completions", m, is_vip_channel=True)
 
         assert candidates == [normal]
         assert served is False
@@ -552,7 +552,7 @@ class TestProxyVIPRouting:
         v1 = make_server(m.id, "http://v.example", vip=True)
         make_server(m.id, "http://n.example", vip=False)
 
-        candidates, served = ProxyService()._select_candidates("chat/completions", m, is_vip_channel=True)
+        candidates, served = ProxyService().dispatch.select_candidates("chat/completions", m, is_vip_channel=True)
 
         assert served is True
         assert v1 in candidates
@@ -563,7 +563,7 @@ class TestProxyVIPRouting:
         expired = make_server(m.id, "http://v.example", vip=True, vip_cooldown=old)
 
         # This call should trigger demotion even if is_vip_channel=False
-        candidates, served = ProxyService()._select_candidates("chat/completions", m, is_vip_channel=False)
+        candidates, served = ProxyService().dispatch.select_candidates("chat/completions", m, is_vip_channel=False)
 
         expired.refresh_from_db()
         assert expired.vip is False

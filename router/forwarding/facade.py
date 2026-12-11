@@ -14,16 +14,16 @@ The orchestration itself lives in ``router.forwarding``:
 This class is the composition root (it wires the kernel with the governance
 services) and keeps the public entry points (``forward`` with the historical
 signature, ``forward_internal``) and the seams the existing tests use
-(``_perform_request`` for the mixed path, ``_route_with_retry``, and thin
-delegates onto Dispatch / Rewrite). Terminal writes go through
-``RequestLedger`` (Phase C3).
+(``_perform_request`` for the mixed path, ``_route_with_retry``, and the
+``count_tokens_after_selection`` delegate onto Rewrite). Target resolution
+lives on ``Dispatch`` (``service.dispatch.select_candidates`` …). Terminal
+writes go through ``RequestLedger`` (Phase C3).
 """
 from __future__ import annotations
 
 import importlib
 import json
 import logging
-import random
 import time
 import traceback
 from dataclasses import dataclass
@@ -47,17 +47,14 @@ from router.forwarding.proxy import Proxy
 from router.forwarding.rewrite import Rewrite
 from router.forwarding.transport import http
 from router.forwarding.contracts import TargetKind
-from router.forwarding.transport.finish import attach_response_close_hook, error_payload, error_response
+from router.forwarding.transport.finish import attach_response_close_hook, error_response
 from router.forwarding.ledger import RepositoryServerLedger
 from router.repositories.requests import RequestRepository
 from router.route_algorithm.least_connection import LeastConnectionServerChooser
-from router.governance.breaker import CircuitBreakerService
 from router.admission.opencode import OpencodeVersionService
 from router.observability import events
 from router.observability.context import (
     clear_request_id,
-    get_llm_choosing_deadline,
-    get_request_id,
     set_request_id,
 )
 from router.observability.request_log import append_request_log, append_verbose_request_log, flush_request_log
@@ -86,10 +83,11 @@ class ProxyService:
         proxy_config = APP_CONFIG.get("proxy", {})
         lb_config = APP_CONFIG.get("load_balancer", {})
         self.chooser = chooser or self._load_chooser(str(lb_config.get("chooser_class", "router.route_algorithm.least_connection.LeastConnectionServerChooser")))
-        # The routing LLM is reached through the RoutingProbe port (D11); the
-        # facade implements it (``ask``) and still exposes ``_pd_holders_cached``
-        # for the algorithm's per-request candidate memo.
-        self.auto_router = AutoRouteAlgorithm(self.chooser, proxy=self, probe=self)
+        # The routing LLM is reached through the RoutingProbe port (D11): the
+        # facade implements it (``ask``). The candidate memo the algorithm
+        # used to read off the facade (``_pd_holders_cached``) is handed in
+        # as a callback instead, so the algorithm holds no proxy object.
+        self.auto_router = AutoRouteAlgorithm(self.chooser, probe=self, holders_for_model=self._holders_for_model)
         self.stream_timeout = (
             float(proxy_config.get("stream_connect_timeout_seconds", 30)),
             float(proxy_config.get("stream_read_timeout_seconds", 3660)),
@@ -102,7 +100,6 @@ class ProxyService:
         self.stream_total_timeout = float(proxy_config.get("stream_total_timeout_seconds", 3660))
         self.client_disconnect_check_interval = float(proxy_config.get("client_disconnect_check_interval_seconds", 0.5))
         self.opencode_failure_delay = float(proxy_config.get("opencode_failure_delay_seconds", 30))
-        self.circuit_breaker = CircuitBreakerService()
         self.vip_port = int(APP_CONFIG.get("server", {}).get("vip_port", 8008))
 
         # forwarding kernel wiring (one ProxyService instance serves exactly
@@ -117,7 +114,6 @@ class ProxyService:
                 TargetKind.PREFILLER: PdDisaggregation(),
                 TargetKind.EXTERNAL: External(),
             },
-            self.server_ledger,
         )
         self.rewrite = Rewrite(
             self,
@@ -130,6 +126,7 @@ class ProxyService:
             context_overflow_output_fallbacks=[
                 int(v) for v in proxy_config.get("context_overflow_output_fallbacks", [38528, 18528])
             ],
+            workload_chooser=self.auto_router.workload_chooser,
         )
 
     # ------------------------------------------------------------------
@@ -301,19 +298,10 @@ class ProxyService:
     # them here; the logic lives in the kernel)
     # ==================================================================
 
-    def _pd_holders_cached(self, model_id: int | None, vip: bool | None = None, min_context_window: int = 0) -> list:
-        """Per-request ``list_pd_holders`` memo (owned by Dispatch)."""
-        return self.dispatch.pd_holders_cached(model_id, vip=vip, min_context_window=min_context_window)
-
-    def _candidates_for_request(self, path: str, model_id: int | None, vip: bool | None = None, min_context_window: int = 0):
-        return self.dispatch.candidates_for_request(path, model_id, vip=vip, min_context_window=min_context_window)
-
-    def select_candidates(self, path: str, model, is_vip_channel: bool, is_identity_vip: bool = False, min_context_window: int = 0):
-        return self.dispatch.select_candidates(
-            path, model, is_vip_channel, is_identity_vip=is_identity_vip, min_context_window=min_context_window
-        )
-
-    _select_candidates = select_candidates
+    def _holders_for_model(self, model_id: int) -> list:
+        """The per-request ``list_pd_holders`` memo (owned by Dispatch), handed
+        to ``AutoRouteAlgorithm`` as its ``holders_for_model`` callback."""
+        return self.dispatch.pd_holders_cached(model_id)
 
     def count_tokens_after_selection(self, parsed, record, model) -> None:
         self.rewrite.count_tokens_after_selection(parsed, record, model)
@@ -324,15 +312,11 @@ class ProxyService:
     # send seam + helpers (kept for the mixed path and the tests)
     # ==================================================================
 
-    def _perform_request(self, django_request, server, upstream_url, headers, body, is_stream, upstream_client):
-        """The single send seam for the mixed path (tests monkeypatch it)."""
-        if is_stream:
-            return http.send(django_request, server, upstream_url, headers, body, True, upstream_client, self.stream_timeout)
-        return http.send(django_request, server, upstream_url, headers, body, False, upstream_client, self._deadline_timeout(self.normal_timeout))
-
-    @staticmethod
-    def _deadline_timeout(base):
-        return http.deadline_timeout(base, get_llm_choosing_deadline())
+    def _perform_request(self, django_request, server, upstream_url, headers, body, is_stream, upstream_client, timeout):
+        """The single send seam for the mixed path (tests monkeypatch it).
+        ``timeout`` is the leg's explicit socket plan, already clamped to a
+        routing probe's deadline by ``RequestContext.mixed_eager_timeout``."""
+        return http.send(django_request, server, upstream_url, headers, body, is_stream, upstream_client, timeout)
 
     @staticmethod
     def _is_connection_failure(exc: BaseException) -> bool:

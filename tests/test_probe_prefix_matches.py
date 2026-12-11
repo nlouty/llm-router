@@ -453,9 +453,9 @@ def test_pd_holders_cached_reuses_one_query_per_request(monkeypatch):
     monkeypatch.setattr(ServerRepository, "list_pd_holders", counting_list_pd_holders)
     service = ProxyService()
 
-    first = service._pd_holders_cached(1)
-    second = service._pd_holders_cached(1)
-    third = service._pd_holders_cached(1, min_context_window=1000)
+    first = service.dispatch.pd_holders_cached(1)
+    second = service.dispatch.pd_holders_cached(1)
+    third = service.dispatch.pd_holders_cached(1, min_context_window=1000)
 
     assert first == second == []
     assert third == []

@@ -226,7 +226,7 @@ class TestDecoderCircuitRecovery:
         )
         monkeypatch.setattr(svc, "_do_prefill", lambda *a, **k: ({}, 1, 0))
 
-        def fake_post_decode(d, url, h, b, disconnect_scope):
+        def fake_post_decode(d, url, h, b, disconnect_scope, timeout=None):
             fake_response = type("R", (), {"reason": "OK", "headers": {}})()
             content = b'{"choices":[{"message":{"content":"x"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}'
             return fake_response, content, 200

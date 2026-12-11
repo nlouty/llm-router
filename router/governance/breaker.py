@@ -10,7 +10,6 @@ from __future__ import annotations
 from router.config import APP_CONFIG
 from router.models import Server
 from router.repositories.servers import ServerRepository
-from router.observability.context import get_llm_choosing_deadline
 
 
 class CircuitBreakerService:
@@ -21,18 +20,20 @@ class CircuitBreakerService:
         self.max_cooldown_seconds = int(cb_config.get("max_cooldown_seconds", 3000))
         self.half_open_probe_limit = max(1, int(cb_config.get("half_open_probe_limit", 1)))
 
-    def record_failure(self, server: Server) -> None:
-        """Record a failure. Opens the circuit if threshold is reached."""
-        # llm-choosing (routing-model) requests are capped at
-        # llm_choosing_timeout_seconds, so a routing server busy prefilling
-        # large client requests fails the choosing call at the deadline
-        # without being unhealthy. Their failures must not accumulate into
-        # consecutive_failures, or a few slow probes open the circuit and
-        # drop the server from every pool while normal traffic still works.
-        # Successes still count (record_success below): a completed probe
-        # proves the server alive and is the in-band recovery path for
-        # routing servers whose only traffic is choosing requests.
-        if get_llm_choosing_deadline() is not None:
+    def record_failure(self, server: Server, *, exempt: bool = False) -> None:
+        """Record a failure. Opens the circuit if threshold is reached.
+
+        ``exempt`` is set for routing-probe (llm-choosing) requests by the
+        request's ``ServerLedger`` view (``RequestContext.policy.kind is
+        ROUTING_PROBE``, design D11): a routing server busy prefilling large
+        client requests answers the choosing call at the deadline without
+        being unhealthy. Those failures must not accumulate into
+        consecutive_failures, or a few slow probes open the circuit and drop
+        the server from every pool while normal traffic still works.
+        Successes still count (record_success below): a completed probe
+        proves the server alive and is the in-band recovery path for routing
+        servers whose only traffic is choosing requests."""
+        if exempt:
             return
         ServerRepository.record_failure(
             server,

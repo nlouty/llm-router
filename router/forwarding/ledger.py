@@ -50,8 +50,8 @@ class ServerBreaker:
     def success(self) -> None:
         self._service.record_success(self.server)
 
-    def failure(self) -> None:
-        self._service.record_failure(self.server)
+    def failure(self, exempt: bool = False) -> None:
+        self._service.record_failure(self.server, exempt=exempt)
 
 
 class ProviderBreaker:
@@ -99,7 +99,10 @@ class ServerLedger(Protocol):
     def demote_expired_cooldowns(self, cooldown_seconds: int, model_id: int | None) -> None: ...
 
     def record_success(self, target: Any) -> None: ...
-    def record_failure(self, target: Any) -> None: ...
+    def record_failure(self, target: Any, *, exempt: bool = False) -> None:
+        """``exempt``: a routing probe's failure (design D11) — counted by
+        nobody, see ``CircuitBreakerService.record_failure``."""
+        ...
 
 
 class RepositoryServerLedger:
@@ -146,14 +149,34 @@ class RepositoryServerLedger:
             return
         breaker.success()
 
-    def record_failure(self, target: Any) -> None:
+    def record_failure(self, target: Any, *, exempt: bool = False) -> None:
         breaker = getattr(target, "breaker", None)
         if breaker is None:
             server = getattr(target, "server", target)
             if server is not None and getattr(server, "id", 0) != 0:
-                ServerBreaker(server).failure()
+                ServerBreaker(server).failure(exempt=exempt)
             return
+        # Provider breakers (external routes) never see a routing probe.
         breaker.failure()
+
+
+class RequestServerLedger:
+    """The request's view of the ``ServerLedger`` (design D11): it knows
+    whether the request is a routing probe, so a probe's failures are exempt
+    from the circuit breaker — a routing server busy with client traffic
+    answers the choosing call at the deadline without being unhealthy
+    (``CircuitBreakerService.record_failure``). Every other call is the inner
+    ledger's."""
+
+    def __init__(self, inner: ServerLedger, *, probe: bool):
+        self._inner = inner
+        self._probe = bool(probe)
+
+    def record_failure(self, target: Any) -> None:
+        self._inner.record_failure(target, exempt=self._probe)
+
+    def __getattr__(self, name: str):
+        return getattr(self._inner, name)
 
 
 # --------------------------------------------------------------------------
@@ -403,6 +426,7 @@ __all__ = [
     "Breaker",
     "ProviderBreaker",
     "RequestLedger",
+    "RequestServerLedger",
     "ServerBreaker",
     "ServerLedger",
     "RepositoryServerLedger",

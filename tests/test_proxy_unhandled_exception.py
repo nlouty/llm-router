@@ -181,7 +181,7 @@ def test_unhandled_exception_in_stream_finishes_record_and_logs(tmp_path, monkey
     monkeypatch.setitem(request_logger.APP_CONFIG, "log_path", str(tmp_path))
     _seed_online_model(monkeypatch)
 
-    def fake_perform(self, django_request, server, upstream_url, headers, body, is_stream, upstream_client):
+    def fake_perform(self, django_request, server, upstream_url, headers, body, is_stream, upstream_client, timeout=None):
         upstream = _streaming_upstream(status=200)
 
         def gen():

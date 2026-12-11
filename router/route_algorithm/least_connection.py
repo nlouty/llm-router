@@ -47,7 +47,6 @@ class LeastConnectionServerChooser:
         if not available:
             return None
         load_counts = self._load_counts(available)
-        self._log_connection_counts(available, load_counts)
         return self._pick_least_loaded(available, load_counts)
 
     @staticmethod
@@ -82,9 +81,6 @@ class LeastConnectionServerChooser:
             server.id: int(getattr(server, "workload", 0) or 0)
             for server in servers
         }
-
-    def _log_connection_counts(self, available: Sequence[Any], load_counts: dict[int, int]) -> None:
-        return None
 
     def _count_processing(self, targets: list[str]) -> dict[str, int]:
         if self.count_provider:

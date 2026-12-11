@@ -14,6 +14,8 @@ from router.models import Model, RequestRecord, Server
 from router.repositories.servers import ServerRepository
 from router.route_algorithm.auto import AutoRouteAlgorithm
 from router.route_algorithm.base import ServerSelectionContext
+from router.route_algorithm.probe import ProbeResponse
+from router.forwarding.domain.outcomes import extract_fail_reason
 
 
 BODY = b'{"model":"auto","messages":[{"role":"user","content":"plan a migration"}]}'
@@ -47,27 +49,33 @@ def _choosing_response(complexity, status=200):
     return HttpResponse(content.encode("utf-8"), status=status)
 
 
-class _ChoosingProxy:
-    """forward_internal stub answering with a fixed complexity."""
+class _ChoosingProbe:
+    """RoutingProbe stub answering with a fixed complexity."""
 
     def __init__(self, complexity, status=200):
         self._complexity = complexity
         self._status = status
 
-    def forward_internal(self, body, model, path="chat/completions"):
-        return _choosing_response(self._complexity, status=self._status)
+    def ask(self, ctx, routing_model, payload, *, timeout=None):
+        response = _choosing_response(self._complexity, status=self._status)
+        ok = response.status_code == 200
+        return ProbeResponse(
+            ok=ok, content=bytes(response.content), status_code=response.status_code,
+            fail_reason=None if ok else extract_fail_reason(bytes(response.content), ""),
+        )
 
 
-class _CountingProxy(_ChoosingProxy):
-    """Counts real pool computations: like the production proxy, repeated
-    lookups for the same model are served from a per-request memo."""
+class _CountingProbe(_ChoosingProbe):
+    """Counts real pool computations: like the production dispatcher, repeated
+    lookups for the same model are served from a per-request memo handed to
+    the algorithm as its ``holders_for_model`` callback."""
 
     def __init__(self, complexity):
         super().__init__(complexity)
         self.pool_queries = []
         self._pool_cache = {}
 
-    def _pd_holders_cached(self, model_id, vip=None, min_context_window=0):
+    def holders_for_model(self, model_id, vip=None, min_context_window=0):
         if model_id not in self._pool_cache:
             self.pool_queries.append(model_id)
             self._pool_cache[model_id] = ServerRepository.list_pd_holders(
@@ -96,10 +104,10 @@ def _server(model, name, circuit_state="closed", is_online=True, workload=0):
     )
 
 
-def _routing_setup(complexity, proxy_class=_ChoosingProxy):
+def _routing_setup(complexity, probe_class=_ChoosingProbe):
     routing_model = Model.objects.create(model_name="router-model", is_routing_model=True)
     Server.objects.create(model_id=routing_model.id, base_url="http://router.example", is_online=True)
-    return proxy_class(complexity)
+    return probe_class(complexity)
 
 
 def _context(body=BODY, session=None):
@@ -126,7 +134,7 @@ def test_healthy_match_unchanged():
     big = _target("big-model", 6, 10)
     _server(small, "small")
     _server(big, "big")
-    service = AutoRouteAlgorithm(_Chooser(), proxy=_routing_setup(7))
+    service = AutoRouteAlgorithm(_Chooser(), probe=_routing_setup(7))
 
     model, router_result = _route(service)
 
@@ -139,7 +147,7 @@ def test_offline_matched_model_diverts_to_survivor():
     small = _target("small-model", 1, 5)
     _target("big-model", 6, 10)  # no servers at all
     _server(small, "small")
-    service = AutoRouteAlgorithm(_Chooser(), proxy=_routing_setup(7))
+    service = AutoRouteAlgorithm(_Chooser(), probe=_routing_setup(7))
 
     model, router_result = _route(service)
 
@@ -154,7 +162,7 @@ def test_half_open_matched_model_gets_probe_request():
     _server(small, "small")
     # Half-open with spare probe capacity: routable pool, no closed circuit.
     _server(big, "big", circuit_state="half_open", workload=0)
-    service = AutoRouteAlgorithm(_Chooser(), proxy=_routing_setup(7))
+    service = AutoRouteAlgorithm(_Chooser(), probe=_routing_setup(7))
 
     model, router_result = _route(service)
 
@@ -169,7 +177,7 @@ def test_half_open_at_probe_capacity_diverts():
     _server(small, "small")
     # workload >= half_open_probe_limit (default 1): not routable at all.
     _server(big, "big", circuit_state="half_open", workload=1)
-    service = AutoRouteAlgorithm(_Chooser(), proxy=_routing_setup(7))
+    service = AutoRouteAlgorithm(_Chooser(), probe=_routing_setup(7))
 
     model, router_result = _route(service)
 
@@ -184,7 +192,7 @@ def test_open_circuit_in_cooldown_diverts():
     _server(small, "small")
     # Cooldown just started (3000s): excluded from the routable pool.
     _server(big, "big", circuit_state="open")
-    service = AutoRouteAlgorithm(_Chooser(), proxy=_routing_setup(7))
+    service = AutoRouteAlgorithm(_Chooser(), probe=_routing_setup(7))
 
     model, router_result = _route(service)
 
@@ -201,7 +209,7 @@ def test_probe_disabled_diverts_even_with_probe_pool(monkeypatch):
     router_cfg = dict(APP_CONFIG.get("router", {}))
     router_cfg["availability_probe_enabled"] = False
     monkeypatch.setitem(APP_CONFIG, "router", router_cfg)
-    service = AutoRouteAlgorithm(_Chooser(), proxy=_routing_setup(7))
+    service = AutoRouteAlgorithm(_Chooser(), probe=_routing_setup(7))
 
     model, router_result = _route(service)
 
@@ -217,7 +225,7 @@ def test_no_healthy_target_keeps_legacy_matched_model():
     # exactly like before the availability filter existed.
     _server(small, "small", circuit_state="open")
     _server(big, "big", circuit_state="open")
-    service = AutoRouteAlgorithm(_Chooser(), proxy=_routing_setup(7))
+    service = AutoRouteAlgorithm(_Chooser(), probe=_routing_setup(7))
 
     model, router_result = _route(service)
 
@@ -231,7 +239,7 @@ def test_range_gap_falls_back_to_default_model():
     _target("big-model", 8, 10)
     _server(small, "small")
     Model.objects.create(model_name=AutoRouteAlgorithm.fallback_model_name())
-    service = AutoRouteAlgorithm(_Chooser(), proxy=_routing_setup(5))
+    service = AutoRouteAlgorithm(_Chooser(), probe=_routing_setup(5))
 
     model, router_result = _route(service)
 
@@ -246,7 +254,7 @@ def test_overlap_resolved_by_health():
     small = _target("small-model", 1, 5)
     _target("mid-model", 4, 7)
     _server(small, "small")
-    service = AutoRouteAlgorithm(_Chooser(), proxy=_routing_setup(5))
+    service = AutoRouteAlgorithm(_Chooser(), probe=_routing_setup(5))
 
     model, router_result = _route(service)
 
@@ -260,7 +268,7 @@ def test_cache_hit_skips_unhealthy_model():
     big = _target("big-model", 6, 10)
     _server(big, "big")
     chooser = _RatioChooser({"small-model": 0.99, "big-model": 0.0})
-    service = AutoRouteAlgorithm(chooser, proxy=_routing_setup(7))
+    service = AutoRouteAlgorithm(chooser, probe=_routing_setup(7))
 
     model, router_result = _route(service, body=TWO_USER_BODY)
 
@@ -289,7 +297,7 @@ def test_sticky_anchor_on_unavailable_model_falls_through_and_diverts():
     _server(small, "small")
     _server(big, "big", circuit_state="open")
     _anchor_record("s1", big, "auto:complexity:7")
-    service = AutoRouteAlgorithm(_Chooser(), proxy=_routing_setup(7))
+    service = AutoRouteAlgorithm(_Chooser(), probe=_routing_setup(7))
 
     model, router_result = _route(service, session="s1")
 
@@ -304,7 +312,7 @@ def test_sticky_anchor_on_probe_tier_model_probes():
     _server(small, "small")
     _server(big, "big", circuit_state="half_open", workload=0)
     _anchor_record("s1", big, "auto:complexity:7")
-    service = AutoRouteAlgorithm(_Chooser(), proxy=_routing_setup(7))
+    service = AutoRouteAlgorithm(_Chooser(), probe=_routing_setup(7))
 
     model, router_result = _route(service, session="s1")
 
@@ -328,7 +336,7 @@ def test_multiple_unhealthy_matches_probe_first_by_id():
     _target("big-model", 7, 10)
     _server(small, "small")
     _server(mid, "mid", circuit_state="half_open", workload=0)
-    service = AutoRouteAlgorithm(_Chooser(), proxy=_routing_setup(7))
+    service = AutoRouteAlgorithm(_Chooser(), probe=_routing_setup(7))
 
     model, router_result = _route(service)
 
@@ -343,7 +351,7 @@ def test_divert_picks_least_loaded_survivor():
     _target("big-model", 7, 10)  # offline
     _server(small, "small", workload=5)
     _server(mid, "mid", workload=0)
-    service = AutoRouteAlgorithm(_Chooser(), proxy=_routing_setup(7))
+    service = AutoRouteAlgorithm(_Chooser(), probe=_routing_setup(7))
 
     model, router_result = _route(service)
 
@@ -359,7 +367,7 @@ def test_classifier_failure_keeps_default_model():
     fallback = Model.objects.create(model_name=AutoRouteAlgorithm.fallback_model_name())
     routing_model = Model.objects.create(model_name="router-model", is_routing_model=True)
     Server.objects.create(model_id=routing_model.id, base_url="http://router.example", is_online=True)
-    service = AutoRouteAlgorithm(_Chooser(), proxy=_ChoosingProxy(7, status=500))
+    service = AutoRouteAlgorithm(_Chooser(), probe=_ChoosingProbe(7, status=500))
 
     model, router_result = _route(service)
 
@@ -372,8 +380,8 @@ def test_availability_checks_share_candidate_memo():
     small = _target("small-model", 1, 5)
     big = _target("big-model", 6, 10)
     _server(small, "small")
-    proxy = _routing_setup(7, proxy_class=_CountingProxy)
-    service = AutoRouteAlgorithm(_Chooser(), proxy=proxy)
+    probe = _routing_setup(7, probe_class=_CountingProbe)
+    service = AutoRouteAlgorithm(_Chooser(), probe=probe, holders_for_model=probe.holders_for_model)
 
     model, router_result = _route(service)
 
@@ -381,5 +389,5 @@ def test_availability_checks_share_candidate_memo():
     assert router_result == FALLBACK_RESULT
     # Each model's pool is queried exactly once: health checks, sticky
     # resolution and survivor scoring all reuse the per-request memo.
-    assert proxy.pool_queries.count(small.id) == 1
-    assert proxy.pool_queries.count(big.id) == 1
+    assert probe.pool_queries.count(small.id) == 1
+    assert probe.pool_queries.count(big.id) == 1
