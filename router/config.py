@@ -71,8 +71,17 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Session ids (the value of the request's session header, see
         # router.utils.session.extract_session_id) whose chat requests are
         # always served by the routing model (models.is_routing_model = TRUE),
-        # even when they name a concrete model (issue #357).
-        "forced_routing_sessions": ["dsh-pet", "chrys-judge", "chrys-pet"],
+        # even when they name a concrete model (issue #357). An entry ending
+        # in "*" matches every session that starts with the text before it:
+        # the trivial chrys purposes are stored as "{role}/{id}", so "pet/*"
+        # covers every pet request (issue #376).
+        "forced_routing_sessions": [
+            "dsh-pet",
+            "approval_judge/*",
+            "context_recall/*",
+            "pet/*",
+            "session_title/*",
+        ],
     },
     "encryption": {"emp_token_secret_key": ""},
     "tokenizer": {"enabled": False},

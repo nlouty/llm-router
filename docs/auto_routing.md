@@ -6,7 +6,7 @@ There are three related behaviors:
 
 - True auto model selection: requests whose input model is `auto`, or normal-port requests for a concrete model whose `models.auto = TRUE`, can be rewritten to another model.
 - Small-request routing: normal-port auto requests whose fast token estimate is below `3000` — and that contain no image parts, since multimodal detection runs first (issue #324) — can be sent to a configured routing model before true auto selection runs. The estimate is a cheap char/byte heuristic (`fast_estimate_tokens`) that needs no model, so it is available before one is selected.
-- Forced-session routing (issue #357): normal-port chat requests whose session id is listed in `router.forced_routing_sessions` (default `dsh-pet`, `chrys-judge`, `chrys-pet`) are sent to a routing model whatever model they name — including a concrete model, which no other step rewrites.
+- Forced-session routing (issues #357 and #376): normal-port chat requests whose session id is listed in `router.forced_routing_sessions` (default `dsh-pet` and every session of the chrys roles `approval_judge`, `context_recall`, `pet` and `session_title`) are sent to a routing model whatever model they name — including a concrete model, which no other step rewrites.
 
 ## Database Setup
 
@@ -36,14 +36,14 @@ router:
   system_prompt_path: router/assets/router_system_prompt.md
   auto_concurrent_limit: 8
   availability_probe_enabled: true
-  forced_routing_sessions: [dsh-pet, chrys-judge, chrys-pet]
+  forced_routing_sessions: [dsh-pet, approval_judge/*, context_recall/*, pet/*, session_title/*]
 ```
 
 - There is no fallback model to configure: whenever the classifier yields no usable target (no score, overlapping ranges, a range gap) the request is routed as complexity 1 — see step 9.
 - `system_prompt_path` points to the classifier prompt. If it cannot be read, a built-in compact JSON classifier prompt is used.
 - `auto_concurrent_limit` is the admission-control limit base for requests whose input model is exactly `auto`.
 - `availability_probe_enabled` (default `true`) controls the in-band recovery probe for unavailable complexity targets (see step 9).
-- `forced_routing_sessions` (default `[dsh-pet, chrys-judge, chrys-pet]`) lists the session ids whose normal-port chat requests are always served by a routing model, even when they name a concrete model (step 3). A session id is matched exactly against the value of the request's session header; the list is replaced wholesale when configured.
+- `forced_routing_sessions` (default `[dsh-pet, approval_judge/*, context_recall/*, pet/*, session_title/*]`) lists the session ids whose normal-port chat requests are always served by a routing model, even when they name a concrete model (step 3). A session id is matched exactly against the value stored in `requests.session`; an entry ending in `*` matches every session that starts with the text before it. The list is replaced wholesale when configured, so an override has to repeat the `role/*` entries to keep serving the chrys roles with the routing model.
 
 ## Entry Conditions
 
@@ -56,7 +56,7 @@ Auto selection starts when either condition is true:
 
 Auto selection does not start for concrete model requests on the VIP port. Unknown concrete model names are rejected before auto routing, even if a routing model exists.
 
-Independently of auto selection, a normal-port chat request whose session id is in `router.forced_routing_sessions` is rewritten to the routing model whatever model it names (issue #357; step 3). The view-level gates that run before routing — unknown model names, `models.deprecation`, `max_tokens`, concurrency — still apply to the requested model, but the issue #287 external-route divert is skipped for these sessions so the rewrite can happen.
+Independently of auto selection, a normal-port chat request whose session id matches an entry of `router.forced_routing_sessions` — exactly, or by the prefix of an entry ending in `*` — is rewritten to the routing model whatever model it names (issues #357 and #376; step 3). The view-level gates that run before routing — unknown model names, `models.deprecation`, `max_tokens`, concurrency — still apply to the requested model, but the issue #287 external-route divert is skipped for these sessions so the rewrite can happen.
 
 ## Selection Sequence
 
@@ -74,7 +74,9 @@ For each accepted proxy request, the router creates a `requests` row in `process
 
 3. Force configured sessions onto the routing model.
 
-   A normal-port chat request whose session id — the value of the request's session header, as stored in `requests.session` — is listed in `router.forced_routing_sessions` (default `dsh-pet`, `chrys-judge`, `chrys-pet`) is rewritten to the routing model whatever model it names: `model: auto`, or a concrete model whether or not it is flagged `auto`. Those agents only issue trivial requests, so the model their client was configured with is overridden; unlike small-request routing this step is neither auto- nor size-gated (issue #357).
+   A normal-port chat request whose session id — as stored in `requests.session` — is listed in `router.forced_routing_sessions` (default `dsh-pet` and the role prefixes of the next paragraph) is rewritten to the routing model whatever model it names: `model: auto`, or a concrete model whether or not it is flagged `auto`. Those agents only issue trivial requests, so the model their client was configured with is overridden; unlike small-request routing this step is neither auto- nor size-gated (issue #357).
+
+   An entry ending in `*` matches every session that starts with the text before it. The chrys agent (iCode) sends the purpose of every model call in `Chrys-Request-Role` (issue #376). When `{role}/{id}` — the role, a slash, and the value of the session header — is such a forced session, the router stores the request under it; the default `approval_judge/*`, `context_recall/*`, `pet/*` and `session_title/*` entries therefore send those four trivial purposes to the routing model whatever conversation they belong to. Every other role (`main_agent`, `sub_agent`, `compaction`, `side_question`, ...) keeps the session id as sent and its model selection, so a conversation keeps one session.
 
    The step runs after multimodal detection, and an image-bearing request is never forced onto the text-only routing model: it keeps the behaviour it would have had otherwise (the vision model for auto requests, the requested model otherwise). Like every auto-routing rewrite it is skipped on the VIP port. The routing model is the one small-request routing would pick: the first `is_routing_model = TRUE` model (ascending `id`) with a routable non-VIP pool; when there is none, the request falls through unchanged. The rewrite disables thinking, updates the processing row's `model_id`, and records `router_result = <origin>:forced_session_routing`, which is not a session-sticky anchor.
 
