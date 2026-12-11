@@ -243,7 +243,7 @@ def test_user_agent_stats_groups_success_by_raw_user_agent():
     assert body["stats"] == {"opencode/1.2.3": 2, "claude-cli/0.5": 1}
 
 
-def test_user_agent_stats_filters_by_employee_footprint_without_time_range():
+def test_user_agent_stats_filters_by_employee_footprint():
     client = Client()
     model = Model.objects.create(model_name="model-a", concurrent_limit=3)
     UserIP.objects.create(ip_id=5, apikey="", employee_no="E1")
@@ -251,14 +251,29 @@ def test_user_agent_stats_filters_by_employee_footprint_without_time_range():
     _request(model, "2026-01-01 00:10:00", user_agent="opencode/1.2.3", ip_id=5, user_ip_id=0)
     _request(model, "2026-01-01 00:20:00", user_agent="opencode/1.2.3", ip_id=6, user_ip_id=0)
 
-    response = client.get("/api/user_agent_stats", {"employee": "E1"})
+    response = client.get(
+        "/api/user_agent_stats",
+        {"employee": "E1", "start_time": "2026-01-01 00:00:00", "end_time": "2026-01-01 01:00:00"},
+    )
 
     assert response.status_code == 200
     body = response.json()
-    assert body["start_time"] is None
-    assert body["end_time"] is None
+    assert body["start_time"] == "2026-01-01 00:00:00"
+    assert body["end_time"] == "2026-01-01 01:00:00"
     assert body["employee"] == "E1"
     assert body["stats"] == {"opencode/1.2.3": 1}
+
+
+def test_user_agent_stats_requires_time_range():
+    """No unbounded aggregate: without start/end the group-by would
+    sequential-scan the whole requests table (no user_agent index)."""
+    client = Client()
+
+    missing_both = client.get("/api/user_agent_stats")
+    missing_end = client.get("/api/user_agent_stats", {"start_time": "2026-01-01 00:00:00"})
+
+    assert missing_both.status_code == 400
+    assert missing_end.status_code == 400
 
 
 def test_user_agent_stats_rejects_reversed_time_range():

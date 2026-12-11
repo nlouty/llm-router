@@ -75,7 +75,7 @@ A Django + Gunicorn based reverse-proxy / API gateway that sits in front of one 
   - `model_request_count_by_period`, `model_ip_count_by_period` (bucketed counts)
   - `model_latency_boxplot`: min/Q1/median/Q3/max + over-limit ratio, drops > 890s, trims top 1%
   - `model_latency_stats`: whole-range percentile map per model (`100%`…`0%`), no bucketing, no 890s drop, no trim
-  - `user_agent_stats`: successful request counts per raw `user_agent`, optionally filtered by `start_time`/`end_time` and employee number
+  - `user_agent_stats`: successful request counts per raw `user_agent` for a required `start_time`/`end_time` range, optionally filtered by employee number
   - Latency stats and `model_request_count_by_period` exclude external-provider requests (rows with `router_result` `external:…`, issue #308); every other stats query keeps them
   - `models`, `model_online_list`, `model_info` model catalog endpoints; automatic hour/day/month granularity selection in Asia/Shanghai
   - MR live review and CodeHub review ingestion/list/statistics endpoints

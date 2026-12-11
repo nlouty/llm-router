@@ -451,20 +451,24 @@ class RequestRepository:
 
     @staticmethod
     def count_success_by_user_agent(
-        start: datetime | None = None,
-        end: datetime | None = None,
+        start: datetime,
+        end: datetime,
         employee_no: str | None = None,
     ) -> dict[str, int]:
         """Successful requests grouped by raw ``user_agent`` (agent type).
 
-        Internal routing rows (``ip_id = 0``) are excluded. The time bounds and
-        the employee filter are optional; an unknown employee yields ``{}``.
+        Internal routing rows (``ip_id = 0``) are excluded. ``start``/``end``
+        are required on purpose: the group-by has no index on ``user_agent``,
+        so an unbounded aggregate would sequential-scan the whole ``requests``
+        table (seconds of CPU on a 30M-row table). With a ``send_time`` range
+        the query is served by ``idx_requests_success_send``. An unknown
+        employee yields ``{}``.
         """
-        qs = RequestRepository.external_requests().filter(task_status="success")
-        if start is not None:
-            qs = qs.filter(send_time__gte=start)
-        if end is not None:
-            qs = qs.filter(send_time__lte=end)
+        qs = RequestRepository.external_requests().filter(
+            send_time__gte=start,
+            send_time__lte=end,
+            task_status="success",
+        )
         if employee_no:
             scope = employee_scope_q(employee_no)
             if scope is None:
