@@ -232,7 +232,7 @@ The prefill probe uses `(prefill_connect_timeout_seconds, None)` — no read tim
 
 ### 4.8 Auto routing (`route_algorithm/auto.py` via `Rewrite`)
 
-For chat requests the resolution chain is, in order: multimodal detection → forced session (configured sessions always get the routing model) → small-request routing → auto selection (healthy targets → session-sticky model → prefix-cache hit → complexity from the routing LLM, with availability probe/fallback when every matching model is down). The routing LLM is called through the `RoutingProbe` port: `Dispatch.ask()` re-enters the pipeline with `DispatchPolicy.ROUTING_PROBE` (`skip_rewrite=True` makes recursion impossible), under the `ip_id = 0` / `user_agent = "llm-choosing"` conventions, bounded by `llm_choosing_timeout_seconds`. Every decision is written as `router_result = "<origin model>:<decision>"`; admission buckets in-flight requests by the prefix before the first `:`.
+For chat requests the resolution chain is, in order: multimodal detection → forced session (configured sessions always get the routing model) → small-request routing → auto selection (healthy targets → session-sticky model → prefix-cache hit → complexity from the routing LLM, or the fallback complexity 1 when it yields no score or the score has no unique target, with availability probe/fallback when every matching model is down). The routing LLM is called through the `RoutingProbe` port: `Dispatch.ask()` re-enters the pipeline with `DispatchPolicy.ROUTING_PROBE` (`skip_rewrite=True` makes recursion impossible), under the `ip_id = 0` / `user_agent = "llm-choosing"` conventions, bounded by `llm_choosing_timeout_seconds`. Every decision is written as `router_result = "<origin model>:<decision>"`; admission buckets in-flight requests by the prefix before the first `:`.
 
 ### 4.9 Context overflow
 
@@ -442,7 +442,7 @@ Per-employee provider routes; breaker columns are updated for the whole `base_ur
 | `prefix_cache.*` | prefix-cache chooser thresholds and Redis |
 | `pd.recompute_max`, `pd.prefill_connect_timeout_seconds` | PD recompute budget and prefill connect timeout |
 | `vip.*`, `server.vip_port` | VIP pool behaviour |
-| `router.forced_routing_sessions`, `router.auto_concurrent_limit`, `router.fallback_model` | auto-routing policy |
+| `router.forced_routing_sessions`, `router.auto_concurrent_limit` | auto-routing policy |
 | `admission.*`, `opencode.*` | admission policy |
 
 ---

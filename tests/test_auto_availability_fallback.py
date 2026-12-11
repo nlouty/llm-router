@@ -234,23 +234,112 @@ def test_no_healthy_target_keeps_legacy_matched_model():
 
 
 @pytest.mark.django_db
-def test_range_gap_falls_back_to_default_model():
+def test_range_gap_falls_back_to_complexity_one():
+    # 5 is covered by no range: the request is routed as the fallback
+    # complexity, so it lands on the model whose range starts at 1.
     small = _target("small-model", 1, 3)
     _target("big-model", 8, 10)
     _server(small, "small")
-    Model.objects.create(model_name=AutoRouteAlgorithm.fallback_model_name())
     service = AutoRouteAlgorithm(_Chooser(), probe=_routing_setup(5))
 
     model, router_result = _route(service)
 
-    assert model.model_name == AutoRouteAlgorithm.fallback_model_name()
-    assert router_result.startswith("routing_failed:no_model_for_complexity")
+    assert model == small
+    assert router_result == (
+        "complexity:1:fallback:routing_failed:no_model_for_complexity:"
+        "complexity 5 has no matching auto-routing target model"
+    )
+
+
+@pytest.mark.django_db
+def test_range_gap_with_nothing_healthy_falls_back_to_complexity_one():
+    # With nothing healthy anywhere the full target set is kept; the fallback
+    # complexity still resolves to its own model.
+    small = _target("small-model", 1, 3)
+    big = _target("big-model", 8, 10)
+    _server(small, "small", circuit_state="open")
+    _server(big, "big", circuit_state="open")
+    service = AutoRouteAlgorithm(_Chooser(), probe=_routing_setup(5))
+
+    model, router_result = _route(service)
+
+    assert model == small
+    assert router_result.startswith(
+        "complexity:1:fallback:routing_failed:no_model_for_complexity"
+    )
+
+
+@pytest.mark.django_db
+def test_range_gap_down_complexity_one_model_probes():
+    # The fallback complexity follows the regular availability ladder: a
+    # half-open complexity-1 pool receives the paced probe.
+    small = _target("small-model", 1, 3)
+    big = _target("big-model", 8, 10)
+    _server(small, "small", circuit_state="half_open", workload=0)
+    _server(big, "big")
+    service = AutoRouteAlgorithm(_Chooser(), probe=_routing_setup(5))
+
+    model, router_result = _route(service)
+
+    assert model == small
+    assert router_result == "complexity:1:availability_probe"
+
+
+@pytest.mark.django_db
+def test_range_gap_down_complexity_one_model_diverts_to_survivor():
+    small = _target("small-model", 1, 3)
+    big = _target("big-model", 8, 10)
+    _server(small, "small", circuit_state="open")
+    _server(big, "big")
+    service = AutoRouteAlgorithm(_Chooser(), probe=_routing_setup(5))
+
+    model, router_result = _route(service)
+
+    assert model == big
+    assert router_result == "complexity:1:availability_fallback:targets unavailable (small-model)"
+
+
+@pytest.mark.django_db
+def test_overlapping_ranges_fall_back_to_complexity_one():
+    # Both healthy ranges cover 7, so the score has no unique target: the
+    # request is routed as the fallback complexity (only broad covers 1).
+    broad = _target("broad-model", 1, 10)
+    narrow = _target("narrow-model", 7, 8)
+    _server(broad, "broad")
+    _server(narrow, "narrow")
+    service = AutoRouteAlgorithm(_Chooser(), probe=_routing_setup(7))
+
+    model, router_result = _route(service)
+
+    assert model == broad
+    assert router_result == (
+        "complexity:1:fallback:routing_failed:multiple_models_for_complexity:"
+        "complexity 7 matched multiple auto-routing target models: broad-model,narrow-model"
+    )
+
+
+@pytest.mark.django_db
+def test_overlapping_fallback_complexity_picks_lowest_id():
+    # Both ranges cover the fallback complexity too: it is settled
+    # deterministically by lowest id, not reported as another ambiguity.
+    first = _target("first-model", 1, 5)
+    second = _target("second-model", 1, 10)
+    _server(first, "first")
+    _server(second, "second")
+    service = AutoRouteAlgorithm(_Chooser(), probe=_routing_setup(4))
+
+    model, router_result = _route(service)
+
+    assert model == first
+    assert router_result.startswith(
+        "complexity:1:fallback:routing_failed:multiple_models_for_complexity"
+    )
 
 
 @pytest.mark.django_db
 def test_overlap_resolved_by_health():
     # Both ranges cover 5; only one model is alive, so the survivor wins
-    # instead of degrading to the multiple-match fallback model.
+    # instead of degrading to the fallback complexity.
     small = _target("small-model", 1, 5)
     _target("mid-model", 4, 7)
     _server(small, "small")
@@ -360,19 +449,86 @@ def test_divert_picks_least_loaded_survivor():
 
 
 @pytest.mark.django_db
-def test_classifier_failure_keeps_default_model():
-    # Per design decision: classifier failures keep the classic blind
-    # fallback-model behavior; no availability logic runs.
-    _target("small-model", 1, 5)
-    fallback = Model.objects.create(model_name=AutoRouteAlgorithm.fallback_model_name())
+def test_classifier_failure_falls_back_to_complexity_one():
+    # No usable complexity (non-200): the request takes the complexity-1
+    # path and the classifier failure stays visible in router_result.
+    small = _target("small-model", 1, 5)
+    big = _target("big-model", 6, 10)
+    _server(small, "small")
+    _server(big, "big")
     routing_model = Model.objects.create(model_name="router-model", is_routing_model=True)
     Server.objects.create(model_id=routing_model.id, base_url="http://router.example", is_online=True)
     service = AutoRouteAlgorithm(_Chooser(), probe=_ChoosingProbe(7, status=500))
 
     model, router_result = _route(service)
 
-    assert model == fallback
-    assert router_result.startswith("routing_failed")
+    assert model == small
+    assert router_result.startswith("complexity:1:fallback:routing_failed:500")
+
+
+@pytest.mark.django_db
+def test_request_without_user_query_falls_back_to_complexity_one():
+    # Nothing to classify: there is no complexity, so the fallback applies.
+    small = _target("small-model", 1, 5)
+    _server(small, "small")
+    service = AutoRouteAlgorithm(_Chooser(), probe=_routing_setup(7))
+    body = b'{"model":"auto","messages":[{"role":"assistant","content":"earlier"}]}'
+
+    model, router_result = _route(service, body=body)
+
+    assert model == small
+    assert router_result == "complexity:1:fallback:no_user_query"
+
+
+@pytest.mark.django_db
+def test_classifier_failure_down_complexity_one_model_probes():
+    # The fallback complexity goes through the regular availability ladder:
+    # a half-open complexity-1 pool receives the paced probe.
+    small = _target("small-model", 1, 5)
+    big = _target("big-model", 6, 10)
+    _server(small, "small", circuit_state="half_open", workload=0)
+    _server(big, "big")
+    service = AutoRouteAlgorithm(_Chooser(), probe=_ChoosingProbe(7, status=500))
+
+    model, router_result = _route(service)
+
+    assert model == small
+    assert router_result == "complexity:1:availability_probe"
+
+
+@pytest.mark.django_db
+def test_classifier_failure_down_complexity_one_model_diverts_to_survivor():
+    small = _target("small-model", 1, 5)
+    big = _target("big-model", 6, 10)
+    _server(small, "small", circuit_state="open")
+    _server(big, "big")
+    service = AutoRouteAlgorithm(_Chooser(), probe=_ChoosingProbe(7, status=500))
+
+    model, router_result = _route(service)
+
+    assert model == big
+    assert router_result == "complexity:1:availability_fallback:targets unavailable (small-model)"
+
+
+@pytest.mark.django_db
+def test_classifier_failure_without_complexity_one_target_uses_simplest_tier():
+    # No range starts at 1: the fallback complexity has no target, so the
+    # request goes to the simplest configured tier (lowest complexity_min —
+    # not lowest id: mid-model was created first).
+    mid = _target("mid-model", 4, 6)
+    low = _target("low-model", 2, 3)
+    high = _target("high-model", 7, 10)
+    _server(mid, "mid")
+    _server(low, "low")
+    _server(high, "high")
+    routing_model = Model.objects.create(model_name="router-model", is_routing_model=True)
+    Server.objects.create(model_id=routing_model.id, base_url="http://router.example", is_online=True)
+    service = AutoRouteAlgorithm(_Chooser(), probe=_ChoosingProbe(7, status=500))
+
+    model, router_result = _route(service)
+
+    assert model == low
+    assert router_result.startswith("complexity:1:fallback:routing_failed:500")
 
 
 @pytest.mark.django_db

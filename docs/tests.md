@@ -34,7 +34,7 @@ Tests use SQLite when `USE_SQLITE_FOR_TESTS=1` (see `tests/conftest.py`).
 | `test_headers.py` | Request-header filtering (hop-by-hop + bodyless `Content-Type`) |
 | `test_identity.py` | Identity resolution: apikey-first employee_no precedence and empty-key-row fallback, IP fallback for unknown Bearer keys, invalid-key refusal, admission bypass, whitelist-bypass key revocation when the whitelist entry stops rescuing (issue #337), CMDB provisioning |
 | `test_ledger_call_sequence.py` | Ledger call sequences (D4 / D13): every terminal scenario on `Attempt` writes exactly one terminal row after reservation and releases workload once; a retryable connect failure writes no terminal row; `after_finish` runs only after the terminal write |
-| `test_llm_choosing_timeout.py` | llm-choosing budget: attempt socket timeouts clamped to the remaining budget (single-node + PD), deadline exhaustion skips the upstream and falls back, choosing-request timeouts do not accumulate `consecutive_failures` |
+| `test_llm_choosing_timeout.py` | llm-choosing budget: attempt socket timeouts clamped to the remaining budget (single-node + PD), deadline exhaustion skips the upstream and the request is routed as the fallback complexity (1), choosing-request timeouts do not accumulate `consecutive_failures` |
 | `test_manage.py` | `manage.py prod`/`test` argument parsing and DB port selection |
 | `test_management_api.py` | Whitelist upsert messages and `refresh_user_info` thread launch |
 | `test_model_online_list.py` | Online model catalog excludes deprecated models |

@@ -84,6 +84,12 @@ def test_is_sticky_anchor_result_uses_substring_not_prefix():
     assert AutoRouteAlgorithm.is_sticky_anchor_result("auto:cache_hit") is True
     assert AutoRouteAlgorithm.is_sticky_anchor_result("glm-5:complexity:5") is True
     assert AutoRouteAlgorithm.is_sticky_anchor_result("auto:routing_failed:502:boom") is True
+    # A classifier failure routed as the fallback complexity is a model choice
+    # like any other complexity result, so it pins the session the same way.
+    assert (
+        AutoRouteAlgorithm.is_sticky_anchor_result("auto:complexity:1:fallback:routing_failed:500:boom")
+        is True
+    )
     assert AutoRouteAlgorithm.is_sticky_anchor_result("auto:small_request_routing") is False
     assert AutoRouteAlgorithm.is_sticky_anchor_result("auto:multimodal_bypass") is False
     assert AutoRouteAlgorithm.is_sticky_anchor_result(None) is False

@@ -208,7 +208,6 @@ def test_llm_choosing_does_not_recurse_when_routing_model_has_auto_flag(monkeypa
 
 
 def test_llm_choosing_records_routing_failure_when_pipeline_returns_502(monkeypatch):
-    fallback_model = Model.objects.create(model_name="DeepSeek-V4-Flash")
     target_model = Model.objects.create(
         model_name="target-model", auto=True, complexity_min=1, complexity_max=10
     )
@@ -225,8 +224,9 @@ def test_llm_choosing_records_routing_failure_when_pipeline_returns_502(monkeypa
     body = b'{"model":"auto","messages":[{"role":"user","content":"hello"}]}'
     model, router_result = _query_routing(service, body, [target_model])
 
-    assert model == fallback_model
-    assert "routing_failed" in router_result
+    # No complexity from a failed probe: routed as the fallback complexity (1).
+    assert model == target_model
+    assert router_result.startswith("complexity:1:fallback:routing_failed:502")
     record = RequestRecord.objects.get(ip_id=LLM_CHOOSING_IP_ID)
     assert record.task_status == "failed"
 
