@@ -6,11 +6,96 @@ PD cached-token rewrite helpers.
 """
 from __future__ import annotations
 
+import codecs
 import json
 from typing import Sequence
 
 from router.forwarding.domain.body import is_chat_completions, load_json_object
 from router.forwarding.contracts import Usage
+
+
+# ``str.splitlines()`` boundaries. ``\r\n`` is covered by ``\n`` (and ``\r``).
+_LINE_BOUNDARIES = (
+    "\n",
+    "\r",
+    "\v",
+    "\f",
+    "\x1c",
+    "\x1d",
+    "\x1e",
+    "\x85",
+    "\u2028",
+    "\u2029",
+)
+
+
+class SseUsageAccumulator:
+    """Incremental equivalent of :func:`find_sse_usage`.
+
+    The relay used to keep every upstream chunk for the whole stream and
+    re-join/decode it twice at the end just to find the trailing ``usage``
+    object. This accumulator consumes chunks as they arrive, keeps only the
+    last complete ``data:`` line that carried a usage object, and therefore
+    uses memory bounded by the longest *line*, not the stream.
+
+    Equivalence with ``find_sse_usage(b"".join(chunks))`` is enforced by
+    tests that split the same payload at every byte boundary.
+    """
+
+    def __init__(self) -> None:
+        self._decoder = codecs.getincrementaldecoder("utf-8")("ignore")
+        self._carry = ""
+        self._usage: dict | None = None
+        self._finalized = False
+
+    def feed(self, chunk: bytes) -> None:
+        """Consume one upstream chunk (pre-tap, exactly as forwarded)."""
+        text = self._decoder.decode(chunk)
+        if not text:
+            return
+        data = self._carry + text
+        lines = data.splitlines(keepends=True)
+        if lines and not lines[-1].endswith(_LINE_BOUNDARIES):
+            # The chunk ended mid-line: keep the partial line for the next
+            # chunk, exactly as joining the chunks first would have done.
+            self._carry = lines[-1]
+            lines = lines[:-1]
+        else:
+            self._carry = ""
+        for line in lines:
+            self._scan_line(line)
+
+    def flush(self) -> dict | None:
+        """Decode any final bytes, scan the last (unterminated) line and
+        return the last usage object seen. Idempotent."""
+        if self._finalized:
+            return self._usage
+        self._finalized = True
+        tail = self._decoder.decode(b"", final=True)
+        data = self._carry + tail
+        self._carry = ""
+        for line in data.splitlines(keepends=True):
+            self._scan_line(line)
+        return self._usage
+
+    @property
+    def usage(self) -> dict | None:
+        """The last usage object seen so far (without finalizing)."""
+        return self._usage
+
+    def _scan_line(self, line: str) -> None:
+        stripped = line.strip()
+        if not stripped.startswith("data:"):
+            return
+        payload = stripped[5:].strip()
+        if not payload or payload == "[DONE]":
+            return
+        try:
+            obj = json.loads(payload)
+        except json.JSONDecodeError:
+            return
+        if isinstance(obj, dict) and isinstance(obj.get("usage"), dict):
+            self._usage = obj["usage"]
 
 
 def usage_counts(usage: dict | None) -> tuple[int, int, int]:

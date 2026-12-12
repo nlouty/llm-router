@@ -41,7 +41,6 @@ from router.forwarding.transport.finish import sse_error_frame
 from router.forwarding.domain.outcomes import FailurePolicy, check_context_overflow, extract_fail_reason
 from router.forwarding.transport.relay import RelayOutcome, relay_sse
 from router.forwarding.domain.usage import (
-    find_sse_usage,
     is_fake_success,
     rewrite_json_cached_tokens,
     rewrite_sse_chunk_cached_tokens,
@@ -832,13 +831,13 @@ class _PdStreamCallbacks(AttemptStreamCallbacks):
         self.decoder_target = decoder_target
         self.target_key = current_target
 
-    def on_success(self, chunks: list[bytes]) -> None:
+    def on_success(self, usage: dict | None) -> None:
         # Issue #353: a stream whose usage frame reports zero output tokens
         # is a fake success. The trailing usage frame is the authoritative
         # count (the same one finish_stream_success records) — NOT the
         # _scan_chunk content counter, which reads 0 on healthy
         # reasoning_content streams and false-flagged every decoder.
-        if is_fake_success(self.a.ctx.path, find_sse_usage(chunks)):
+        if is_fake_success(self.a.ctx.path, usage):
             self.path._failure(self.a, self.decoder_target)
             append_request_log(self.a.ctx.request_id, json.dumps({
                 "event": "fake_success",
@@ -856,7 +855,7 @@ class _PdStreamCallbacks(AttemptStreamCallbacks):
             "cached_tokens": self.prefill.cached_tokens,
             "ttft_ms": self.a.ttft_ms,
         }, ensure_ascii=False))
-        self._finish_success(chunks)
+        self._finish_success(usage)
         self.a.ctx.record.refresh_from_db()
         self.a.ledger.set_final_prefix_cache(self.prefill.cached_tokens)
 

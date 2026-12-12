@@ -92,6 +92,7 @@ def append_request_log(request_id: int, message: str) -> None:
         return
     buffered = _BUFFERED_MESSAGES.pop(request_id, [])
     _BUFFERED_LAST_FLUSH[request_id] = now
+    _evict_last_flush_overflow()
     with _request_log_file(request_id, event_time).open("a", encoding="utf-8") as handle:
         for buffered_message in buffered:
             handle.write(buffered_message.rstrip() + "\n")
@@ -100,13 +101,17 @@ def append_request_log(request_id: int, message: str) -> None:
 
 def flush_request_log(request_id: int) -> None:
     """Write any buffered events for *request_id* to its per-request log file."""
+    # Pop the flush bookkeeping even when there is nothing buffered: most
+    # requests write their last event directly, and leaving the entry here
+    # made this registry grow by one entry per request for the worker's
+    # lifetime (issue #378).
+    _BUFFERED_LAST_FLUSH.pop(request_id, None)
     messages = _BUFFERED_MESSAGES.pop(request_id, [])
     if not messages:
         return
     with _request_log_file(request_id).open("a", encoding="utf-8") as handle:
         for message in messages:
             handle.write(message.rstrip() + "\n")
-    _BUFFERED_LAST_FLUSH.pop(request_id, None)
 
 
 def clear_request_log_buffers() -> None:
@@ -120,6 +125,15 @@ def _evict_buffered_overflow() -> None:
     # registry never grows unboundedly on a long-lived worker.
     while len(_BUFFERED_MESSAGES) > _MAX_BUFFERED_REQUESTS:
         flush_request_log(next(iter(_BUFFERED_MESSAGES)))
+
+
+def _evict_last_flush_overflow() -> None:
+    # Safety net for events appended after the request's final flush (for
+    # example the chooser's on_response hook, which runs when the WSGI server
+    # closes the response). Dropping the oldest timestamp only changes whether
+    # the next event is buffered; it never drops a log line.
+    while len(_BUFFERED_LAST_FLUSH) > _MAX_BUFFERED_REQUESTS:
+        _BUFFERED_LAST_FLUSH.pop(next(iter(_BUFFERED_LAST_FLUSH)), None)
 
 
 def append_verbose_request_log(request_id: int, body: bytes) -> None:

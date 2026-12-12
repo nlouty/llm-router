@@ -22,7 +22,7 @@ from django.utils import timezone
 
 from router.forwarding.contracts import Usage
 from router.forwarding.domain.body import request_non_utf8_fail_reason
-from router.forwarding.domain.usage import parse_json_usage, parse_sse_usage, usage_counts
+from router.forwarding.domain.usage import parse_json_usage, usage_counts
 from router.repositories.external import ExternalRouteRepository
 from router.repositories.models import ModelRepository
 from router.repositories.requests import RequestRepository
@@ -372,9 +372,9 @@ class RequestLedger:
                              attempts: int, context) -> None:
         self.finish(status, message, target_key=target_key, attempt_count=attempts, router_result=_router_result(context))
 
-    def finish_stream_success(self, status_code: int, reason: str, chunks: list[bytes], target_key: str | None,
+    def finish_stream_success(self, status_code: int, reason: str, usage: dict | None, target_key: str | None,
                               model_name: str | None, attempts: int, context, ttft: int | None = None) -> None:
-        input_tokens, output_tokens, cached_tokens = parse_sse_usage(chunks)
+        input_tokens, output_tokens, cached_tokens = usage_counts(usage)
         final_model_id = _ensure_model_after_success(model_name, status_code)
         self.finish(
             status_code, reason,

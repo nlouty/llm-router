@@ -38,7 +38,7 @@ from router.forwarding.transport.finish import (
 from router.forwarding.domain.body import request_non_utf8_fail_reason
 from router.forwarding.domain.outcomes import EagerFacts, FailurePolicy, plan_eager
 from router.forwarding.transport.relay import RelayOutcome, relay_sse
-from router.forwarding.domain.usage import find_json_usage, find_sse_usage as find_stream_usage, is_fake_success, usage_from_json
+from router.forwarding.domain.usage import find_json_usage, is_fake_success, usage_from_json
 from router.observability.request_log import flush_request_log
 
 logger = logging.getLogger(__name__)
@@ -374,24 +374,23 @@ class AttemptStreamCallbacks:
         # Persist immediately: ttft must survive any later failure.
         self.a.ledger.record_ttft(self.a.ttft_ms)
 
-    def on_success(self, chunks: list[bytes]) -> None:
-        usage_dict = find_stream_usage(chunks)
-        if is_fake_success(self.a.ctx.path, usage_dict):
+    def on_success(self, usage: dict | None) -> None:
+        if is_fake_success(self.a.ctx.path, usage):
             # Issue #353: a stream that completed 2xx but reported zero output
             # tokens is a fake success; count the failure toward the breaker
             # instead of the success that would reset it.
             self.a._mark_fake_success(self.status_code, stream=True)
         else:
             self._record_success()
-        self._finish_success(chunks)
+        self._finish_success(usage)
 
     def _record_success(self) -> None:
         self.a.servers.record_success(self.a.target)
 
-    def _finish_success(self, chunks: list[bytes]) -> None:
+    def _finish_success(self, usage: dict | None) -> None:
         model_name = self.a.ctx.selection.model_name if self.a.ctx.selection is not None else None
         self.a.ledger.finish_stream_success(
-            self.status_code, self.reason, chunks, self.target_key,
+            self.status_code, self.reason, usage, self.target_key,
             model_name, self.a.ctx.state.attempts, self.a.ctx.selection, self.a.ttft_ms,
         )
 
