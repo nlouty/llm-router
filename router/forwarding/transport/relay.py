@@ -15,6 +15,7 @@ import select
 import socket
 import threading
 import time
+from collections import deque
 from enum import Enum
 from dataclasses import dataclass, field
 from typing import Callable, Iterator, Protocol
@@ -22,6 +23,7 @@ from typing import Callable, Iterator, Protocol
 import requests
 
 from router.config import APP_CONFIG
+from router.forwarding.domain.usage import SseUsageAccumulator
 from router.forwarding.transport.finish import sse_error_frame, timeout_sse_event
 from router.forwarding.transport.cancellable import CancellableUpstreamRequest
 
@@ -185,7 +187,49 @@ class RelayOutcome(Enum):
 @dataclass
 class RelayResult:
     outcome: RelayOutcome
+    # The last usage object seen in the stream (issue #378). Replaces the
+    # full chunk list that used to be retained until the stream ended.
+    usage: dict | None = None
+    # Bounded tail kept for diagnostics/backwards compatibility. This is NOT
+    # the full stream: ``chunks_truncated`` says whether older chunks were
+    # dropped. Product code uses ``usage`` for token accounting.
     chunks: list[bytes] = field(default_factory=list)
+    chunks_truncated: bool = False
+
+
+# Keep only the last 64 KiB of chunks for diagnostics. The full stream used
+# to stay in memory for the whole request, which with hundreds of concurrent
+# SSE streams was the dominant worker-memory cost.
+_RELAY_CHUNK_TAIL_BYTES = 64 * 1024
+
+
+class _BoundedChunkBuffer:
+    """Keep the last ``max_bytes`` of chunks, dropping from the front."""
+
+    def __init__(self, max_bytes: int = _RELAY_CHUNK_TAIL_BYTES) -> None:
+        self.max_bytes = max_bytes
+        self._chunks: deque[bytes] = deque()
+        self._bytes = 0
+        self.truncated = False
+
+    def append(self, chunk: bytes) -> None:
+        self._chunks.append(chunk)
+        self._bytes += len(chunk)
+        while self._chunks and self._bytes > self.max_bytes:
+            self._bytes -= len(self._chunks.popleft())
+            self.truncated = True
+
+    @property
+    def chunks(self) -> list[bytes]:
+        return list(self._chunks)
+
+
+def _relay_result(
+    outcome: RelayOutcome,
+    usage_parser: SseUsageAccumulator,
+    tail: _BoundedChunkBuffer,
+) -> RelayResult:
+    return RelayResult(outcome, usage_parser.flush(), tail.chunks, tail.truncated)
 
 
 class ChunkTap(Protocol):
@@ -209,7 +253,7 @@ class StreamCallbacks(Protocol):
     told about the first chunk and computes the latency from ``send_time``."""
 
     def on_first_chunk(self) -> None: ...
-    def on_success(self, chunks: list[bytes]) -> None: ...
+    def on_success(self, usage: dict | None) -> None: ...
     def on_total_timeout(self) -> None: ...
     def finish_total_timeout(self) -> None: ...
     def on_client_closed(self) -> None: ...
@@ -238,7 +282,9 @@ def relay_sse(
     ``StreamingHttpResponse`` iterator; the generator returns a
     ``RelayResult`` (the value of the ``yield from`` expression).
     """
-    chunks: list[bytes] = []
+    usage_parser = SseUsageAccumulator()
+    tail = _BoundedChunkBuffer()
+    first_chunk_seen = False
     try:
         deadline = request_start + total_timeout
         for chunk in upstream.iter_content(chunk_size=8192):
@@ -246,46 +292,52 @@ def relay_sse(
                 callbacks.on_total_timeout()
                 yield timeout_sse_event()
                 callbacks.finish_total_timeout()
-                return RelayResult(RelayOutcome.TOTAL_TIMEOUT, chunks)
+                return _relay_result(RelayOutcome.TOTAL_TIMEOUT, usage_parser, tail)
             if client_disconnected():
                 callbacks.on_client_closed()
-                return RelayResult(RelayOutcome.CLIENT_CLOSED, chunks)
+                return _relay_result(RelayOutcome.CLIENT_CLOSED, usage_parser, tail)
             if chunk:
-                if not chunks:
+                if not first_chunk_seen:
+                    first_chunk_seen = True
                     callbacks.on_first_chunk()
-                chunks.append(chunk)
+                # Feed the pre-tap chunk: the old implementation collected
+                # chunks before the tap rewrote them, and usage accounting
+                # (including cached_tokens) must keep seeing those bytes.
+                usage_parser.feed(chunk)
+                tail.append(chunk)
                 forwarded = tap.on_chunk(chunk) if tap is not None else chunk
                 if forwarded is not None:
                     yield forwarded
                 if tap is not None and tap.aborted:
-                    return RelayResult(RelayOutcome.TAPPED, chunks)
-        callbacks.on_success(chunks)
-        return RelayResult(RelayOutcome.COMPLETED, chunks)
+                    return _relay_result(RelayOutcome.TAPPED, usage_parser, tail)
+        usage = usage_parser.flush()
+        callbacks.on_success(usage)
+        return RelayResult(RelayOutcome.COMPLETED, usage, tail.chunks, tail.truncated)
     except requests.exceptions.ReadTimeout:
         if scope_disconnected():
             # The watcher aborted the upstream after the client cancelled —
             # not an upstream failure (issue #323).
             callbacks.on_client_closed()
-            return RelayResult(RelayOutcome.CLIENT_CLOSED, chunks)
+            return _relay_result(RelayOutcome.CLIENT_CLOSED, usage_parser, tail)
         callbacks.on_read_timeout()
         yield timeout_sse_event()
         callbacks.finish_read_timeout()
-        return RelayResult(RelayOutcome.READ_TIMEOUT, chunks)
+        return _relay_result(RelayOutcome.READ_TIMEOUT, usage_parser, tail)
     except requests.RequestException:
         if scope_disconnected():
             callbacks.on_client_closed()
-            return RelayResult(RelayOutcome.CLIENT_CLOSED, chunks)
+            return _relay_result(RelayOutcome.CLIENT_CLOSED, usage_parser, tail)
         callbacks.on_request_exception()
         yield sse_error_frame("502 Bad Gateway", "server_error")
         callbacks.finish_request_exception()
-        return RelayResult(RelayOutcome.REQUEST_EXCEPTION, chunks)
+        return _relay_result(RelayOutcome.REQUEST_EXCEPTION, usage_parser, tail)
     except Exception as exc:  # noqa: BLE001 - Scenario-2 guard
         callbacks.on_unhandled(exc)
         try:
             yield sse_error_frame("502 Bad Gateway", "server_error")
         except Exception:  # noqa: BLE001
             pass
-        return RelayResult(RelayOutcome.UNHANDLED, chunks)
+        return _relay_result(RelayOutcome.UNHANDLED, usage_parser, tail)
     finally:
         # Release before closing the upstream: a close() that raises on a
         # broken connection must not skip the release, and finish_* has

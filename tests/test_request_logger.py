@@ -1,3 +1,4 @@
+import io
 import json
 from pathlib import Path
 from datetime import datetime
@@ -54,6 +55,39 @@ def test_two_events_buffered_then_flushed_use_request_log_file(tmp_path, monkeyp
         _PREFIX + ' {"event":"server_attempt"}\n'
         + _PREFIX + ' {"event":"upstream_error"}\n'
     )
+
+
+def test_flush_request_log_drops_last_flush_bookkeeping_without_buffered_messages(tmp_path, monkeypatch):
+    # Issue #378: the last event of most requests is written directly, so
+    # flush_request_log() used to return before popping the registry entry.
+    # The dict then grew by one entry per request for the worker's lifetime.
+    monkeypatch.setitem(request_logger.APP_CONFIG, "log_path", str(tmp_path))
+
+    for request_id in range(1, 101):
+        request_logger.append_request_log(request_id, '{"event":"server_attempt"}')
+        request_logger.flush_request_log(request_id)
+
+    assert len(request_logger._BUFFERED_MESSAGES) == 0
+    assert len(request_logger._BUFFERED_LAST_FLUSH) == 0
+
+
+def test_last_flush_registry_is_bounded_for_events_after_final_flush(monkeypatch):
+    # The chooser's on_response hook runs on response close, after the
+    # request's final flush. Those late events may re-add a timestamp; the
+    # registry must stay bounded even if nobody flushes them again.
+    class DummyFile:
+        def open(self, *args, **kwargs):
+            return io.StringIO()
+
+    monkeypatch.setattr(request_logger, "_request_log_file", lambda request_id, now=None: DummyFile())
+    request_logger.clear_request_log_buffers()
+
+    for request_id in range(1, request_logger._MAX_BUFFERED_REQUESTS + 101):
+        request_logger.append_request_log(request_id, "first")
+        request_logger.flush_request_log(request_id)
+        request_logger.append_request_log(request_id, "late")  # response-close hook
+
+    assert len(request_logger._BUFFERED_LAST_FLUSH) <= request_logger._MAX_BUFFERED_REQUESTS
 
 
 def test_same_request_keeps_first_minute_bucket(tmp_path, monkeypatch):

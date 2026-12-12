@@ -138,15 +138,15 @@ class _ExternalStreamCallbacks(AttemptStreamCallbacks):
     for a provider-only name), and every failure counts toward the provider
     breaker except a client disconnect."""
 
-    def on_success(self, chunks: list[bytes]) -> None:
+    def on_success(self, usage: dict | None) -> None:
         self._record_success()
-        self._finish_success(chunks)
+        self._finish_success(usage)
 
-    def _finish_success(self, chunks: list[bytes]) -> None:
+    def _finish_success(self, usage: dict | None) -> None:
         # No model name on the terminal row: a provider-only name must never
         # create a ``models`` row (``finish_stream_success`` would do so).
         self.a.ledger.finish_stream_success(
-            self.status_code, self.reason, chunks, self.target_key,
+            self.status_code, self.reason, usage, self.target_key,
             None, self.a.ctx.state.attempts, self.a.ctx.selection, self.a.ttft_ms,
         )
 

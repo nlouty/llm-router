@@ -68,13 +68,10 @@ def test_finish_stream_success_marks_invalid_utf8_request():
     record = RequestRepository.create_processing(
         ip_id=1, model_id=7, is_stream=True, user_agent="pytest"
     )
-    chunks = [
-        b'data: {"usage": {"prompt_tokens": 1, "completion_tokens": 2}}\n\n',
-        b"data: [DONE]\n\n",
-    ]
+    usage = {"prompt_tokens": 1, "completion_tokens": 2}
 
     RequestLedger(record).finish_stream_success(
-        200, "OK", chunks, "http://upstream", None, 1,
+        200, "OK", usage, "http://upstream", None, 1,
         _context(b'{"messages": "bad \xe9"}'),
     )
 
