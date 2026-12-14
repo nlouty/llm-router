@@ -44,9 +44,10 @@ class _Recorder:
 
     def __init__(self):
         self.calls: list[str] = []
+        self.usage = ...
 
     def on_first_chunk(self): self.calls.append("first_chunk")
-    def on_success(self, chunks): self.calls.append("success")
+    def on_success(self, usage): self.calls.append("success"); self.usage = usage
     def on_total_timeout(self): self.calls.append("total_timeout")
     def finish_total_timeout(self): self.calls.append("finish_total_timeout")
     def on_client_closed(self): self.calls.append("client_closed")
@@ -269,8 +270,37 @@ def test_relay_completed_yields_chunks_in_order_and_runs_lifecycle():
     frames, rec, result = _run_relay_result(upstream)
     assert frames == [b"a", b"b"]
     assert result.outcome is relay.RelayOutcome.COMPLETED and result.chunks == [b"a", b"b"]
+    assert result.usage is None
     assert rec.calls == ["first_chunk", "success", "release", "stream_done"]
     assert upstream.closed is True
+
+
+def test_relay_extracts_usage_without_retaining_the_full_stream():
+    upstream = _FakeUpstream(chunks=[
+        b'data: {"choices":[{"delta":{"content":"he"}}]}\n\n',
+        b'data: {"choices":[{"delta":{"content":"llo"}}]}\n\n',
+        b'data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2}}\n\n',
+        b"data: [DONE]\n\n",
+    ])
+    frames, rec, result = _run_relay_result(upstream)
+    assert frames[0].startswith(b"data: ")          # forwarded bytes are untouched
+    assert result.outcome is relay.RelayOutcome.COMPLETED
+    assert result.usage == {"prompt_tokens": 5, "completion_tokens": 2}
+    assert rec.usage == {"prompt_tokens": 5, "completion_tokens": 2}
+    assert rec.calls == ["first_chunk", "success", "release", "stream_done"]
+
+
+def test_relay_chunk_tail_is_bounded_for_large_streams():
+    # 20 * 8 KiB = 160 KiB, larger than the 64 KiB diagnostic tail.
+    upstream = _FakeUpstream(
+        chunks=[b"x" * 8192 + b"\n\n" for _ in range(20)]
+        + [b'data: {"usage":{"prompt_tokens":1,"completion_tokens":2}}\n\n']
+    )
+    _frames, _rec, result = _run_relay_result(upstream)
+    assert result.outcome is relay.RelayOutcome.COMPLETED
+    assert result.chunks_truncated is True
+    assert sum(len(chunk) for chunk in result.chunks) <= relay._RELAY_CHUNK_TAIL_BYTES + 8192
+    assert result.usage == {"prompt_tokens": 1, "completion_tokens": 2}
 
 
 def test_relay_client_disconnect_mid_stream_finishes_499_without_frames():
