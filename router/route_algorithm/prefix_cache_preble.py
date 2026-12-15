@@ -157,7 +157,7 @@ class PrefixCachePrebleServerChooser(LeastConnectionServerChooser):
         context: ServerSelectionContext,
         attempted_server_ids: set[int],
     ) -> Any | None:
-        available = [server for server in candidates if server.id not in attempted_server_ids]
+        available = self.available_candidates(candidates, context, attempted_server_ids)
         if not available:
             return None
 

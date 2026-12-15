@@ -416,7 +416,7 @@ Per-employee provider routes; breaker columns are updated for the whole `base_ur
 
 | Stage | Events |
 |---|---|
-| lifecycle | `request_received` · `route_start` · `server_chosen` · `no_server_available` · `no_candidates` · `multi_server_route` · `timeout_budget_exceeded` · `context_overflow_output_reduction` · `server_attempt` · `fake_success` · `failure_response` · `request_context` · `upstream_error` · `chooser_response_hook_error` |
+| lifecycle | `request_received` · `route_start` · `server_chosen` · `no_server_available` · `no_candidates` · `multi_server_route` · `timeout_budget_exceeded` · `context_overflow_output_reduction` · `server_attempt` · `fake_success` · `failure_response` · `request_context` · `upstream_error` · `chooser_response_hook_error` · `harness_retry_new_server` |
 | prefix cache | `prefix_cache_match` · `prefix_server_chosen` |
 | PD | `pd_holders_list` · `pd_prefill_start` · `pd_prefill_success` · `pd_prefill_error` · `pd_prefill_cancelled` · `pd_decoder_pick` · `pd_decoder_chosen` · `pd_decode_response` · `pd_decode_error` · `pd_decode_success` · `pd_recompute` · `pd_recompute_limit_exceeded` · `pd_no_decoder` |
 | external | `external_route` · `external_upstream_error` · `external_read_timeout` · `external_upstream_exception` |

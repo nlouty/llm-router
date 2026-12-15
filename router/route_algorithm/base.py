@@ -27,6 +27,10 @@ class ServerSelectionContext:
     matched_server_ids: tuple[int, ...] = ()
     router_result: str | None = None
     session: str | None = None
+    # The request carries AI-SSSC-HARNESS: RETRY-WITH-NEW-SERVER (issue
+    # #381): the choosers skip the server — or PD cluster — the session's
+    # previous request ran on, as long as another candidate exists.
+    retry_with_new_server: bool = False
     # Parsed JSON of ``body`` when the request is a JSON object; populated once
     # by RequestParser and kept in sync with ``body`` by model resolution, so
     # downstream consumers avoid re-parsing the same bytes.

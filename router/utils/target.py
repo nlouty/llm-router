@@ -126,3 +126,23 @@ def parse_pd_decode_target(target: str | None) -> str | None:
     part = target.split(PD_DECODE_SEPARATOR, 1)[1]
     part = part.removesuffix(PD_KV_TRANSFER_FAIL_SUFFIX)
     return part or None
+
+
+def target_server_parts(target: str | None) -> list[str]:
+    """Every server target string a recorded ``target_pod_ip`` names.
+
+    A single-node target names one server; a PD prefill-phase target its
+    prefiller; a decode-phase target both the prefiller and the decoder.
+    ``parse_pd_prefill_target`` is no help for the last format — it keeps the
+    whole remainder, its job being only to flag prefilling rows — so the
+    prefiller is cut out here. Empty for a blank target.
+    """
+    if not target:
+        return []
+    if not target.startswith(PD_PREFILL_PREFIX):
+        return [target]
+    head = target[len(PD_PREFILL_PREFIX):]
+    if PD_DECODE_SEPARATOR not in head:
+        return [head] if head else []
+    prefiller, _ = head.split(PD_DECODE_SEPARATOR, 1)
+    return [part for part in (prefiller, parse_pd_decode_target(target)) if part]

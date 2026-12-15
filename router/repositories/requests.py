@@ -384,6 +384,25 @@ class RequestRepository:
         )
 
     @staticmethod
+    def last_session_target(session: str | None, exclude_request_id: int | None = None) -> str | None:
+        """``target_pod_ip`` of the session's last dispatched request (issue #381).
+
+        Newest first by ``send_time`` then ``id`` — the order of
+        ``list_recent_session_choices`` — skipping the requesting row and rows
+        that never reached a server (no target yet). The raw string is
+        returned in whichever format the attempt wrote it (``router/utils/
+        target.py``); ``None`` without a session or predecessor, which the
+        harness retry treats as "nothing to avoid".
+        """
+        if not session:
+            return None
+        qs = RequestRecord.objects.filter(session=session).exclude(target_pod_ip__isnull=True).exclude(target_pod_ip="")
+        if exclude_request_id:
+            qs = qs.exclude(id=exclude_request_id)
+        target = qs.order_by("-send_time", "-id").values_list("target_pod_ip", flat=True).first()
+        return target or None
+
+    @staticmethod
     def count_processing_by_targets(targets: list[str]) -> dict[str, int]:
         if not targets:
             return {}

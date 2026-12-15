@@ -1,6 +1,10 @@
 from types import SimpleNamespace
 
-from router.utils.headers import build_upstream_headers, filter_request_headers
+from router.utils.headers import (
+    build_upstream_headers,
+    filter_request_headers,
+    requests_new_server,
+)
 
 
 def test_filter_request_headers_removes_hop_by_hop_and_proxy_invalid_headers():
@@ -57,3 +61,22 @@ def test_build_upstream_headers_injects_csb_token_only():
 def test_build_upstream_headers_tolerates_server_without_credential_attributes():
     built = build_upstream_headers({"Authorization": "Bearer sk-user-key"}, SimpleNamespace())
     assert built == {"Authorization": "Bearer sk-user-key"}
+
+
+def test_requests_new_server_matches_the_exact_directive_under_any_header_case():
+    # Issue #381: the name follows HTTP case-insensitivity, the value is the
+    # exact directive (surrounding whitespace is trimmed like HTTP OWS).
+    assert requests_new_server({"AI-SSSC-HARNESS": "RETRY-WITH-NEW-SERVER"})
+    assert requests_new_server({"ai-sssc-harness": "RETRY-WITH-NEW-SERVER"})
+    assert requests_new_server({"Content-Type": "x", "Ai-Sssc-Harness": " RETRY-WITH-NEW-SERVER "})
+
+
+def test_requests_new_server_ignores_every_other_value_and_absence():
+    assert not requests_new_server({"AI-SSSC-HARNESS": "retry-with-new-server"})
+    assert not requests_new_server({"AI-SSSC-HARNESS": "RETRY-WITH-NEW-SERVER,OTHER"})
+    assert not requests_new_server({"AI-SSSC-HARNESS": "RETRY-WITH-NEW-SERVERX"})
+    assert not requests_new_server({"AI-SSSC-HARNESS": ""})
+    assert not requests_new_server({"AI-SSSC-HARNESS": None})
+    assert not requests_new_server({"X-Other": "RETRY-WITH-NEW-SERVER"})
+    assert not requests_new_server({})
+    assert not requests_new_server(None)

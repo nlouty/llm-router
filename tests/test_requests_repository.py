@@ -144,3 +144,29 @@ def test_finish_status_handles_client_closed_request():
 
     record.refresh_from_db()
     assert record.status == "499 Client Closed Request"
+
+
+def test_last_session_target_is_the_newest_dispatched_request_of_the_session():
+    # Issue #381: the session's previous run, whatever its outcome, by
+    # send_time then id — rows that never reached a server do not count.
+    older = RequestRepository.create_processing(ip_id=1, model_id=7, is_stream=False, user_agent="pytest", session="s381")
+    RequestRepository.record_attempt(older, target_pod_ip="http://10.0.0.1:8000", attempt_count=1)
+    newer = RequestRepository.create_processing(ip_id=1, model_id=7, is_stream=False, user_agent="pytest", session="s381")
+    RequestRepository.record_attempt(
+        newer, target_pod_ip="P: http://10.0.0.2:8000 -- D: http://10.0.0.3:8000", attempt_count=1
+    )
+    # Newest row of the session, but still undispatched: the requesting one.
+    RequestRepository.create_processing(ip_id=1, model_id=7, is_stream=False, user_agent="pytest", session="s381")
+    # Another session never interferes.
+    other = RequestRepository.create_processing(ip_id=1, model_id=7, is_stream=False, user_agent="pytest", session="other")
+    RequestRepository.record_attempt(other, target_pod_ip="http://10.0.0.9:8000", attempt_count=1)
+
+    assert RequestRepository.last_session_target("s381") == "P: http://10.0.0.2:8000 -- D: http://10.0.0.3:8000"
+    assert RequestRepository.last_session_target("s381", exclude_request_id=newer.id) == "http://10.0.0.1:8000"
+    assert RequestRepository.last_session_target("s381", exclude_request_id=older.id) == (
+        "P: http://10.0.0.2:8000 -- D: http://10.0.0.3:8000"
+    )
+    assert RequestRepository.last_session_target("other") == "http://10.0.0.9:8000"
+    assert RequestRepository.last_session_target("missing") is None
+    assert RequestRepository.last_session_target(None) is None
+    assert RequestRepository.last_session_target("") is None
