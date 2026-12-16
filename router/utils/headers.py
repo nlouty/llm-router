@@ -24,6 +24,27 @@ AUTH_HEADERS = ("authorization", "x-api-key", "api-key")
 AI_SSSC_HARNESS_HEADER = "ai-sssc-harness"
 HARNESS_RETRY_WITH_NEW_SERVER = "RETRY-WITH-NEW-SERVER"
 
+# Zone classification header (issue #382): only the exact value GREEN marks a
+# GREEN-zone request; every other value, and an absent header, is YELLOW.
+AI_SSSC_ZONE_HEADER = "ai-sssc-zone"
+ZONE_GREEN = "GREEN"
+ZONE_YELLOW = "YELLOW"
+
+
+def request_zone(headers: dict | None) -> str:
+    """Return ``GREEN`` for ``AI-SSSC-ZONE: GREEN``, else ``YELLOW`` (issue #382).
+
+    The header name is matched case-insensitively (HTTP semantics); the value
+    must equal ``GREEN`` exactly, bar the surrounding whitespace HTTP parsers
+    trim anyway.
+    """
+    if not headers:
+        return ZONE_YELLOW
+    for key, value in headers.items():
+        if str(key).lower() == AI_SSSC_ZONE_HEADER and str(value).strip() == ZONE_GREEN:
+            return ZONE_GREEN
+    return ZONE_YELLOW
+
 
 def requests_new_server(headers: dict | None) -> bool:
     """True when the request asks to skip the server its session last ran on

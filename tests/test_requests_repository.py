@@ -95,6 +95,30 @@ def test_create_blocked_status_uses_rfc_phrase():
     assert record.task_status == "failed"
 
 
+def test_create_processing_and_blocked_persist_zone_with_yellow_default():
+    green = RequestRepository.create_processing(
+        ip_id=1, model_id=7, is_stream=False, user_agent="pytest", zone="GREEN",
+    )
+    default = RequestRepository.create_processing(
+        ip_id=1, model_id=7, is_stream=False, user_agent="pytest",
+    )
+    blocked_green = RequestRepository.create_blocked(
+        ip_id=1, model_id=7, is_stream=False, user_agent="pytest",
+        status_code=403, fail_reason="denied", zone="GREEN",
+    )
+    blocked_default = RequestRepository.create_blocked(
+        ip_id=1, model_id=7, is_stream=False, user_agent="pytest",
+        status_code=403, fail_reason="denied",
+    )
+
+    green.refresh_from_db()
+    default.refresh_from_db()
+    assert green.zone == "GREEN"
+    assert default.zone == "YELLOW"
+    assert blocked_green.zone == "GREEN"
+    assert blocked_default.zone == "YELLOW"
+
+
 def test_finish_status_ignores_upstream_reason_text():
     record = RequestRepository.create_processing(ip_id=1, model_id=7, is_stream=False, user_agent="pytest")
 

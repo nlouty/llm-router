@@ -60,6 +60,7 @@ from router.observability.context import (
 from router.observability.request_log import append_request_log, append_verbose_request_log, flush_request_log
 from router.route_algorithm.auto import AutoRouteAlgorithm
 from router.utils.session import extract_session_id
+from router.utils.headers import request_zone
 
 logger = logging.getLogger(__name__)
 
@@ -176,7 +177,8 @@ class ProxyService:
         processing record, then hands an ``AdmittedRequest`` to the kernel."""
         normalized = path.rstrip("/")
         session = extract_session_id(dict(django_request.headers)) if normalized == "chat/completions" else None
-        record = self._create_processing_record(ip_id, model, parsed, user_agent, user_ip_id=user_ip_id, session=session)
+        zone = request_zone(dict(django_request.headers))
+        record = self._create_processing_record(ip_id, model, parsed, user_agent, user_ip_id=user_ip_id, session=session, zone=zone)
         admitted = AdmittedRequest(
             django_request=django_request,
             path=path,
@@ -282,7 +284,7 @@ class ProxyService:
         return error_response(502, "502 Bad Gateway", "server_error")
 
     @staticmethod
-    def _create_processing_record(ip_id: int | None, model, parsed, user_agent: str | None, user_ip_id: int = 0, session: str | None = None):
+    def _create_processing_record(ip_id: int | None, model, parsed, user_agent: str | None, user_ip_id: int = 0, session: str | None = None, zone: str = "YELLOW"):
         return RequestRepository.create_processing(
             ip_id,
             model.id if model else 0,
@@ -291,6 +293,7 @@ class ProxyService:
             user_ip_id=user_ip_id,
             estimate_tokens=parsed.estimated_full_body_tokens,
             session=session,
+            zone=zone,
         )
 
     # ==================================================================

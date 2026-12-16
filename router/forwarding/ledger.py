@@ -207,10 +207,12 @@ class RequestLedger:
         vip: bool = False,
         estimate_tokens: int = 0,
         session: str | None = None,
+        zone: str = "YELLOW",
     ):
         return RequestRepository.create_processing(
             ip_id, model_id, is_stream, user_agent,
             user_ip_id=user_ip_id, vip=vip, estimate_tokens=estimate_tokens, session=session,
+            zone=zone,
         )
 
     # --- routing decision columns (Dispatch / rewrite) ---------------------
