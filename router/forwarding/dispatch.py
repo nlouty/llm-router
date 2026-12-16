@@ -40,6 +40,7 @@ from router.observability.context import (
 from router.observability.request_log import append_request_log, flush_request_log
 from router.route_algorithm.base import ServerSelectionContext
 from router.route_algorithm.probe import ProbeResponse
+from router.utils.headers import requests_new_server
 from router.utils.target import server_target
 from router.observability import events
 from router.admission.parser import RequestParser
@@ -210,6 +211,7 @@ class Dispatch:
             origin_model_name=parsed.model_name,
             auto_model_selection=auto_model_selection,
             session=getattr(record, "session", None),
+            retry_with_new_server=requests_new_server(ctx.headers),
             body_data=getattr(parsed, "data", None),
             estimate_tokens=int(getattr(parsed, "estimated_full_body_tokens", 0) or 0),
         )

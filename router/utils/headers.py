@@ -17,6 +17,29 @@ BODYLESS_METHODS = {"GET", "HEAD", "OPTIONS", "DELETE"}
 # Headers carrying client credentials; replaced by the server's api_key when set.
 AUTH_HEADERS = ("authorization", "x-api-key", "api-key")
 
+# The AI-SSSC harness namespaces its per-request directives in this header
+# (issue #381). Only the exact value below is recognised — no case folding,
+# no prefix or comma-list matching — so further directives can be added
+# without changing how older routers read the header.
+AI_SSSC_HARNESS_HEADER = "ai-sssc-harness"
+HARNESS_RETRY_WITH_NEW_SERVER = "RETRY-WITH-NEW-SERVER"
+
+
+def requests_new_server(headers: dict | None) -> bool:
+    """True when the request asks to skip the server its session last ran on
+    (``AI-SSSC-HARNESS: RETRY-WITH-NEW-SERVER``, issue #381).
+
+    The header name is matched case-insensitively (HTTP semantics); the value
+    must equal the directive exactly, bar the surrounding whitespace HTTP
+    parsers trim anyway.
+    """
+    if not headers:
+        return False
+    for key, value in headers.items():
+        if str(key).lower() == AI_SSSC_HARNESS_HEADER and str(value).strip() == HARNESS_RETRY_WITH_NEW_SERVER:
+            return True
+    return False
+
 
 def build_upstream_headers(headers: dict[str, str], server) -> dict[str, str]:
     """Copy filtered client headers, then apply per-server credentials.

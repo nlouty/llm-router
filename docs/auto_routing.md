@@ -171,6 +171,8 @@ For each accepted proxy request, the router creates a `requests` row in `process
 
     Normal server selection then runs with the configured chooser. The default `PrefixCachePrebleServerChooser` chooses among candidate servers for the selected model, records `prefix_cache` and `last_match`, and caches successful responses.
 
+    Independently of the chooser, a request carrying `AI-SSSC-HARNESS: RETRY-WITH-NEW-SERVER` (issue #381) is kept off the server — or PD cluster — its session's previous request ran on: the `requests.target_pod_ip` of the newest dispatched row with the same `session` (`RequestRepository.last_session_target`), resolved in every format the attempt writes (a plain or `#s<id>`-qualified `base_url`, `P: <prefiller>`, `P: <prefiller> -- D: <decoder>`). A matched prefiller with a `group_id` takes its whole cluster out of the candidate set (the KV and decoder pools are per cluster); a mixed or standalone server is skipped alone. The exclusion is best effort: when nothing else is available the normal pick stands, and the `harness_retry_new_server` request-log event records `avoided_server_ids` and whether it was honoured. Only the exact header value triggers it.
+
 ## Context-Overflow Handling
 
 The router does not pre-filter servers by an estimated request size. A request is sent to the selected server and, if that server rejects it for exceeding its context window (HTTP 400 whose error body contains the server's own `servers.context_window` value), the router retries on a server of the **same model** whose `servers.context_window` is strictly larger (a `NULL` context window is treated as unlimited). The chooser skips servers already attempted for this request.

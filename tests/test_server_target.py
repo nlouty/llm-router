@@ -24,6 +24,7 @@ from router.utils.target import (
     plain_target,
     qualified_target,
     server_target,
+    target_server_parts,
 )
 
 
@@ -204,3 +205,19 @@ def test_recalculate_workload_counts_per_row_for_duplicated_urls():
     assert second.workload == 2
     assert orphans == []
     assert len(changes) == 2
+
+
+def test_target_server_parts_names_every_server_of_each_target_format():
+    # Issue #381 reads a predecessor's target back; each format names the
+    # servers the request ran on, whatever phase or suffix it carries.
+    assert target_server_parts(None) == []
+    assert target_server_parts("") == []
+    assert target_server_parts("http://a/v1") == ["http://a/v1"]
+    assert target_server_parts("http://a/v1#s7") == ["http://a/v1#s7"]
+    assert target_server_parts("P: http://a/v1") == ["http://a/v1"]
+    assert target_server_parts("P: ") == []
+    assert target_server_parts("P: http://a/v1 -- D: http://d/v1") == ["http://a/v1", "http://d/v1"]
+    assert target_server_parts("P: http://a/v1#s3 -- D: http://d/v1#s4 -- KV_TRANS_FAIL") == [
+        "http://a/v1#s3",
+        "http://d/v1#s4",
+    ]
