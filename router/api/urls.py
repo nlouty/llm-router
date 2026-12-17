@@ -21,6 +21,8 @@ urlpatterns = [
     path("model_request_count_by_period", views.model_request_count_by_period),
     path("model_ip_count_by_period", views.model_ip_count_by_period),
     path("user_agent_stats", views.user_agent_stats),
+    path("user_agent_usage_stats", views.user_agent_usage_stats),
+    path("user_token_stats", views.user_token_stats),
     path("model_latency_boxplot", views.model_latency_boxplot),
     path("model_latency_stats", views.model_latency_stats),
     path("download/ai_assistant", views.download_ai_assistant),

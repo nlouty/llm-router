@@ -11,7 +11,19 @@ def _dt(value):
     return timezone.make_aware(datetime.strptime(value, "%Y-%m-%d %H:%M:%S"), ZoneInfo("Asia/Shanghai"))
 
 
-def _request(model, send_time, task_status="success", latency=100, ip_id=1, router_result=None, user_agent=None, user_ip_id=1):
+def _request(
+    model,
+    send_time,
+    task_status="success",
+    latency=100,
+    ip_id=1,
+    router_result=None,
+    user_agent=None,
+    user_ip_id=1,
+    input_token_cnt=0,
+    output_token_cnt=0,
+    final_prefix_cache=0,
+):
     return RequestRecord.objects.create(
         user_ip_id=user_ip_id,
         ip_id=ip_id,
@@ -22,8 +34,9 @@ def _request(model, send_time, task_status="success", latency=100, ip_id=1, rout
         task_status=task_status,
         router_result=router_result,
         user_agent=user_agent,
-        input_token_cnt=0,
-        output_token_cnt=0,
+        input_token_cnt=input_token_cnt,
+        output_token_cnt=output_token_cnt,
+        final_prefix_cache=final_prefix_cache,
     )
 
 
@@ -274,6 +287,120 @@ def test_user_agent_stats_requires_time_range():
 
     assert missing_both.status_code == 400
     assert missing_end.status_code == 400
+
+
+def test_user_agent_usage_stats_aggregates_tokens_users_and_requests_per_agent():
+    client = Client()
+    model = Model.objects.create(model_name="model-a", concurrent_limit=3)
+    cred = UserIP.objects.create(ip_id=0, apikey="key1", employee_no="E1")
+    UserIP.objects.create(ip_id=11, apikey="", employee_no="E2")
+
+    # E1 uses agentA twice via apikey.
+    _request(
+        model, "2026-01-01 00:10:00", user_agent="agentA", user_ip_id=cred.id, ip_id=10,
+        input_token_cnt=10, output_token_cnt=5, final_prefix_cache=2,
+    )
+    _request(
+        model, "2026-01-01 00:20:00", user_agent="agentA", user_ip_id=cred.id, ip_id=10,
+        input_token_cnt=20, output_token_cnt=7, final_prefix_cache=3,
+    )
+    # E2 uses agentA once, resolved via its bound IP.
+    _request(
+        model, "2026-01-01 00:30:00", user_agent="agentA", user_ip_id=0, ip_id=11,
+        input_token_cnt=5, output_token_cnt=1, final_prefix_cache=1,
+    )
+    # E1 uses agentB once.
+    _request(
+        model, "2026-01-01 00:40:00", user_agent="agentB", user_ip_id=cred.id, ip_id=10,
+        input_token_cnt=100, output_token_cnt=50, final_prefix_cache=10,
+    )
+    # Failed and internal rows are excluded.
+    _request(
+        model, "2026-01-01 00:50:00", task_status="failed", user_agent="agentC",
+        user_ip_id=cred.id, ip_id=10, input_token_cnt=999, output_token_cnt=999,
+    )
+    _request(
+        model, "2026-01-01 00:55:00", user_agent="llm-choosing", user_ip_id=0, ip_id=0,
+        input_token_cnt=999, output_token_cnt=999,
+    )
+
+    response = client.get(
+        "/api/user_agent_usage_stats",
+        {"start_time": "2026-01-01 00:00:00", "end_time": "2026-01-01 01:00:00"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["start_time"] == "2026-01-01 00:00:00"
+    assert body["end_time"] == "2026-01-01 01:00:00"
+    assert body["stats"] == {
+        "agentA": {
+            "input_token_cnt": 35,
+            "output_token_cnt": 13,
+            "final_prefix_cache": 6,
+            "user_count": 2,
+            "request_count": 3,
+        },
+        "agentB": {
+            "input_token_cnt": 100,
+            "output_token_cnt": 50,
+            "final_prefix_cache": 10,
+            "user_count": 1,
+            "request_count": 1,
+        },
+    }
+
+
+def test_user_agent_usage_stats_requires_time_range():
+    client = Client()
+
+    response = client.get("/api/user_agent_usage_stats")
+
+    assert response.status_code == 400
+
+
+def test_user_token_stats_groups_tokens_by_employee_with_fuzzy_user_agent_filter():
+    client = Client()
+    model = Model.objects.create(model_name="model-a", concurrent_limit=3)
+    cred = UserIP.objects.create(ip_id=0, apikey="key1", employee_no="E1")
+    UserIP.objects.create(ip_id=11, apikey="", employee_no="E2")
+
+    _request(
+        model, "2026-01-01 00:10:00", user_agent="opencode/1.2.3", user_ip_id=cred.id, ip_id=10,
+        input_token_cnt=10, output_token_cnt=5, final_prefix_cache=2,
+    )
+    _request(
+        model, "2026-01-01 00:20:00", user_agent="claude-cli/0.5", user_ip_id=cred.id, ip_id=10,
+        input_token_cnt=20, output_token_cnt=7, final_prefix_cache=3,
+    )
+    _request(
+        model, "2026-01-01 00:30:00", user_agent="opencode/1.3.0", user_ip_id=0, ip_id=11,
+        input_token_cnt=5, output_token_cnt=1, final_prefix_cache=1,
+    )
+    _request(
+        model, "2026-01-01 00:40:00", task_status="failed", user_agent="opencode/1.2.3",
+        user_ip_id=cred.id, ip_id=10, input_token_cnt=999, output_token_cnt=999,
+    )
+    _request(
+        model, "2026-01-01 00:50:00", user_agent="opencode/1.2.3", user_ip_id=0, ip_id=0,
+        input_token_cnt=999, output_token_cnt=999,
+    )
+
+    params = {"start_time": "2026-01-01 00:00:00", "end_time": "2026-01-01 01:00:00"}
+    response = client.get("/api/user_token_stats", params)
+    assert response.status_code == 200
+    assert response.json()["stats"] == {
+        "E1": {"input_token_cnt": 30, "output_token_cnt": 12, "final_prefix_cache": 5},
+        "E2": {"input_token_cnt": 5, "output_token_cnt": 1, "final_prefix_cache": 1},
+    }
+
+    filtered = client.get("/api/user_token_stats", {**params, "user_agent": "OPENCODE"})
+    assert filtered.status_code == 200
+    assert filtered.json()["user_agent"] == "OPENCODE"
+    assert filtered.json()["stats"] == {
+        "E1": {"input_token_cnt": 10, "output_token_cnt": 5, "final_prefix_cache": 2},
+        "E2": {"input_token_cnt": 5, "output_token_cnt": 1, "final_prefix_cache": 1},
+    }
 
 
 def test_user_agent_stats_rejects_reversed_time_range():
