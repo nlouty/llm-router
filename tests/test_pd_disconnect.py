@@ -238,6 +238,49 @@ class TestStreamDecodeDisconnect:
         # The generator owned the scope and closed it when streaming ended.
         assert scope.stop_event.is_set()
 
+    def test_both_response_ids_are_on_the_row_when_the_client_goes_mid_stream(self, monkeypatch):
+        # Issue #383: the prefill id was written at prefill completion, the
+        # decode id with the stream's first frame — so the finished 499 row
+        # still carries the full pair for the vllm-ascend logs.
+        prefiller = Server.objects.create(
+            base_url="http://p.example", role="prefiller", group_id="g1"
+        )
+        decoder = Server.objects.create(
+            base_url="http://d.example", role="decoder", group_id="g1"
+        )
+        record = _record(stream=True)
+        scope = _scope()
+        svc, attempt, _ledger = _make_svc(
+            monkeypatch, prefiller=prefiller, record=record, context=_context(record), scope=scope, stream=True
+        )
+        frame = b'data: {"id":"chatcmpl-decode","choices":[{"delta":{"content":"hi"}}]}\n\n'
+
+        def fake_request(self_inner, method, url, **kwargs):
+            upstream = MagicMock()
+            upstream.status_code = 200
+
+            def iter_content(chunk_size=8192):
+                yield frame
+                scope.disconnect_event.set()
+                raise requests.exceptions.ConnectionError("watcher aborted socket")
+
+            upstream.iter_content = iter_content
+            return upstream
+
+        monkeypatch.setattr(CancellableUpstreamRequest, "request", fake_request)
+        monkeypatch.setattr(svc, "_do_prefill", lambda *a, **k: ({"id": "chatcmpl-prefill"}, 11, 0))
+        monkeypatch.setattr(
+            ServerRepository, "pick_least_tokens_decoder",
+            classmethod(lambda cls, group, attempted: decoder),
+        )
+
+        handoff = svc.open_stream(attempt, b'{"messages":[]}')
+        assert list(handoff.iterator) == [frame]
+
+        record.refresh_from_db()
+        assert record.task_status == "agent_disconnected"
+        assert record.vllm_id == "P: chatcmpl-prefill -- D: chatcmpl-decode"
+
 
 @pytest.mark.django_db
 class TestSingleNodeStreamDisconnect:

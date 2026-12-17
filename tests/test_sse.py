@@ -96,3 +96,47 @@ def test_incremental_usage_matches_parse_sse_usage_counts():
     accumulator = SseUsageAccumulator()
     accumulator.feed(payload)
     assert usage_counts(accumulator.flush()) == parse_sse_usage(payload) == (21, 22, 23)
+
+
+# --------------------------------------------------------------------------
+# The response id (issue #383): the first data: frame carrying an ``id``
+# names the stream, whatever split the chunks arrive in and whatever happens
+# to the stream afterwards.
+# --------------------------------------------------------------------------
+
+def test_accumulator_keeps_the_first_response_id():
+    accumulator = SseUsageAccumulator()
+    accumulator.feed(
+        b'data: {"id":"chatcmpl-first","choices":[{"delta":{"content":"a"}}]}\n\n'
+        b'data: {"id":"chatcmpl-second","choices":[{"delta":{"content":"b"}}]}\n\n'
+        b'data: {"id":"chatcmpl-second","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":2}}\n\n'
+        b'data: [DONE]\n\n'
+    )
+    assert accumulator.response_id == "chatcmpl-first"
+    assert usage_counts(accumulator.flush()) == (1, 2, 0)
+
+
+def test_accumulator_response_id_is_known_once_its_line_completes_across_chunks():
+    frame = b'data: {"id":"chatcmpl-split","choices":[]}\n\n'
+    head, tail = frame[:frame.index(b"\n")], frame[frame.index(b"\n"):]   # the line's end starts the tail
+    accumulator = SseUsageAccumulator()
+    for byte in head:
+        accumulator.feed(bytes([byte]))
+    assert accumulator.response_id is None          # the data: line is still incomplete
+    accumulator.feed(tail)
+    assert accumulator.response_id == "chatcmpl-split"
+    assert accumulator.usage is None                 # nothing terminal happened yet
+    assert accumulator.flush() is None
+    assert accumulator.response_id == "chatcmpl-split"
+
+
+def test_accumulator_response_id_none_without_a_usable_id():
+    accumulator = SseUsageAccumulator()
+    accumulator.feed(b'data: {"choices":[{"delta":{"content":"x"}}]}\n\ndata: [DONE]\n\n')
+    assert accumulator.response_id is None
+    accumulator = SseUsageAccumulator()
+    accumulator.feed(b'data: {"id":""}\n\ndata: {"id":7}\n\n')
+    assert accumulator.response_id is None
+    accumulator = SseUsageAccumulator()
+    accumulator.feed(b'data: nope\n\ndata: {"id":"chatcmpl-after-garbage"}\n\n')
+    assert accumulator.response_id == "chatcmpl-after-garbage"

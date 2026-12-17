@@ -46,6 +46,7 @@ class SseUsageAccumulator:
         self._decoder = codecs.getincrementaldecoder("utf-8")("ignore")
         self._carry = ""
         self._usage: dict | None = None
+        self._response_id: str | None = None
         self._finalized = False
 
     def feed(self, chunk: bytes) -> None:
@@ -83,6 +84,13 @@ class SseUsageAccumulator:
         """The last usage object seen so far (without finalizing)."""
         return self._usage
 
+    @property
+    def response_id(self) -> str | None:
+        """The ``id`` of the first ``data:`` frame that carried one (issue
+        #383) — known as soon as the stream's first frame arrived, whatever
+        happens to the stream afterwards. None while no frame carried an id."""
+        return self._response_id
+
     def _scan_line(self, line: str) -> None:
         stripped = line.strip()
         if not stripped.startswith("data:"):
@@ -94,8 +102,28 @@ class SseUsageAccumulator:
             obj = json.loads(payload)
         except json.JSONDecodeError:
             return
-        if isinstance(obj, dict) and isinstance(obj.get("usage"), dict):
+        if not isinstance(obj, dict):
+            return
+        if self._response_id is None:
+            self._response_id = response_id_of(obj)
+        if isinstance(obj.get("usage"), dict):
             self._usage = obj["usage"]
+
+
+def response_id_of(data: dict | None) -> str | None:
+    """The upstream response ``id`` of a parsed JSON body (issue #383): a
+    non-empty string, else None. Every vllm-ascend response carries one; it
+    is the handle for tracing the request on the vllm-ascend side."""
+    value = (data or {}).get("id")
+    if isinstance(value, str) and value:
+        return value
+    return None
+
+
+def find_json_id(content: bytes) -> str | None:
+    """The ``id`` of a JSON response body, or None when the body is not a
+    JSON object or carries no usable id (error bodies never do)."""
+    return response_id_of(load_json_object(content))
 
 
 def usage_counts(usage: dict | None) -> tuple[int, int, int]:
@@ -158,6 +186,17 @@ def usage_from_json(content: bytes) -> Usage:
         return Usage()
     prompt, completion, cached = usage_counts(usage)
     return Usage(prompt, completion, cached, reported=True)
+
+
+def usage_and_id_from_json(content: bytes) -> tuple[Usage, str | None]:
+    """``(usage, response id)`` of a JSON response body in one parse (the
+    eager paths fill both ``AttemptDetails`` fields from the same body)."""
+    data = load_json_object(content)
+    usage = data.get("usage") if isinstance(data, dict) else None
+    if not isinstance(usage, dict):
+        return Usage(), response_id_of(data)
+    prompt, completion, cached = usage_counts(usage)
+    return Usage(prompt, completion, cached, reported=True), response_id_of(data)
 
 
 def usage_from_sse(chunks: bytes | Sequence[bytes] | str) -> Usage:

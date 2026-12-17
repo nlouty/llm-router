@@ -250,9 +250,13 @@ class StreamCallbacks(Protocol):
     The split preserves today's ordering: the client sees the frame, then the
     record is finished. ``on_client_closed`` finishes inline because no frame
     is sent to a client that is gone. TTFT is the attempt's concern: it is
-    told about the first chunk and computes the latency from ``send_time``."""
+    told about the first chunk and computes the latency from ``send_time``.
+    ``on_response_id`` runs once per relay, with the ``id`` of the first
+    ``data:`` frame that carried one (issue #383), before that frame is
+    forwarded — so the id is on the row whatever happens to the stream next."""
 
     def on_first_chunk(self) -> None: ...
+    def on_response_id(self, response_id: str) -> None: ...
     def on_success(self, usage: dict | None) -> None: ...
     def on_total_timeout(self) -> None: ...
     def finish_total_timeout(self) -> None: ...
@@ -285,6 +289,7 @@ def relay_sse(
     usage_parser = SseUsageAccumulator()
     tail = _BoundedChunkBuffer()
     first_chunk_seen = False
+    response_id_announced = False
     try:
         deadline = request_start + total_timeout
         for chunk in upstream.iter_content(chunk_size=8192):
@@ -305,6 +310,13 @@ def relay_sse(
                 # (including cached_tokens) must keep seeing those bytes.
                 usage_parser.feed(chunk)
                 tail.append(chunk)
+                # The first frame naming the response is announced before it
+                # is forwarded (and before a tap may abort on it), so the
+                # id reaches the row even if this very frame ends the stream.
+                response_id = usage_parser.response_id
+                if response_id and not response_id_announced:
+                    response_id_announced = True
+                    callbacks.on_response_id(response_id)
                 forwarded = tap.on_chunk(chunk) if tap is not None else chunk
                 if forwarded is not None:
                     yield forwarded

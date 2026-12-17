@@ -234,6 +234,10 @@ class RequestRecord(TimestampedSoftDeleteModel):
     decode_latency = models.BigIntegerField(blank=True, null=True)
     session = models.CharField(max_length=255, blank=True, null=True)
     zone = models.CharField(max_length=10, default="YELLOW")
+    # The upstream response ``id`` (issue #383): a plain id for single-node
+    # and external requests, ``P: <prefill id>`` / ``P: <prefill id> -- D:
+    # <decode id>`` for PD requests (the ``target_pod_ip`` grammar).
+    vllm_id = models.CharField(max_length=200, blank=True, null=True)
 
     class Meta:
         managed = False

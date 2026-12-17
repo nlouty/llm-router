@@ -136,6 +136,7 @@ class Attempt:
                 attempt_count=ctx.state.attempts,
                 router_result=ctx.router_result,
                 success_note=request_non_utf8_fail_reason(ctx.body),
+                vllm_id=result.details.response_id,
             )
             self._release()
             self._vip_after_finish()
@@ -373,6 +374,14 @@ class AttemptStreamCallbacks:
         self.a.ttft_ms = int((now - self.a.ctx.record.send_time).total_seconds() * 1000)
         # Persist immediately: ttft must survive any later failure.
         self.a.ledger.record_ttft(self.a.ttft_ms)
+
+    def on_response_id(self, response_id: str) -> None:
+        # The stream's first ``data:`` frame named the upstream response:
+        # persist its id now (issue #383), like ttft, so a later timeout or
+        # disconnect still leaves the handle for the vllm-ascend logs on the
+        # row. Single-node streams store the bare id; the PD callbacks
+        # compose the ``P: … -- D: …`` pair.
+        self.a.ledger.record_vllm_id(response_id)
 
     def on_success(self, usage: dict | None) -> None:
         if is_fake_success(self.a.ctx.path, usage):
