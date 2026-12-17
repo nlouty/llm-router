@@ -92,6 +92,7 @@ class RequestRepository:
         vip: bool = False,
         estimate_tokens: int = 0,
         session: str | None = None,
+        zone: str = "YELLOW",
     ) -> RequestRecord:
         return RequestRecord.objects.create(
             user_ip_id=user_ip_id,
@@ -110,6 +111,7 @@ class RequestRepository:
             last_match=None,
             estimate_tokens=estimate_tokens,
             session=(session or "")[:255] or None,
+            zone=(zone or "YELLOW")[:10],
         )
 
     @staticmethod
@@ -123,6 +125,7 @@ class RequestRepository:
         user_ip_id: int = 0,
         vip: bool = False,
         estimate_tokens: int = 0,
+        zone: str = "YELLOW",
     ) -> RequestRecord:
         now = timezone.now()
         return RequestRecord.objects.create(
@@ -145,6 +148,7 @@ class RequestRepository:
             final_prefix_cache=0,
             last_match=None,
             estimate_tokens=estimate_tokens,
+            zone=(zone or "YELLOW")[:10],
         )
 
     @staticmethod

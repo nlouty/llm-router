@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from router.utils.headers import (
     build_upstream_headers,
     filter_request_headers,
+    request_zone,
     requests_new_server,
 )
 
@@ -69,6 +70,27 @@ def test_requests_new_server_matches_the_exact_directive_under_any_header_case()
     assert requests_new_server({"AI-SSSC-HARNESS": "RETRY-WITH-NEW-SERVER"})
     assert requests_new_server({"ai-sssc-harness": "RETRY-WITH-NEW-SERVER"})
     assert requests_new_server({"Content-Type": "x", "Ai-Sssc-Harness": " RETRY-WITH-NEW-SERVER "})
+
+
+def test_request_zone_marks_green_only_for_exact_header_value_under_any_name_case():
+    # Issue #382: header name is HTTP case-insensitive, value is exact GREEN
+    # (surrounding whitespace trimmed like HTTP OWS).
+    assert request_zone({"AI-SSSC-ZONE": "GREEN"}) == "GREEN"
+    assert request_zone({"ai-sssc-zone": "GREEN"}) == "GREEN"
+    assert request_zone({"Content-Type": "x", "Ai-Sssc-Zone": " GREEN "}) == "GREEN"
+
+
+def test_request_zone_defaults_to_yellow_for_every_other_value_and_absence():
+    assert request_zone({"AI-SSSC-ZONE": "green"}) == "YELLOW"
+    assert request_zone({"AI-SSSC-ZONE": "Green"}) == "YELLOW"
+    assert request_zone({"AI-SSSC-ZONE": "YELLOW"}) == "YELLOW"
+    assert request_zone({"AI-SSSC-ZONE": "GREEN,YELLOW"}) == "YELLOW"
+    assert request_zone({"AI-SSSC-ZONE": "GREENX"}) == "YELLOW"
+    assert request_zone({"AI-SSSC-ZONE": ""}) == "YELLOW"
+    assert request_zone({"AI-SSSC-ZONE": None}) == "YELLOW"
+    assert request_zone({"X-Other": "GREEN"}) == "YELLOW"
+    assert request_zone({}) == "YELLOW"
+    assert request_zone(None) == "YELLOW"
 
 
 def test_requests_new_server_ignores_every_other_value_and_absence():

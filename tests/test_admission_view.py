@@ -29,6 +29,49 @@ def test_deprecated_model_returns_400():
     assert record.fail_reason == data["error"]["message"]
 
 @pytest.mark.django_db
+def test_zone_header_is_recorded_on_blocked_and_processing_rows():
+    # Issue #382: AI-SSSC-ZONE: GREEN marks GREEN; absent or other values are YELLOW.
+    Model.objects.create(model_name="deprecated-zone-model", deprecation="use something else")
+    Model.objects.create(model_name="zone-model", max_tokens=65536)
+    client = Client()
+
+    response = client.post(
+        "/v1/chat/completions",
+        data=json.dumps({"model": "deprecated-zone-model"}),
+        content_type="application/json",
+        HTTP_AI_SSSC_ZONE="GREEN",
+    )
+    assert response.status_code == 400
+    from router.models import RequestRecord
+    assert RequestRecord.objects.last().zone == "GREEN"
+
+    client.post(
+        "/v1/chat/completions",
+        data=json.dumps({"model": "deprecated-zone-model"}),
+        content_type="application/json",
+    )
+    assert RequestRecord.objects.last().zone == "YELLOW"
+
+    response = client.post(
+        "/v1/chat/completions",
+        data=json.dumps({"model": "zone-model", "max_tokens": 10}),
+        content_type="application/json",
+        HTTP_AI_SSSC_ZONE="GREEN",
+    )
+    assert response.status_code != 400, response.content
+    assert RequestRecord.objects.last().zone == "GREEN"
+
+    response = client.post(
+        "/v1/chat/completions",
+        data=json.dumps({"model": "zone-model", "max_tokens": 10}),
+        content_type="application/json",
+        HTTP_AI_SSSC_ZONE="green",
+    )
+    assert response.status_code != 400
+    assert RequestRecord.objects.last().zone == "YELLOW"
+
+
+@pytest.mark.django_db
 def test_max_tokens_fail_reason_matches():
     Model.objects.create(model_name="expensive-model", max_tokens=10)
     

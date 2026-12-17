@@ -44,6 +44,7 @@ from router.observability.context import clear_request_id, set_request_id
 from router.observability.request_log import flush_request_log
 from router.utils.errors import error_response
 from router.utils.session import extract_session_id
+from router.utils.headers import request_zone
 
 logger = logging.getLogger(__name__)
 # Same topology the former views.proxy logger had: INFO and below go to the
@@ -140,6 +141,7 @@ class AdmissionGate:
             )
             return error_response(501, message, "not_implemented")
         user_agent = request.headers.get("User-Agent", "")
+        zone = request_zone(dict(request.headers))
         ip: Ips | None = None
         model: Model | None = None
         parsed = None
@@ -149,7 +151,7 @@ class AdmissionGate:
                 body = request.body
         except RequestDataTooBig:
             message = "Request body exceeds the maximum allowed size"
-            RequestRepository.create_blocked(None, 0, None, user_agent, 413, message)
+            RequestRepository.create_blocked(None, 0, None, user_agent, 413, message, zone=zone)
             return error_response(413, message, "request_too_large")
         except Exception:  # noqa: BLE001
             return HttpResponse(status=499)
@@ -175,7 +177,7 @@ class AdmissionGate:
             # refused outright rather than downgraded to IP-based admission.
             if identity.invalid_apikey:
                 message = "API key is invalid or revoked"
-                RequestRepository.create_blocked(ip.id, 0, None, user_agent, 403, message)
+                RequestRepository.create_blocked(ip.id, 0, None, user_agent, 403, message, zone=zone)
                 return error_response(403, message, "invalid_apikey")
 
             admission = AdmissionService()
@@ -193,7 +195,7 @@ class AdmissionGate:
                         identity.employee_no,
                     )
                     message = "API key is invalid or revoked"
-                    RequestRepository.create_blocked(ip.id, 0, None, user_agent, 403, message, user_ip_id=identity.user_ip_id)
+                    RequestRepository.create_blocked(ip.id, 0, None, user_agent, 403, message, user_ip_id=identity.user_ip_id, zone=zone)
                     return error_response(403, message, "invalid_apikey")
 
             vip_channel = is_vip_channel(request)
@@ -202,19 +204,19 @@ class AdmissionGate:
             if not identity.is_apikey:
                 if vip_channel and not ip.vip:
                     message = vip_port_closed_message(request)
-                    RequestRepository.create_blocked(ip.id, 0, None, user_agent, 503, message, user_ip_id=identity.user_ip_id)
+                    RequestRepository.create_blocked(ip.id, 0, None, user_agent, 503, message, user_ip_id=identity.user_ip_id, zone=zone)
                     return error_response(503, message, "service_unavailable")
 
                 permission = admission.check_permission(identity)
                 if not permission.allowed:
                     message = permission.message or "Access denied, you do not have permission"
-                    RequestRepository.create_blocked(ip.id, 0, None, user_agent, 403, message, user_ip_id=identity.user_ip_id)
+                    RequestRepository.create_blocked(ip.id, 0, None, user_agent, 403, message, user_ip_id=identity.user_ip_id, zone=zone)
                     return error_response(permission.status_code, message, permission.error_type or "permission_denied")
 
             blocked, version = OpencodeVersionService.should_block(user_agent)
             if blocked:
                 message = f"Your opencode version ({version}) is no longer supported. Please upgrade opencode to latest version."
-                RequestRepository.create_blocked(ip.id, 0, None, user_agent, 403, message, user_ip_id=identity.user_ip_id)
+                RequestRepository.create_blocked(ip.id, 0, None, user_agent, 403, message, user_ip_id=identity.user_ip_id, zone=zone)
                 return error_response(403, message, "version_too_old")
 
             # GET /v1/models is answered locally with the per-user, per-port
@@ -255,25 +257,25 @@ class AdmissionGate:
             if target_override is None:
                 if input_model_name and not input_is_auto and model is None:
                     message = f"Model {input_model_name} is not supported."
-                    RequestRepository.create_blocked(ip.id, 0, parsed.stream, user_agent, 400, message, user_ip_id=identity.user_ip_id, estimate_tokens=parsed.estimated_full_body_tokens)
+                    RequestRepository.create_blocked(ip.id, 0, parsed.stream, user_agent, 400, message, user_ip_id=identity.user_ip_id, estimate_tokens=parsed.estimated_full_body_tokens, zone=zone)
                     return error_response(400, message, "invalid_request_error")
 
                 if model and model.deprecation and not vip_channel:
                     message = model.deprecation
-                    RequestRepository.create_blocked(ip.id, model.id, parsed.stream, user_agent, 400, message, user_ip_id=identity.user_ip_id, estimate_tokens=parsed.estimated_full_body_tokens)
+                    RequestRepository.create_blocked(ip.id, model.id, parsed.stream, user_agent, 400, message, user_ip_id=identity.user_ip_id, estimate_tokens=parsed.estimated_full_body_tokens, zone=zone)
                     return error_response(400, message, "invalid_request_error")
 
                 max_token_check = admission.check_max_tokens(parsed.max_tokens, model, is_auto=is_auto)
                 if not max_token_check.allowed:
                     message = max_token_check.message or "invalid request"
-                    RequestRepository.create_blocked(ip.id, model.id if model else 0, parsed.stream, user_agent, 400, message, user_ip_id=identity.user_ip_id, estimate_tokens=parsed.estimated_full_body_tokens)
+                    RequestRepository.create_blocked(ip.id, model.id if model else 0, parsed.stream, user_agent, 400, message, user_ip_id=identity.user_ip_id, estimate_tokens=parsed.estimated_full_body_tokens, zone=zone)
                     return error_response(max_token_check.status_code, message, max_token_check.error_type or "invalid_request_error")
 
                 if not vip_channel:
                     concurrency = admission.check_concurrency(ip, model, is_auto=is_auto, identity=identity)
                     if not concurrency.allowed:
                         message = concurrency.message or "concurrent limit exceeded"
-                        RequestRepository.create_blocked(ip.id, model.id if model else 0, parsed.stream, user_agent, 429, message, user_ip_id=identity.user_ip_id, estimate_tokens=parsed.estimated_full_body_tokens)
+                        RequestRepository.create_blocked(ip.id, model.id if model else 0, parsed.stream, user_agent, 429, message, user_ip_id=identity.user_ip_id, estimate_tokens=parsed.estimated_full_body_tokens, zone=zone)
                         return error_response(concurrency.status_code, message, concurrency.error_type or "concurrent_limit_exceeded")
 
             session = extract_session_id(dict(request.headers)) if normalized_path == "chat/completions" else None
@@ -285,6 +287,7 @@ class AdmissionGate:
                 user_ip_id=identity.user_ip_id,
                 estimate_tokens=parsed.estimated_full_body_tokens,
                 session=session,
+                zone=zone,
             )
             return AdmittedRequest(
                 django_request=request,
@@ -315,7 +318,7 @@ class AdmissionGate:
         is_stream = parsed.stream if parsed else None
         estimate_tokens = parsed.estimated_full_body_tokens if parsed is not None else 0
         user_ip_id = identity.user_ip_id if identity is not None else 0
-        record = RequestRepository.create_blocked(ip_id, model_id, is_stream, user_agent, 502, fail_reason, user_ip_id=user_ip_id, estimate_tokens=estimate_tokens)
+        record = RequestRepository.create_blocked(ip_id, model_id, is_stream, user_agent, 502, fail_reason, user_ip_id=user_ip_id, estimate_tokens=estimate_tokens, zone=request_zone(dict(request.headers)))
         # install_pd_handler routes records to the per-request file when a
         # request_id is in context. Emit the summary at ERROR so it also
         # reaches the main log (one line); emit the traceback at DEBUG so only

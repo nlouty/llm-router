@@ -233,6 +233,7 @@ class RequestRecord(TimestampedSoftDeleteModel):
     prefill_latency = models.BigIntegerField(blank=True, null=True)
     decode_latency = models.BigIntegerField(blank=True, null=True)
     session = models.CharField(max_length=255, blank=True, null=True)
+    zone = models.CharField(max_length=10, default="YELLOW")
 
     class Meta:
         managed = False
