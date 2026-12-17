@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import defaultdict
 from datetime import datetime, timedelta
 from http import HTTPStatus
 
@@ -50,6 +51,42 @@ def employee_scope_q(employee_no: str) -> models.Q | None:
     if not user_ip_ids and not ip_ids:
         return None
     return concurrency_scope_q(sorted(user_ip_ids), sorted(ip_ids))
+
+
+def resolve_group_employee_numbers(groups: list[dict]) -> list[tuple[dict, str]]:
+    """Resolve the employee number for each grouped request row.
+
+    Priority matches ``summarize_success_by_employee_and_ip``: the request's
+    apikey row employee number first, then the IP's valid ``user_ips`` row,
+    else ``"stale"``. Soft-deleted credential rows are treated as absent.
+    """
+    from router.models import UserIP
+
+    user_ip_ids = sorted({row.get("user_ip_id") for row in groups if row.get("user_ip_id")})
+    ip_ids = sorted({row.get("ip_id") for row in groups if row.get("ip_id")})
+    credentials_map = {
+        obj.id: obj
+        for obj in UserIP.objects.filter(id__in=user_ip_ids, deleted_at__isnull=True)
+    }
+    ip_user_map = {
+        obj.ip_id: obj
+        for obj in UserIP.objects.filter(
+            ip_id__in=ip_ids, is_valid=True, deleted_at__isnull=True
+        )
+    }
+
+    resolved = []
+    for row in groups:
+        credential = credentials_map.get(row.get("user_ip_id"))
+        ip_user = ip_user_map.get(row.get("ip_id"))
+        if credential is not None and credential.apikey and credential.employee_no:
+            employee_no = credential.employee_no
+        elif ip_user is not None and ip_user.employee_no:
+            employee_no = ip_user.employee_no
+        else:
+            employee_no = "stale"
+        resolved.append((row, employee_no))
+    return resolved
 
 
 def concurrency_scope_q(user_ip_ids: list[int] | None, ip_ids: list[int] | None) -> models.Q:
@@ -507,6 +544,106 @@ class RequestRepository:
             key = row["user_agent"] or ""
             counts[key] = counts.get(key, 0) + row["count"]
         return counts
+
+    @staticmethod
+    def summarize_success_by_user_agent(start: datetime, end: datetime) -> dict[str, dict]:
+        """Per-user_agent usage summary for successful external requests.
+
+        Groups by raw ``user_agent`` and reports token sums, request count and
+        distinct user count. Users are deduplicated by resolved employee
+        number (apikey row first, then the IP's ``user_ips`` row, else
+        ``"stale"``), matching ``summarize_success_by_employee_and_ip``.
+        Internal routing rows (``ip_id = 0``) are excluded.
+        """
+        groups = list(
+            RequestRepository.external_requests()
+            .filter(
+                send_time__gte=start,
+                send_time__lte=end,
+                task_status="success",
+                ip_id__isnull=False,
+            )
+            .values("user_agent", "user_ip_id", "ip_id")
+            .annotate(
+                request_count=models.Count("id"),
+                input_token_cnt=models.Sum("input_token_cnt"),
+                output_token_cnt=models.Sum("output_token_cnt"),
+                final_prefix_cache=models.Sum("final_prefix_cache"),
+            )
+        )
+        if not groups:
+            return {}
+
+        stats: dict[str, dict] = {}
+        users_by_agent: dict[str, set[str]] = defaultdict(set)
+        for row, employee_no in resolve_group_employee_numbers(groups):
+            key = row["user_agent"] or ""
+            entry = stats.setdefault(
+                key,
+                {
+                    "input_token_cnt": 0,
+                    "output_token_cnt": 0,
+                    "final_prefix_cache": 0,
+                    "user_count": 0,
+                    "request_count": 0,
+                },
+            )
+            entry["input_token_cnt"] += row["input_token_cnt"] or 0
+            entry["output_token_cnt"] += row["output_token_cnt"] or 0
+            entry["final_prefix_cache"] += row["final_prefix_cache"] or 0
+            entry["request_count"] += row["request_count"]
+            users_by_agent[key].add(employee_no)
+
+        for key, entry in stats.items():
+            entry["user_count"] = len(users_by_agent[key])
+        return stats
+
+    @staticmethod
+    def summarize_success_tokens_by_user(
+        start: datetime,
+        end: datetime,
+        user_agent: str | None = None,
+    ) -> dict[str, dict]:
+        """Per-user token sums for successful external requests.
+
+        Users are keyed by resolved employee number (apikey row first, then the
+        IP's ``user_ips`` row, else ``"stale"``). ``user_agent`` optionally
+        filters requests by case-insensitive substring match. Internal routing
+        rows (``ip_id = 0``) are excluded.
+        """
+        qs = RequestRepository.external_requests().filter(
+            send_time__gte=start,
+            send_time__lte=end,
+            task_status="success",
+            ip_id__isnull=False,
+        )
+        if user_agent:
+            qs = qs.filter(user_agent__icontains=user_agent)
+
+        groups = list(
+            qs.values("user_ip_id", "ip_id").annotate(
+                input_token_cnt=models.Sum("input_token_cnt"),
+                output_token_cnt=models.Sum("output_token_cnt"),
+                final_prefix_cache=models.Sum("final_prefix_cache"),
+            )
+        )
+        if not groups:
+            return {}
+
+        stats: dict[str, dict] = {}
+        for row, employee_no in resolve_group_employee_numbers(groups):
+            entry = stats.setdefault(
+                employee_no,
+                {
+                    "input_token_cnt": 0,
+                    "output_token_cnt": 0,
+                    "final_prefix_cache": 0,
+                },
+            )
+            entry["input_token_cnt"] += row["input_token_cnt"] or 0
+            entry["output_token_cnt"] += row["output_token_cnt"] or 0
+            entry["final_prefix_cache"] += row["final_prefix_cache"] or 0
+        return stats
 
     @staticmethod
     def average_latency_by_bucket(start: datetime, end: datetime, bucket_expr, model_id: int | None = None) -> dict:

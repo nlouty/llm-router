@@ -128,6 +128,8 @@ The range is inclusive. Bucketed endpoints choose granularity automatically: hou
 | `/api/model_latency_boxplot` | GET | `start_time`, `end_time` | `model_names` comma list | Per-model latency boxplot data. Drops latencies above 890 seconds from quartiles and reports their ratio. |
 | `/api/model_latency_stats` | GET | `start_time`, `end_time` | `model_names` comma list | Per-model latency percentile map (`100%`/`99%`/`95%`/`90%`/`75%`/`50%`/`25%`/`0%`) aggregated over the whole range. No bucketing, no 890s drop, no top-1% trim. |
 | `/api/user_agent_stats` | GET | `start_time`, `end_time` | `employee` (optional, employee number) | Successful request counts grouped by raw `user_agent`, as `{user_agent: count}`, descending. Excludes internal routing rows (`ip_id = 0`). The time range is required: `requests` has no index on `user_agent`, so an unbounded aggregate would sequential-scan the whole table. |
+| `/api/user_agent_usage_stats` | GET | `start_time`, `end_time` | | Per-`user_agent` token sums (`input_token_cnt`, `output_token_cnt`, `final_prefix_cache`), distinct user count and request count. Users deduplicated by resolved employee number; excludes internal routing rows (`ip_id = 0`). |
+| `/api/user_token_stats` | GET | `start_time`, `end_time` | `user_agent` (optional, case-insensitive substring match) | Per-user (resolved employee number) token sums: `input_token_cnt`, `output_token_cnt`, `final_prefix_cache`. Excludes internal routing rows (`ip_id = 0`). |
 | `/api/access_stats_by_department` | GET | `start_time`, `end_time` | `dept1`, `dept2`, `dept3`, `dept4`, `employee_no`, `user_name`, `ip`; use `all` or omit department params for any department. `employee_no`, `user_name`, `ip` support multiple values via comma-separated (`employee_no=EMP001,EMP002`) or repeated params (`employee_no=EMP001&employee_no=EMP002`) | Aggregates successful requests by `<employee_no, ip>` with token usage (count, prefix-cache, input, output). Employee number resolved from the request's apikey first, then the IP's, else `stale`. Filters by department levels and optional user/IP filters when provided. |
 
 ### Input Token Cache Statistics
@@ -164,6 +166,104 @@ Example:
 
 ```bash
 curl 'http://localhost:8001/api/model_request_count_by_period?model_name=test-model&start_time=2026-06-01%2000:00:00&end_time=2026-06-02%2023:59:59'
+```
+
+### User Agent Usage Statistics
+
+```http
+GET /api/user_agent_usage_stats
+```
+
+Aggregates successful external requests (`task_status="success"`, internal routing rows `ip_id = 0` excluded) in the `[start_time, end_time]` range by raw `user_agent` value.
+
+Query parameters (both required, Beijing time `YYYY-MM-DD HH:mm:ss`):
+
+- `start_time`: Start of the `send_time` range
+- `end_time`: End of the `send_time` range
+
+Per-`user_agent` metrics:
+
+- `input_token_cnt`: Sum of `requests.input_token_cnt`
+- `output_token_cnt`: Sum of `requests.output_token_cnt`
+- `final_prefix_cache`: Sum of `requests.final_prefix_cache`
+- `user_count`: Number of distinct users in this `user_agent`, deduplicated by resolved employee number (apikey row's employee number first, then the IP's `user_ips` row, else `"stale"`)
+- `request_count`: Number of successful requests
+
+Example request:
+
+```bash
+curl 'http://localhost:8001/api/user_agent_usage_stats?start_time=2026-06-24%2000:00:00&end_time=2026-06-25%2023:59:59'
+```
+
+Example response:
+
+```json
+{
+  "code": 200,
+  "start_time": "2026-06-24 00:00:00",
+  "end_time": "2026-06-25 23:59:59",
+  "stats": {
+    "opencode/1.2.3": {
+      "input_token_cnt": 1250000,
+      "output_token_cnt": 380000,
+      "final_prefix_cache": 940000,
+      "user_count": 12,
+      "request_count": 1520
+    },
+    "claude-cli/0.5": {
+      "input_token_cnt": 780000,
+      "output_token_cnt": 210000,
+      "final_prefix_cache": 512000,
+      "user_count": 5,
+      "request_count": 890
+    }
+  }
+}
+```
+
+### User Token Statistics
+
+```http
+GET /api/user_token_stats
+```
+
+Aggregates successful external requests (`task_status="success"`, internal routing rows `ip_id = 0` excluded) in the `[start_time, end_time]` range per user, where a user is the resolved employee number (apikey row's employee number first, then the IP's `user_ips` row, else `"stale"`).
+
+Query parameters:
+
+- `start_time` (required): Start of the `send_time` range, Beijing time `YYYY-MM-DD HH:mm:ss`
+- `end_time` (required): End of the `send_time` range, Beijing time `YYYY-MM-DD HH:mm:ss`
+- `user_agent` (optional): Case-insensitive substring match against the raw `requests.user_agent`
+
+Per-user metrics: `input_token_cnt`, `output_token_cnt`, `final_prefix_cache`.
+
+Example request with `user_agent` filter:
+
+```bash
+curl 'http://localhost:8001/api/user_token_stats?start_time=2026-06-24%2000:00:00&end_time=2026-06-25%2023:59:59&user_agent=opencode'
+```
+
+Example response:
+
+```json
+{
+  "code": 200,
+  "start_time": "2026-06-24 00:00:00",
+  "end_time": "2026-06-25 23:59:59",
+  "user_agent": "opencode",
+  "stats": {
+    "EMP001": {
+      "input_token_cnt": 1250000,
+      "output_token_cnt": 380000,
+      "final_prefix_cache": 940000
+    },
+    "EMP002": {
+      "input_token_cnt": 780000,
+      "output_token_cnt": 210000,
+      "final_prefix_cache": 512000
+    }
+  }
+}
 ```
 
 ## Model Catalog APIs

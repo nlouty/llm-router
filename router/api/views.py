@@ -691,6 +691,68 @@ def user_agent_stats(request):
 
 
 @require_http_methods(["GET"])
+def user_agent_usage_stats(request):
+    """按 user_agent 统计成功外部请求的 token 用量、使用人数和请求条数。
+
+    查询参数（必填）：
+    - start_time / end_time: 北京时间（YYYY-MM-DD HH:mm:ss），过滤 send_time
+
+    返回：
+    - stats: {user_agent: {input_token_cnt, output_token_cnt,
+      final_prefix_cache, user_count, request_count}}
+      使用人数按解析后的工号去重；不含内部路由行（ip_id=0）
+    """
+    parsed = _time_range_or_error(request)
+    if isinstance(parsed, JsonResponse):
+        return parsed
+    start, end = parsed
+
+    stats = RequestRepository.summarize_success_by_user_agent(start, end)
+
+    return JsonResponse(
+        {
+            "code": 200,
+            "start_time": start.astimezone(BEIJING_TZ).strftime(TIME_FORMAT),
+            "end_time": end.astimezone(BEIJING_TZ).strftime(TIME_FORMAT),
+            "stats": stats,
+        }
+    )
+
+
+@require_http_methods(["GET"])
+def user_token_stats(request):
+    """按用户（解析后的工号）统计成功外部请求的 token 用量。
+
+    查询参数：
+    - start_time / end_time: 必填，北京时间（YYYY-MM-DD HH:mm:ss），过滤 send_time
+    - user_agent: 可选，按 user_agent 模糊匹配（不区分大小写子串匹配）
+
+    返回：
+    - stats: {employee_no: {input_token_cnt, output_token_cnt, final_prefix_cache}}
+      工号解析优先级：apikey 工号 > IP 工号 > "stale"；不含内部路由行（ip_id=0）
+    """
+    parsed = _time_range_or_error(request)
+    if isinstance(parsed, JsonResponse):
+        return parsed
+    start, end = parsed
+
+    user_agent = request.GET.get("user_agent")
+    user_agent = user_agent.strip() if user_agent and user_agent.strip() else None
+
+    stats = RequestRepository.summarize_success_tokens_by_user(start, end, user_agent)
+
+    return JsonResponse(
+        {
+            "code": 200,
+            "start_time": start.astimezone(BEIJING_TZ).strftime(TIME_FORMAT),
+            "end_time": end.astimezone(BEIJING_TZ).strftime(TIME_FORMAT),
+            "user_agent": user_agent,
+            "stats": stats,
+        }
+    )
+
+
+@require_http_methods(["GET"])
 def model_latency_boxplot(request):
     parsed = _time_range_or_error(request)
     if isinstance(parsed, JsonResponse):
