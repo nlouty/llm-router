@@ -18,9 +18,12 @@ from router.repositories.requests import RequestRepository
 from router.repositories.servers import ServerRepository
 from router.utils import target as target_utils
 from router.utils.target import (
+    PD_DECODE_SEPARATOR,
     TARGET_MAX_LENGTH,
     duplicated_base_urls,
+    parse_pd_decode_target,
     parse_server_target,
+    pd_vllm_id,
     plain_target,
     qualified_target,
     server_target,
@@ -221,3 +224,17 @@ def test_target_server_parts_names_every_server_of_each_target_format():
         "http://a/v1#s3",
         "http://d/v1#s4",
     ]
+
+
+def test_pd_vllm_id_follows_the_target_grammar():
+    # Issue #383: one column for both legs' response ids, spelled like the
+    # target strings — prefill phase, decode phase, nothing known.
+    assert pd_vllm_id(None, None) is None
+    assert pd_vllm_id("", "") is None
+    assert pd_vllm_id("chatcmpl-p") == "P: chatcmpl-p"
+    assert pd_vllm_id("chatcmpl-p", "chatcmpl-d") == "P: chatcmpl-p -- D: chatcmpl-d"
+    # a decoder id without a prefill id stays self-describing
+    assert pd_vllm_id(None, "chatcmpl-d") == "D: chatcmpl-d"
+    # the separator is byte-identical to the target grammar's
+    assert PD_DECODE_SEPARATOR == " -- D: "
+    assert parse_pd_decode_target(pd_vllm_id("chatcmpl-p", "chatcmpl-d")) == "chatcmpl-d"

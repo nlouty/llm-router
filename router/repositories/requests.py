@@ -68,6 +68,10 @@ _EXTRA_STATUS_PHRASES = {
     499: "Client Closed Request",
 }
 
+# requests.vllm_id width (RequestRecord.vllm_id): a PD pair is ~92 chars with
+# vllm's 41-char ``chatcmpl-<uuid>`` ids.
+VLLM_ID_MAX_LENGTH = 200
+
 
 def _status_text(code: int) -> str:
     try:
@@ -166,6 +170,7 @@ class RequestRepository:
         router_result: str | None = None,
         ttft: int | None = None,
         success_note: str | None = None,
+        vllm_id: str | None = None,
     ) -> None:
         end_time = timezone.now()
         record.end_time = end_time
@@ -180,7 +185,10 @@ class RequestRepository:
         # whose prefill completed already holds the prefiller's final
         # prompt / cached-token counts (record_prefill, issue #330), and the
         # failure helpers — which pass no usage — must not reset them to 0
-        # when the decode phase fails afterwards.
+        # when the decode phase fails afterwards. ``vllm_id`` follows the
+        # same rule (issue #383): only a terminal write that saw the
+        # response's id touches the column, so a decode failure keeps the
+        # prefill leg's id written by record_prefill.
         if input_tokens:
             record.input_token_cnt = input_tokens
         if output_tokens:
@@ -200,6 +208,9 @@ class RequestRepository:
             "final_prefix_cache",
             "router_result",
         ]
+        if vllm_id:
+            record.vllm_id = vllm_id[:VLLM_ID_MAX_LENGTH]
+            update_fields.append("vllm_id")
         if target_pod_ip:
             record.target_pod_ip = target_pod_ip[:500]
             update_fields.append("target_pod_ip")
@@ -271,6 +282,19 @@ class RequestRepository:
         # failure (finish() never overwrites a non-NULL ttft).
         record.ttft = max(0, int(ttft_ms))
         record.save(update_fields=["ttft"])
+
+    @staticmethod
+    def record_vllm_id(record: RequestRecord, vllm_id: str | None) -> None:
+        """The upstream response id, written the moment it is known (issue
+        #383): a stream's first ``data:`` frame, so a later timeout or
+        disconnect leaves the id on the row. The caller passes the value in
+        its final grammar (plain id, or the PD ``P: … -- D: …`` form built by
+        ``pd_vllm_id``); a PD recompute round passes the new round's pair and
+        replaces the previous one."""
+        if not vllm_id:
+            return
+        record.vllm_id = vllm_id[:VLLM_ID_MAX_LENGTH]
+        record.save(update_fields=["vllm_id"])
 
     @staticmethod
     def cleanup_stale(

@@ -119,6 +119,10 @@ class Sequence:
     def finish_statuses(self) -> list[int]:
         return [c[1] for c in self.calls if c[0] == "finish"]
 
+    def finish_vllm_ids(self) -> list[str | None]:
+        """The ``vllm_id`` every terminal write carried (None: not written)."""
+        return [c[3] for c in self.calls if c[0] == "finish"]
+
 
 class SeqServerLedger:
     """``ServerLedger`` test double recording every accounting call in order."""
@@ -168,7 +172,7 @@ def seq(monkeypatch) -> Sequence:
     monkeypatch.setattr(RequestRepository, "record_ttft", staticmethod(lambda record, ms: seq.add("record_ttft", ms)))
     monkeypatch.setattr(
         RequestRepository, "finish",
-        staticmethod(lambda record, status, reason, *a, **k: seq.add("finish", status, reason)),
+        staticmethod(lambda record, status, reason, *a, **k: seq.add("finish", status, reason, k.get("vllm_id"))),
     )
     return seq
 
@@ -179,7 +183,14 @@ def _ctx(seq: Sequence, scope: DisconnectScope, ledger: SeqServerLedger) -> Requ
     record.model_choosing_latency = None
     record.send_time = timezone.now()
     record.router_result = None
-    record.save = lambda **kwargs: seq.add("save", tuple(kwargs.get("update_fields", ())))
+
+    def _save(**kwargs):
+        # ``save`` is the ledger's direct write (record_prefill, ttft, phase);
+        # a write touching vllm_id also reports the value it put there.
+        fields = tuple(kwargs.get("update_fields", ()))
+        seq.add("save", fields, getattr(record, "vllm_id", None) if "vllm_id" in fields else None)
+
+    record.save = _save
     return RequestContext(
         django_request=type("Req", (), {"method": "POST", "headers": {}, "META": {"QUERY_STRING": ""}, "client_disconnect_tracker": None})(),
         path="chat/completions",
@@ -260,8 +271,9 @@ def run(wired: Wired) -> tuple[PathResult, RetryHint | None]:
 # scripted upstream behaviour
 # --------------------------------------------------------------------------
 
-OK = FakeResponse(200, b'{"choices":[{"message":{"content":"x"}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":0}}}')
+OK = FakeResponse(200, b'{"id":"chatcmpl-ok","choices":[{"message":{"content":"x"}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":0}}}')
 PREFILL_OK = FakeResponse(200, json_data={
+    "id": "chatcmpl-prefill",
     "choices": [{"message": {"content": ""}}],
     "usage": {"prompt_tokens": 11, "completion_tokens": 1, "prompt_tokens_details": {"cached_tokens": 3}},
     "kv_transfer_params": {"remote_engine_id": "e1", "remote_host": "h", "remote_port": 1},
@@ -269,9 +281,15 @@ PREFILL_OK = FakeResponse(200, json_data={
 BAD_REQUEST = FakeResponse(400, b'{"error":{"message":"bad request"}}', "Bad Request")
 SERVER_ERROR = FakeResponse(500, b'{"error":{"message":"boom"}}', "Internal Server Error")
 OVERFLOW = FakeResponse(400, b'{"error":{"message":"context length is 8192 tokens; the request exceeds it"}}', "Bad Request")
-RECOMPUTED = FakeResponse(200, b'{"choices":[{"message":{"content":"ab"},"stop_reason":"recomputed"}],"usage":{"prompt_tokens":11,"completion_tokens":2}}')
+RECOMPUTED = FakeResponse(200, b'{"id":"chatcmpl-recomputed","choices":[{"message":{"content":"ab"},"stop_reason":"recomputed"}],"usage":{"prompt_tokens":11,"completion_tokens":2}}')
 CONNECT_ERROR = requests.exceptions.ConnectionError("refused")
 READ_TIMEOUT = requests.exceptions.ReadTimeout("slow")
+
+# Issue #383: every vllm-ascend response carries an id. The prefill leg's is
+# written at prefill completion (``P: <id>``), the decode response's with the
+# terminal write (the full pair); single-node / external rows get the bare id.
+PREFILL_ID = "P: chatcmpl-prefill"
+DECODE_PAIR = "P: chatcmpl-prefill -- D: chatcmpl-ok"
 
 
 def every_host(answer) -> dict:
@@ -291,6 +309,8 @@ class Expect:
     recompute_count: int | None = None
     decode_rounds: int | None = None           # decoder reservations (default: 1 + recompute rounds)
     record_attempt_target: str | None = None   # the last ``target_pod_ip`` written
+    prefill_vllm_id: str | None = None         # the PD prefill leg's id written at prefill completion (issue #383)
+    finish_vllm_id: str | None = None          # the ``vllm_id`` the terminal write carries (None: it carries none)
 
 
 @dataclass(frozen=True)
@@ -308,10 +328,13 @@ SCENARIOS = [
         "2xx_eager",
         every_host(OK),
         {
-            MIXED: Expect(Outcome.SUCCEEDED, successes=1, finish=200, record_attempt_target="http://s.example"),
+            MIXED: Expect(Outcome.SUCCEEDED, successes=1, finish=200, record_attempt_target="http://s.example",
+                          finish_vllm_id="chatcmpl-ok"),
             PD: Expect(Outcome.SUCCEEDED, successes=2, finish=200, recompute_count=0,
-                       record_attempt_target="P: http://p.example -- D: http://d.example"),
-            EXTERNAL: Expect(Outcome.SUCCEEDED, successes=1, finish=200, record_attempt_target="http://ext.example"),
+                       record_attempt_target="P: http://p.example -- D: http://d.example",
+                       prefill_vllm_id=PREFILL_ID, finish_vllm_id=DECODE_PAIR),
+            EXTERNAL: Expect(Outcome.SUCCEEDED, successes=1, finish=200, record_attempt_target="http://ext.example",
+                             finish_vllm_id="chatcmpl-ok"),
         },
     ),
     Scenario(
@@ -320,8 +343,9 @@ SCENARIOS = [
         {
             # mixed / external: a 4xx is the client's problem, not the server's
             MIXED: Expect(Outcome.UPSTREAM_REJECTED, finish=400),
-            # PD counts 4xx toward the breaker (FailurePolicy.BREAKER_ON_4XX), on the decoder
-            PD: Expect(Outcome.UPSTREAM_REJECTED, failures=1, finish=400),
+            # PD counts 4xx toward the breaker (FailurePolicy.BREAKER_ON_4XX), on the decoder;
+            # the error body carries no id, so the terminal write leaves the prefill id alone
+            PD: Expect(Outcome.UPSTREAM_REJECTED, failures=1, finish=400, prefill_vllm_id=PREFILL_ID),
             EXTERNAL: Expect(Outcome.UPSTREAM_REJECTED, finish=400),
         },
     ),
@@ -330,7 +354,7 @@ SCENARIOS = [
         every_host(SERVER_ERROR),
         {
             MIXED: Expect(Outcome.UPSTREAM_REJECTED, failures=1, finish=500),
-            PD: Expect(Outcome.UPSTREAM_REJECTED, failures=1, finish=500),
+            PD: Expect(Outcome.UPSTREAM_REJECTED, failures=1, finish=500, prefill_vllm_id=PREFILL_ID),
             EXTERNAL: Expect(Outcome.UPSTREAM_REJECTED, failures=1, finish=500),
         },
     ),
@@ -340,7 +364,9 @@ SCENARIOS = [
         {
             # safe to retry on another server; nothing terminal is written yet
             MIXED: Expect(Outcome.CONNECT_FAILED, retry=RetryHint.NEXT_SERVER, failures=1),
-            PD: Expect(Outcome.CONNECT_FAILED, retry=RetryHint.NEXT_SERVER, failures=1),
+            # the decode leg never connected; the prefill id of this attempt
+            # stays on the row until the next attempt's prefill replaces it
+            PD: Expect(Outcome.CONNECT_FAILED, retry=RetryHint.NEXT_SERVER, failures=1, prefill_vllm_id=PREFILL_ID),
             EXTERNAL: Expect(Outcome.CONNECT_FAILED, retry=None, failures=1),   # Target.retry is NEVER
         },
     ),
@@ -350,7 +376,7 @@ SCENARIOS = [
         {
             # Dispatch writes the 504; the failure counts toward the breaker
             MIXED: Expect(Outcome.READ_TIMEOUT, failures=1),
-            PD: Expect(Outcome.READ_TIMEOUT, failures=1),
+            PD: Expect(Outcome.READ_TIMEOUT, failures=1, prefill_vllm_id=PREFILL_ID),
             EXTERNAL: Expect(Outcome.READ_TIMEOUT, failures=1),
         },
     ),
@@ -365,7 +391,7 @@ SCENARIOS = [
             # leaves no room for the output budget. Dispatch retries on a
             # larger-window prefiller; an overflow is a routing fact, so neither
             # node takes a breaker failure (the plain-4xx cell above still counts).
-            PD: Expect(Outcome.UPSTREAM_REJECTED, retry=RetryHint.CONTEXT_OVERFLOW),
+            PD: Expect(Outcome.UPSTREAM_REJECTED, retry=RetryHint.CONTEXT_OVERFLOW, prefill_vllm_id=PREFILL_ID),
             # a provider overflow cannot be helped by a bigger window: surface it
             EXTERNAL: Expect(Outcome.UPSTREAM_REJECTED, finish=400),
         },
@@ -390,7 +416,7 @@ SCENARIOS = [
         {"p.example": [PREFILL_OK]},
         # UPSTREAM_ABORTED is terminal at Dispatch (it synthesizes the 502), like READ_TIMEOUT
         {PD: Expect(Outcome.UPSTREAM_ABORTED, fail_reason="no routable decoder in cluster",
-                    decode_rounds=0, record_attempt_target="P: http://p.example")},
+                    decode_rounds=0, record_attempt_target="P: http://p.example", prefill_vllm_id=PREFILL_ID)},
         paths=(PD,),
         decoders=(),                                   # nothing routable in the cluster
     ),
@@ -399,7 +425,8 @@ SCENARIOS = [
         "pd_recompute_once",
         {"p.example": [PREFILL_OK], "d.example": [RECOMPUTED], "d2.example": [OK]},
         {PD: Expect(Outcome.SUCCEEDED, successes=2, finish=200, recompute_count=1,
-                    record_attempt_target="P: http://p.example -- D: http://d2.example -- KV_TRANS_FAIL")},
+                    record_attempt_target="P: http://p.example -- D: http://d2.example -- KV_TRANS_FAIL",
+                    prefill_vllm_id=PREFILL_ID, finish_vllm_id=DECODE_PAIR)},   # the delivered round's id
         paths=(PD,),
         decoders=(DECODER, DECODER2),
     ),
@@ -407,7 +434,8 @@ SCENARIOS = [
         "pd_recompute_limit_exceeded",
         {"p.example": [PREFILL_OK], "d.example": [RECOMPUTED]},
         # the limit trips right after the first recomputed decode: one decoder round, no second pick
-        {PD: Expect(Outcome.UPSTREAM_ABORTED, fail_reason="PD recompute limit exceeded", recompute_count=1, decode_rounds=1)},
+        {PD: Expect(Outcome.UPSTREAM_ABORTED, fail_reason="PD recompute limit exceeded", recompute_count=1, decode_rounds=1,
+                    prefill_vllm_id=PREFILL_ID)},
         paths=(PD,),
         recompute_max=0,
     ),
@@ -477,6 +505,13 @@ def test_path_contract(name, path, seq):
     # the target string written for the attempt (the DB protocol, byte for byte)
     last_attempt = [c for c in seq.calls if c[0] == "record_attempt"][-1]
     assert last_attempt[1] == (expected.record_attempt_target or DEFAULT_TARGET[path])
+
+    # the response ids (issue #383): the PD prefill leg's id rides on the
+    # prefill-phase write; the terminal write carries the response id — the
+    # bare id, or the full PD pair — only when the client got the response
+    prefill_writes = [c[2] for c in seq.calls if c[0] == "save" and "vllm_id" in c[1]]
+    assert prefill_writes == ([expected.prefill_vllm_id] if expected.prefill_vllm_id else [])
+    assert seq.finish_vllm_ids() == ([expected.finish_vllm_id] if expected.finish is not None else [])
 
 
 @pytest.mark.parametrize("name", [s.name for s in SCENARIOS])

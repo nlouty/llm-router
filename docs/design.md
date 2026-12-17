@@ -364,8 +364,8 @@ It also owns the configuration attributes the kernel reads (`timeouts`, `opencod
 | entry | `user_ip_id, ip_id, vip, send_time, model_id, is_stream, user_agent, estimate_tokens, session` | admission (create) |
 | routing decision | `model_id` (resolved), `router_result` | Rewrite / `Attempt.begin` (external) |
 | attempt progress | `attempt_count, target_pod_ip, prefix_cache, last_match, model_choosing_latency, task_status` | `Attempt.begin`, paths |
-| phase | `ttft, prefill_latency, decode_latency, input_token_cnt, final_prefix_cache` | paths (when known) |
-| terminal | `end_time, latency, status, fail_reason, output_token_cnt` | `Attempt.settle` / stream callbacks / Dispatch (exhausted) |
+| phase | `ttft, prefill_latency, decode_latency, input_token_cnt, final_prefix_cache`, `vllm_id` (PD: `P: <prefill id>`) | paths (when known) |
+| terminal | `end_time, latency, status, fail_reason, output_token_cnt`, `vllm_id` (plain id, or `P: <prefill id> -- D: <decode id>`) | `Attempt.settle` / stream callbacks / Dispatch (exhausted) |
 
 `task_status`: `processing` / `prefilling` / `decoding` → `success` / `failed` / `agent_disconnected` / `incomplete` (set by `cleanup_stale_processing`). Rows that stay in-flight longer than `stale_processing_minutes` are drained and their workload released; the invariant `stale_processing_minutes·60 ≥ stream_total_timeout_seconds + 300` is checked at boot.
 
@@ -383,6 +383,8 @@ Requests are linked to servers by string, not by foreign key. Formats, all produ
 | `<base_url>#s<id>` | same, when several active rows share a `base_url` |
 | `P: <prefiller target>` | PD request in its prefill phase |
 | `P: <prefiller target> -- D: <decoder target>[ -- KV_TRANS_FAIL]` | PD request in its decode phase (suffix: re-dispatched after a KV-transfer failure) |
+
+`requests.vllm_id` (issue #383) — the upstream response `id`s, for tracing on the vllm-ascend side — reuses the two PD forms for the ids instead of the targets: a bare `<id>` for single-node and external requests, `P: <prefill id>` once the prefill probe answered, `P: <prefill id> -- D: <decode id>` once the decoder answered (`pd_vllm_id`).
 
 ### 6.4 `router_result` grammar
 

@@ -22,10 +22,10 @@ from django.utils import timezone
 
 from router.forwarding.contracts import Usage
 from router.forwarding.domain.body import request_non_utf8_fail_reason
-from router.forwarding.domain.usage import parse_json_usage, usage_counts
+from router.forwarding.domain.usage import find_json_id, parse_json_usage, usage_counts
 from router.repositories.external import ExternalRouteRepository
 from router.repositories.models import ModelRepository
-from router.repositories.requests import RequestRepository
+from router.repositories.requests import RequestRepository, VLLM_ID_MAX_LENGTH
 from router.repositories.servers import ServerRepository
 from router.governance.breaker import CircuitBreakerService
 
@@ -266,10 +266,21 @@ class RequestLedger:
         """TTFT measured from ``record.send_time`` to ``anchor`` (a datetime)."""
         self.record_ttft(int((anchor - self.record.send_time).total_seconds() * 1000))
 
-    def record_prefill(self, usage: Usage | None, elapsed_ms: int, *, ttft_ms: int | None = None) -> None:
+    def record_vllm_id(self, vllm_id: str | None) -> None:
+        """The upstream response id, in its final grammar (issue #383): a
+        plain id for single-node / external streams, the PD pair built by
+        ``pd_vllm_id`` for a decode round. Written when first seen — a
+        stream's first ``data:`` frame — so it survives a later timeout or
+        disconnect; a PD recompute round replaces the previous round's pair."""
+        RequestRepository.record_vllm_id(self.record, vllm_id)
+
+    def record_prefill(self, usage: Usage | None, elapsed_ms: int, *, ttft_ms: int | None = None,
+                       vllm_id: str | None = None) -> None:
         """Prefill succeeded: ``input_token_cnt`` / ``final_prefix_cache`` /
         ``prefill_latency`` are final here and survive a later decode failure
-        (issue #330); non-stream requests anchor TTFT at the probe."""
+        (issue #330); non-stream requests anchor TTFT at the probe. The
+        prefill probe's response id (``"P: <id>"``, issue #383) rides on the
+        same write and survives the same way."""
         usage = usage or Usage()
         self.record.task_status = "processing"
         self.record.input_token_cnt = usage.prompt_tokens
@@ -279,6 +290,9 @@ class RequestLedger:
         if ttft_ms is not None:
             self.record.ttft = max(0, int(ttft_ms))
             fields.append("ttft")
+        if vllm_id:
+            self.record.vllm_id = vllm_id[:VLLM_ID_MAX_LENGTH]
+            fields.append("vllm_id")
         self.record.save(update_fields=fields)
 
     def record_decode_latency(self, latency_ms: int) -> None:
@@ -307,6 +321,7 @@ class RequestLedger:
         router_result: str | None = None,
         ttft: int | None = None,
         success_note: str | None = None,
+        vllm_id: str | None = None,
     ) -> None:
         RequestRepository.finish(
             self.record,
@@ -322,18 +337,19 @@ class RequestLedger:
             router_result=router_result,
             ttft=ttft,
             success_note=success_note,
+            vllm_id=vllm_id,
         )
 
     def finish_success(self, usage: Usage | None, *, status_code: int, reason: str, target_key: str | None,
                        model_id: int | None, attempt_count: int | None, router_result: str | None,
-                       success_note: str | None = None) -> None:
+                       success_note: str | None = None, vllm_id: str | None = None) -> None:
         usage = usage or Usage()
         self.finish(
             status_code, reason,
             input_tokens=usage.prompt_tokens, output_tokens=usage.completion_tokens,
             target_key=target_key, model_id=model_id, attempt_count=attempt_count,
             final_prefix_cache=usage.cached_tokens, router_result=router_result,
-            success_note=success_note,
+            success_note=success_note, vllm_id=vllm_id,
         )
 
     # The shape-specific terminal writes (formerly the ``finish_*`` family of
@@ -368,6 +384,7 @@ class RequestLedger:
             attempt_count=attempts, final_prefix_cache=cached_tokens,
             router_result=_router_result(context), ttft=ttft,
             success_note=request_non_utf8_fail_reason(getattr(context, "body", b"")),
+            vllm_id=find_json_id(content),
         )
 
     def finish_retry_failure(self, status: int, message: str, target_key: str | None,

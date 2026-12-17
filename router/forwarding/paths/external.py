@@ -18,7 +18,7 @@ from router.forwarding.domain.body import rewrite_model
 from router.forwarding.contracts import AttemptDetails, Outcome, PathResult
 from router.forwarding.transport.exchange import EagerResult
 from router.forwarding.domain.outcomes import FailurePolicy, extract_fail_reason
-from router.forwarding.domain.usage import usage_from_json
+from router.forwarding.domain.usage import usage_and_id_from_json
 from router.observability.request_log import append_request_log
 
 logger = logging.getLogger(__name__)
@@ -39,9 +39,10 @@ class External:
         result = attempt.exchange.eager(body, timeout=ctx.external_eager_timeout())
         if result.ok:
             self._success(attempt)
+            usage, response_id = usage_and_id_from_json(result.content)
             return PathResult(
                 Outcome.SUCCEEDED, result.status_code, result.reason, result.content, result.headers,
-                details=AttemptDetails(usage=usage_from_json(result.content)), breaker_accounted=True,
+                details=AttemptDetails(usage=usage, response_id=response_id), breaker_accounted=True,
             )
         return self._failed(attempt, result)
 

@@ -27,8 +27,11 @@ _ID_SUFFIX_RE = re.compile(r"#s(\d+)$")
 #   decode phase:  "P: <prefiller target> -- D: <decoder target>"
 #                  (optionally suffixed with " -- KV_TRANS_FAIL" after a
 #                  KV-transfer failure re-dispatch)
+# requests.vllm_id (issue #383) reuses the two PD forms for the upstream
+# response ids instead of the targets (pd_vllm_id below).
 PD_PREFILL_PREFIX = "P: "
-PD_DECODE_SEPARATOR = " -- D: "
+PD_DECODE_PREFIX = "D: "
+PD_DECODE_SEPARATOR = " -- " + PD_DECODE_PREFIX
 PD_KV_TRANSFER_FAIL_SUFFIX = " -- KV_TRANS_FAIL"
 
 _duplication_cache: tuple[float, frozenset[str]] | None = None
@@ -146,3 +149,24 @@ def target_server_parts(target: str | None) -> list[str]:
         return [head] if head else []
     prefiller, _ = head.split(PD_DECODE_SEPARATOR, 1)
     return [part for part in (prefiller, parse_pd_decode_target(target)) if part]
+
+
+# --------------------------------------------------------------------------
+# requests.vllm_id (issue #383)
+# --------------------------------------------------------------------------
+
+def pd_vllm_id(prefill_id: str | None, decode_id: str | None = None) -> str | None:
+    """``requests.vllm_id`` of a pd-disaggregation request: the upstream
+    response ids in the target grammar above — ``"P: <prefill id>"`` once the
+    prefill probe answered, ``"P: <prefill id> -- D: <decode id>"`` once the
+    decoder did. A decoder id without a prefill id (the probe body carried
+    none) stays self-describing as ``"D: <decode id>"``; nothing known is
+    ``None``. Single-node and external requests store the bare id, like their
+    bare ``base_url`` target."""
+    if prefill_id and decode_id:
+        return f"{PD_PREFILL_PREFIX}{prefill_id}{PD_DECODE_SEPARATOR}{decode_id}"
+    if prefill_id:
+        return f"{PD_PREFILL_PREFIX}{prefill_id}"
+    if decode_id:
+        return f"{PD_DECODE_PREFIX}{decode_id}"
+    return None

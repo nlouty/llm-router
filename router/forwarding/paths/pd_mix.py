@@ -9,7 +9,7 @@ from __future__ import annotations
 from router.forwarding.contracts import AttemptDetails, Outcome, PathResult
 from router.forwarding.transport.exchange import EagerResult
 from router.forwarding.domain.outcomes import FailurePolicy, extract_fail_reason
-from router.forwarding.domain.usage import usage_from_json
+from router.forwarding.domain.usage import usage_and_id_from_json
 
 PD_MIX_POLICY = (
     FailurePolicy.RETRY_ON_CONNECT
@@ -21,9 +21,10 @@ PD_MIX_POLICY = (
 def eager_facts(result: EagerResult) -> PathResult:
     """Translate one eager exchange into the path's report."""
     if result.ok:
+        usage, response_id = usage_and_id_from_json(result.content)
         return PathResult(
             Outcome.SUCCEEDED, result.status_code, result.reason, result.content, result.headers,
-            details=AttemptDetails(usage=usage_from_json(result.content)),
+            details=AttemptDetails(usage=usage, response_id=response_id),
         )
     fail_reason = None
     if result.outcome is Outcome.UPSTREAM_REJECTED:

@@ -85,6 +85,11 @@ class AttemptDetails:
     recompute_count: int = 0
     decoder_key: str | None = None
     failed_leg: Literal["prefill", "decode"] | None = None
+    # The upstream response ``id`` of an eager success, in its final
+    # ``requests.vllm_id`` grammar (issue #383): the bare id, or the PD pair
+    # ``P: <prefill id> -- D: <decode id>``. ``Attempt.settle`` writes it with
+    # the terminal row; None leaves the column untouched.
+    response_id: str | None = None
 
 
 @dataclass(frozen=True)

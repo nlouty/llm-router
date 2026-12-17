@@ -42,6 +42,7 @@ from router.forwarding.domain.outcomes import FailurePolicy, check_context_overf
 from router.forwarding.transport.relay import RelayOutcome, relay_sse
 from router.forwarding.domain.usage import (
     is_fake_success,
+    response_id_of,
     rewrite_json_cached_tokens,
     rewrite_sse_chunk_cached_tokens,
     usage_counts,
@@ -49,6 +50,7 @@ from router.forwarding.domain.usage import (
 from router.observability import events
 from router.observability.request_log import append_request_log, flush_request_log
 from router.utils.headers import build_upstream_headers
+from router.utils.target import pd_vllm_id
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +80,7 @@ class PrefillResult:
     cached_tokens: int
     ttft_ms: int | None
     elapsed_ms: int
+    vllm_id: str | None = None       # the prefill probe's response id (issue #383)
 
 
 @dataclass(frozen=True)
@@ -321,6 +324,9 @@ class PdDisaggregation:
                               details=AttemptDetails(prefill_latency_ms=elapsed, failed_leg="prefill"))
 
         kv_params = _extract_kv_params(prefill_json)
+        # The prefill probe is a real completion: its response id is the
+        # prefill leg's handle on the vllm-ascend side (issue #383).
+        prefill_vllm_id = response_id_of(prefill_json)
         # The prefill probe generates exactly one token (max_tokens=1), so its
         # completion is the request's first-token moment.
         prefill_ttft = int((timezone.now() - record.send_time).total_seconds() * 1000)
@@ -334,19 +340,23 @@ class PdDisaggregation:
             "has_kv_params": bool(kv_params),
             "elapsed_ms": prefill_ms,
             "ttft_ms": prefill_ttft,
+            "vllm_id": pd_vllm_id(prefill_vllm_id),
         }, ensure_ascii=False))
         # Prefill succeeded: release the prefiller and transition to neutral
         # "processing". cached_tokens is authoritative from the prefiller and
         # fixed at this point; prefill_latency is final here too (issue #330).
+        # The prefill id (``P: <id>``) rides on the same write and survives a
+        # later decode failure the same way (issue #383).
         ctx.ledger.record_prefill(
             Usage(prompt_tokens, 0, cached_tokens, reported=True), prefill_ms,
             ttft_ms=(None if ctx.is_stream else prefill_ttft),
+            vllm_id=pd_vllm_id(prefill_vllm_id),
         )
         attempt.release_target()
         if ctx.disconnect.disconnected:
             append_request_log(record.id, json.dumps({"event": "pd_prefill_cancelled", "prefiller_url": prefiller.base_url}, ensure_ascii=False))
             return PathResult(Outcome.CLIENT_CLOSED, details=AttemptDetails(prefill_latency_ms=prefill_ms, ttft_ms=prefill_ttft))
-        return PrefillResult(kv_params, prompt_tokens, cached_tokens, prefill_ttft, prefill_ms)
+        return PrefillResult(kv_params, prompt_tokens, cached_tokens, prefill_ttft, prefill_ms, vllm_id=prefill_vllm_id)
 
     def _prefill_client_closed(self, attempt: Attempt) -> PathResult:
         """The client cancelled while the prefill was in flight (issue #323):
@@ -438,13 +448,19 @@ class PdDisaggregation:
         ctx.ledger.record_attempt(decoder_target.key, state.attempts, getattr(selection, "prefix_cache", None), getattr(selection, "last_match", None))
         return _DecodeRound(decoder, http.build_url(decoder.base_url, ctx.path, ""), decoder_target)
 
-    def _log_recompute(self, attempt: Attempt, decoder_url: str, recompute_count: int) -> None:
-        append_request_log(attempt.ctx.request_id, json.dumps({
+    def _log_recompute(self, attempt: Attempt, decoder_url: str, recompute_count: int, *, vllm_id: str | None = None) -> None:
+        """The recompute event. ``vllm_id`` (issue #383) names the aborted
+        decode round's response id pair — the only place it is kept once the
+        next round replaces it on the request row."""
+        event = {
             "event": "pd_recompute",
             "decoder_url": decoder_url,
             "recompute_count": recompute_count,
             "recompute_max": self.recompute_max,
-        }, ensure_ascii=False))
+        }
+        if vllm_id:
+            event["vllm_id"] = vllm_id
+        append_request_log(attempt.ctx.request_id, json.dumps(event, ensure_ascii=False))
 
     def _recompute_limit_exceeded(self, attempt: Attempt, recompute_count: int) -> str:
         """The limit branch both drivers share — the error log, the event and
@@ -551,7 +567,10 @@ class PdDisaggregation:
 
             if data and choice and _is_recomputed(choice):
                 recompute_count += 1
-                self._log_recompute(attempt, decoder.base_url, recompute_count)
+                self._log_recompute(
+                    attempt, decoder.base_url, recompute_count,
+                    vllm_id=pd_vllm_id(prefill.vllm_id, response_id_of(data)),
+                )
                 ctx.server_ledger.release_decoder(decoder, float(prefill.prompt_tokens or 0))
                 ctx.ledger.set_phase("processing")
                 if recompute_count > self.recompute_max:
@@ -565,6 +584,9 @@ class PdDisaggregation:
             # is a fake success — count a decoder failure instead of the
             # success that would reset the breaker.
             usage_dict = data.get("usage") if isinstance(data, dict) else None
+            # The decode response is the one the client receives: its id
+            # completes the request's vllm_id pair (issue #383).
+            decode_vllm_id = pd_vllm_id(prefill.vllm_id, response_id_of(data))
             if completion_tokens == 0 and is_fake_success(ctx.path, usage_dict):
                 self._failure(attempt, decoder_target)
                 append_request_log(ctx.request_id, json.dumps({
@@ -584,6 +606,7 @@ class PdDisaggregation:
                 "cached_tokens": prefill.cached_tokens,
                 "recompute_count": recompute_count,
                 "ttft_ms": prefill.ttft_ms,
+                "vllm_id": decode_vllm_id,
             }, ensure_ascii=False))
             _prompt, output_tokens, _cached = usage_counts(usage_dict)
             ctx.server_ledger.release_decoder(decoder, float(prefill.prompt_tokens or 0))
@@ -593,7 +616,7 @@ class PdDisaggregation:
                 details=AttemptDetails(
                     usage=Usage(prefill.prompt_tokens, output_tokens, prefill.cached_tokens, reported=True),
                     ttft_ms=prefill.ttft_ms, prefill_latency_ms=prefill.elapsed_ms, recompute_count=recompute_count,
-                    decoder_key=current_target,
+                    decoder_key=current_target, response_id=decode_vllm_id,
                 ),
                 breaker_accounted=True, target_key=current_target,
             )
@@ -729,7 +752,10 @@ class PdDisaggregation:
                     release_current_decoder()
                     if result.outcome is RelayOutcome.TAPPED:
                         recompute_count += 1
-                        self._log_recompute(attempt, decoder.base_url, recompute_count)
+                        self._log_recompute(
+                            attempt, decoder.base_url, recompute_count,
+                            vllm_id=pd_vllm_id(prefill.vllm_id, callbacks.decode_id),
+                        )
                         ctx.ledger.set_phase("processing")
                         if recompute_count > self.recompute_max:
                             events.log_request_context_for(selection)
@@ -826,10 +852,21 @@ class _PdStreamCallbacks(AttemptStreamCallbacks):
         self.prefill = prefill
         self.decoder_target: Target | None = None
         self.release_hook = None
+        self.decode_id: str | None = None      # the current decode round's response id (issue #383)
 
     def bind_decoder(self, decoder_target: Target, current_target: str) -> None:
         self.decoder_target = decoder_target
         self.target_key = current_target
+
+    def on_response_id(self, response_id: str) -> None:
+        # Every decode round is its own vllm request with its own id. The
+        # relay announces the round's first frame; the pair replaces the
+        # previous round's on the row, so it names the round whose output
+        # the client receives (a recomputed round's id lives on in the
+        # ``pd_recompute`` event). Written here, not at success: a stream
+        # that later times out or loses its client keeps the pair.
+        self.decode_id = response_id
+        self.a.ledger.record_vllm_id(pd_vllm_id(self.prefill.vllm_id, response_id))
 
     def on_success(self, usage: dict | None) -> None:
         # Issue #353: a stream whose usage frame reports zero output tokens
@@ -854,6 +891,7 @@ class _PdStreamCallbacks(AttemptStreamCallbacks):
             "prompt_tokens": self.prefill.prompt_tokens,
             "cached_tokens": self.prefill.cached_tokens,
             "ttft_ms": self.a.ttft_ms,
+            "vllm_id": pd_vllm_id(self.prefill.vllm_id, self.decode_id),
         }, ensure_ascii=False))
         self._finish_success(usage)
         self.a.ctx.record.refresh_from_db()

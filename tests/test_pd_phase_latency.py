@@ -48,6 +48,8 @@ def _seed_pd_cluster(monkeypatch):
 
 
 PREFILL_PROMPT_TOKENS = 100
+PREFILL_VLLM_ID = "chatcmpl-prefill"
+DECODE_VLLM_ID = "chatcmpl-decode"
 
 
 def _prefill_ok_response(cached_tokens: int = 0):
@@ -55,6 +57,7 @@ def _prefill_ok_response(cached_tokens: int = 0):
     resp.status_code = 200
     resp.reason = "OK"
     resp.json.return_value = {
+        "id": PREFILL_VLLM_ID,
         "usage": {
             "prompt_tokens": PREFILL_PROMPT_TOKENS,
             "completion_tokens": 1,
@@ -75,7 +78,7 @@ def _decode_ok_response():
     resp.reason = "OK"
     resp.headers = {"content-type": "application/json"}
     resp.content = (
-        b'{"choices":[{"message":{"content":"ok"}}],'
+        b'{"id":"chatcmpl-decode","choices":[{"message":{"content":"ok"}}],'
         b'"usage":{"prompt_tokens":100,"completion_tokens":2,'
         b'"prompt_tokens_details":{"cached_tokens":0}}}'
     )
@@ -244,7 +247,7 @@ def test_single_node_request_leaves_phase_latencies_null(monkeypatch):
         upstream.headers = {}
 
         def gen():
-            yield b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+            yield b'data: {"id":"chatcmpl-mixed","choices":[{"delta":{"content":"hi"}}]}\n\n'
             yield b"data: [DONE]\n\n"
 
         upstream.iter_content = lambda chunk_size=8192: gen()
@@ -264,3 +267,117 @@ def test_single_node_request_leaves_phase_latencies_null(monkeypatch):
     assert record.task_status == "success"
     assert record.prefill_latency is None
     assert record.decode_latency is None
+    # Issue #383: a single-node stream stores the bare response id, written
+    # with the stream's first frame (no PD prefix).
+    assert record.vllm_id == "chatcmpl-mixed"
+
+
+# --------------------------------------------------------------------------
+# vllm_id (issue #383): both PD legs' response ids, in the target_pod_ip grammar
+# --------------------------------------------------------------------------
+
+def _post_chat(model_name: str, *, stream: bool = False):
+    return Client().post(
+        "/v1/chat/completions",
+        data=json.dumps({
+            "model": model_name,
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": stream,
+        }),
+        content_type="application/json",
+    )
+
+
+@pytest.mark.django_db
+def test_pd_eager_records_prefill_and_decode_vllm_ids(monkeypatch):
+    model = _seed_pd_cluster(monkeypatch)
+
+    def fake_request(self, method, url, headers=None, data=None, timeout=None, **kwargs):
+        if "phase-p.example" in url:
+            return _prefill_ok_response()
+        assert "phase-d.example" in url
+        return _decode_ok_response()
+
+    monkeypatch.setattr(CancellableUpstreamRequest, "request", fake_request)
+
+    response = _post_chat("phase-pd-model")
+    assert response.status_code == 200
+
+    record = RequestRecord.objects.get(model_id=model.id)
+    assert record.vllm_id == f"P: {PREFILL_VLLM_ID} -- D: {DECODE_VLLM_ID}"
+
+
+@pytest.mark.django_db
+def test_pd_stream_records_prefill_and_decode_vllm_ids(monkeypatch):
+    model = _seed_pd_cluster(monkeypatch)
+    sse = (
+        b'data: {"id":"chatcmpl-decode","choices":[{"delta":{"content":"hi"}}],'
+        b'"usage":{"prompt_tokens":100,"completion_tokens":1,'
+        b'"prompt_tokens_details":{"cached_tokens":0}}}\n\n'
+        b"data: [DONE]\n\n"
+    )
+
+    def fake_request(self, method, url, headers=None, data=None, timeout=None, **kwargs):
+        if "phase-p.example" in url:
+            return _prefill_ok_response()
+        assert "phase-d.example" in url
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.reason = "OK"
+        resp.iter_content = lambda chunk_size=8192: iter([sse])
+        resp.close = lambda: None
+        return resp
+
+    monkeypatch.setattr(CancellableUpstreamRequest, "request", fake_request)
+
+    response = _post_chat("phase-pd-model", stream=True)
+    assert response.status_code == 200
+    b"".join(response.streaming_content)
+
+    record = RequestRecord.objects.get(model_id=model.id)
+    assert record.vllm_id == f"P: {PREFILL_VLLM_ID} -- D: {DECODE_VLLM_ID}"
+
+
+@pytest.mark.django_db
+def test_pd_decode_failure_keeps_prefill_vllm_id(monkeypatch):
+    # The prefill id is written at prefill completion (with the phase
+    # columns); a decode that then fails has no id of its own and leaves it.
+    model = _seed_pd_cluster(monkeypatch)
+
+    def fake_request(self, method, url, headers=None, data=None, timeout=None, **kwargs):
+        if "phase-p.example" in url:
+            return _prefill_ok_response()
+        assert "phase-d.example" in url
+        return _decode_error_response()
+
+    monkeypatch.setattr(CancellableUpstreamRequest, "request", fake_request)
+
+    response = _post_chat("phase-pd-model")
+    assert response.status_code == 500
+
+    record = RequestRecord.objects.get(model_id=model.id)
+    assert record.task_status == "failed"
+    assert record.vllm_id == f"P: {PREFILL_VLLM_ID}"
+
+
+@pytest.mark.django_db
+def test_pd_prefill_without_an_id_still_records_the_decode_id(monkeypatch):
+    # A prefill body without an ``id`` (a non-vllm prefiller) leaves the
+    # prefill part empty; the decoder's id is still stored, self-describing.
+    model = _seed_pd_cluster(monkeypatch)
+    prefill = _prefill_ok_response()
+    prefill.json.return_value.pop("id")
+
+    def fake_request(self, method, url, headers=None, data=None, timeout=None, **kwargs):
+        if "phase-p.example" in url:
+            return prefill
+        assert "phase-d.example" in url
+        return _decode_ok_response()
+
+    monkeypatch.setattr(CancellableUpstreamRequest, "request", fake_request)
+
+    response = _post_chat("phase-pd-model")
+    assert response.status_code == 200
+
+    record = RequestRecord.objects.get(model_id=model.id)
+    assert record.vllm_id == f"D: {DECODE_VLLM_ID}"

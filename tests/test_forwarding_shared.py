@@ -45,8 +45,10 @@ class _Recorder:
     def __init__(self):
         self.calls: list[str] = []
         self.usage = ...
+        self.response_ids: list[str] = []
 
     def on_first_chunk(self): self.calls.append("first_chunk")
+    def on_response_id(self, response_id): self.calls.append("response_id"); self.response_ids.append(response_id)
     def on_success(self, usage): self.calls.append("success"); self.usage = usage
     def on_total_timeout(self): self.calls.append("total_timeout")
     def finish_total_timeout(self): self.calls.append("finish_total_timeout")
@@ -376,6 +378,55 @@ def test_relay_tap_rewrites_and_abort_returns_tapped_without_finish():
     assert result.outcome is relay.RelayOutcome.TAPPED
     assert tap.aborted is True
     assert rec.calls == ["first_chunk", "release", "stream_done"]   # no success/finish
+
+
+# --------------------------------------------------------------------------
+# relay: the response id (issue #383)
+# --------------------------------------------------------------------------
+
+def test_relay_announces_the_first_response_id_once_before_forwarding_its_frame():
+    upstream = _FakeUpstream(chunks=[
+        b'data: {"id":"chatcmpl-a","choices":[{"delta":{"content":"he"}}]}\n\n',
+        b'data: {"id":"chatcmpl-a","choices":[{"delta":{"content":"llo"}}]}\n\n',
+        b'data: {"id":"chatcmpl-b","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2}}\n\n',
+        b"data: [DONE]\n\n",
+    ])
+    frames, rec, result = _run_relay_result(upstream)
+    assert result.outcome is relay.RelayOutcome.COMPLETED
+    # announced right after the first chunk was seen, before success
+    assert rec.calls == ["first_chunk", "response_id", "success", "release", "stream_done"]
+    assert rec.response_ids == ["chatcmpl-a"]          # the first frame's id, once
+
+
+def test_relay_response_id_from_a_split_frame_is_on_record_before_a_client_disconnect():
+    frame = b'data: {"id":"chatcmpl-split","choices":[{"delta":{"content":"x"}}]}\n\n'
+    upstream = _FakeUpstream(chunks=[frame[:20], frame[20:], b"x"])
+    polls = {"n": 0}
+
+    def client_gone():
+        polls["n"] += 1
+        return polls["n"] >= 3       # gone before the third chunk
+
+    frames, rec, result = _run_relay_result(upstream, client_gone=client_gone)
+    assert b"".join(frames) == frame                  # both pieces went out untouched
+    assert result.outcome is relay.RelayOutcome.CLIENT_CLOSED
+    assert rec.calls == ["first_chunk", "response_id", "client_closed", "release", "stream_done"]
+    assert rec.response_ids == ["chatcmpl-split"]
+
+
+def test_relay_response_id_precedes_a_tap_abort_on_the_same_frame():
+    recomputed = b'data: {"id":"chatcmpl-r","choices":[{"message":{"content":"ab"},"stop_reason":"recomputed"}]}\n\n'
+    upstream = _FakeUpstream(chunks=[recomputed])
+    frames, rec, result = _run_relay_result(upstream, tap=_Tap(abort_on=recomputed))
+    assert frames == [] and result.outcome is relay.RelayOutcome.TAPPED
+    assert rec.calls == ["first_chunk", "response_id", "release", "stream_done"]
+    assert rec.response_ids == ["chatcmpl-r"]
+
+
+def test_relay_without_a_response_id_never_announces_one():
+    upstream = _FakeUpstream(chunks=[b'data: {"choices":[]}\n\n', b"data: [DONE]\n\n"])
+    _frames, rec, _result = _run_relay_result(upstream)
+    assert rec.response_ids == [] and "response_id" not in rec.calls
 
 
 def test_disconnect_scope_hand_off_flag_and_idempotent_close():

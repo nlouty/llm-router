@@ -364,8 +364,8 @@ ProxyService().ask(ctx, routing_model, payload, timeout=None) -> ProbeResponse  
 | 入口 | `user_ip_id, ip_id, vip, send_time, model_id, is_stream, user_agent, estimate_tokens, session` | 准入（创建） |
 | 路由决策 | `model_id`（解析后）、`router_result` | Rewrite / `Attempt.begin`（external） |
 | 尝试进度 | `attempt_count, target_pod_ip, prefix_cache, last_match, model_choosing_latency, task_status` | `Attempt.begin`、路径 |
-| 阶段 | `ttft, prefill_latency, decode_latency, input_token_cnt, final_prefix_cache` | 路径（知道时写） |
-| 终态 | `end_time, latency, status, fail_reason, output_token_cnt` | `Attempt.settle` / 流式回调 / Dispatch（耗尽） |
+| 阶段 | `ttft, prefill_latency, decode_latency, input_token_cnt, final_prefix_cache`、`vllm_id`（PD：`P: <prefill id>`） | 路径（知道时写） |
+| 终态 | `end_time, latency, status, fail_reason, output_token_cnt`、`vllm_id`（裸 id，或 `P: <prefill id> -- D: <decode id>`） | `Attempt.settle` / 流式回调 / Dispatch（耗尽） |
 
 `task_status`：`processing` / `prefilling` / `decoding` → `success` / `failed` / `agent_disconnected` / `incomplete`（由 `cleanup_stale_processing` 设置）。在途超过 `stale_processing_minutes` 的行被排干并释放其 workload；不变量 `stale_processing_minutes·60 ≥ stream_total_timeout_seconds + 300` 在启动时校验。
 
@@ -383,6 +383,8 @@ ProxyService().ask(ctx, routing_model, payload, timeout=None) -> ProbeResponse  
 | `<base_url>#s<id>` | 同上，当多行活跃记录共享同一 `base_url` 时 |
 | `P: <prefiller target>` | 处于 prefill 阶段的 PD 请求 |
 | `P: <prefiller target> -- D: <decoder target>[ -- KV_TRANS_FAIL]` | 处于 decode 阶段的 PD 请求（后缀：KV 传输失败后重新派发） |
+
+`requests.vllm_id`（issue #383）——上游响应的 `id`，用于在 vllm-ascend 侧追踪请求——沿用上面两种 PD 格式，只是把目标换成 id：单节点与 external 请求存裸 `<id>`，prefill 探针应答后存 `P: <prefill id>`，decoder 应答后存 `P: <prefill id> -- D: <decode id>`（`pd_vllm_id`）。
 
 ### 6.4 `router_result` 语法
 
