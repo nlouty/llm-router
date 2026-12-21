@@ -130,6 +130,7 @@ The range is inclusive. Bucketed endpoints choose granularity automatically: hou
 | `/api/user_agent_stats` | GET | `start_time`, `end_time` | `employee` (optional, employee number) | Successful request counts grouped by raw `user_agent`, as `{user_agent: count}`, descending. Excludes internal routing rows (`ip_id = 0`). The time range is required: `requests` has no index on `user_agent`, so an unbounded aggregate would sequential-scan the whole table. |
 | `/api/user_agent_usage_stats` | GET | `start_time`, `end_time` | | Per-`user_agent` token sums (`input_token_cnt`, `output_token_cnt`, `final_prefix_cache`), distinct user count and request count. Users deduplicated by resolved employee number; excludes internal routing rows (`ip_id = 0`). |
 | `/api/user_token_stats` | GET | `start_time`, `end_time` | `user_agent` (optional, case-insensitive substring match) | Per-user (resolved employee number) token sums: `input_token_cnt`, `output_token_cnt`, `final_prefix_cache`. Excludes internal routing rows (`ip_id = 0`). |
+| `/api/non_ok_requests` | GET | `start_time`, `end_time` | | External requests in the range whose `status` is not `"200 OK"` (NULL status included), enriched with `ip`, `model_name`, `employee_no`, `user_name`. Excludes internal routing rows (`ip_id = 0`). |
 | `/api/access_stats_by_department` | GET | `start_time`, `end_time` | `dept1`, `dept2`, `dept3`, `dept4`, `employee_no`, `user_name`, `ip`; use `all` or omit department params for any department. `employee_no`, `user_name`, `ip` support multiple values via comma-separated (`employee_no=EMP001,EMP002`) or repeated params (`employee_no=EMP001&employee_no=EMP002`) | Aggregates successful requests by `<employee_no, ip>` with token usage (count, prefix-cache, input, output). Employee number resolved from the request's apikey first, then the IP's, else `stale`. Filters by department levels and optional user/IP filters when provided. |
 
 ### Input Token Cache Statistics
@@ -263,6 +264,122 @@ Example response:
       "final_prefix_cache": 512000
     }
   }
+}
+```
+
+### Non-OK Requests
+
+```http
+GET /api/non_ok_requests
+```
+
+Returns external requests in the `[start_time, end_time]` range (`send_time`) whose `status` is not `"200 OK"`. Rows with `status = NULL` are included. Internal routing rows (`ip_id = 0`) are excluded. Results are ordered by `send_time` descending.
+
+Each record includes every `requests` table column verbatim, enriched with:
+
+- `ip`: client IP from `ips`
+- `model_name`: model name from `models`
+- `employee_no` / `user_name`: resolved from the request's apikey row first, then the IP's valid `user_ips` row; empty strings when unresolved
+
+Datetime columns (`send_time`, `end_time`, `created_at`, `updated_at`, `deleted_at`) are rendered in Beijing time as `YYYY-MM-DD HH:mm:ss`.
+
+Query parameters (both required, Beijing time `YYYY-MM-DD HH:mm:ss`):
+
+- `start_time`: Start of the `send_time` range
+- `end_time`: End of the `send_time` range
+
+Example request:
+
+```bash
+curl 'http://localhost:8001/api/non_ok_requests?start_time=2026-06-24%2000:00:00&end_time=2026-06-25%2023:59:59'
+```
+
+Example response:
+
+```json
+{
+  "code": 200,
+  "start_time": "2026-06-24 00:00:00",
+  "end_time": "2026-06-25 23:59:59",
+  "total": 2,
+  "data": [
+    {
+      "id": 105001,
+      "user_ip_id": 12,
+      "vip": false,
+      "ip_id": 34,
+      "send_time": "2026-06-24 12:30:05",
+      "end_time": "2026-06-24 12:30:06",
+      "latency": 1234,
+      "ttft": 210,
+      "model_id": 7,
+      "input_token_cnt": 128,
+      "output_token_cnt": 64,
+      "task_status": "failed",
+      "status": "500 Internal Server Error",
+      "fail_reason": "upstream error",
+      "is_stream": true,
+      "user_agent": "opencode/1.2.3",
+      "target_pod_ip": "http://10.0.0.20:8000",
+      "attempt_count": 2,
+      "prefix_cache": 0.5,
+      "final_prefix_cache": 96,
+      "last_match": null,
+      "router_result": "auto:model-a",
+      "estimate_tokens": 256,
+      "model_choosing_latency": 35,
+      "prefill_latency": 400,
+      "decode_latency": 834,
+      "session": "sess-abc123",
+      "zone": "YELLOW",
+      "vllm_id": "P: req-p1 -- D: req-d1",
+      "created_at": "2026-06-24 12:30:05",
+      "updated_at": "2026-06-24 12:30:06",
+      "deleted_at": null,
+      "ip": "192.168.1.100",
+      "model_name": "test-model",
+      "employee_no": "EMP001",
+      "user_name": "张三"
+    },
+    {
+      "id": 105002,
+      "user_ip_id": 12,
+      "vip": false,
+      "ip_id": 35,
+      "send_time": "2026-06-24 12:35:10",
+      "end_time": null,
+      "latency": null,
+      "ttft": null,
+      "model_id": 7,
+      "input_token_cnt": 0,
+      "output_token_cnt": 0,
+      "task_status": "processing",
+      "status": null,
+      "fail_reason": null,
+      "is_stream": true,
+      "user_agent": "claude-cli/0.5",
+      "target_pod_ip": null,
+      "attempt_count": 0,
+      "prefix_cache": 0.0,
+      "final_prefix_cache": 0,
+      "last_match": null,
+      "router_result": null,
+      "estimate_tokens": 128,
+      "model_choosing_latency": null,
+      "prefill_latency": null,
+      "decode_latency": null,
+      "session": null,
+      "zone": "YELLOW",
+      "vllm_id": null,
+      "created_at": "2026-06-24 12:35:10",
+      "updated_at": null,
+      "deleted_at": null,
+      "ip": "192.168.1.101",
+      "model_name": "test-model",
+      "employee_no": "",
+      "user_name": ""
+    }
+  ]
 }
 ```
 

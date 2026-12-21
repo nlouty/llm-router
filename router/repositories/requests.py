@@ -670,6 +670,72 @@ class RequestRepository:
         return stats
 
     @staticmethod
+    def list_non_ok_requests(start: datetime, end: datetime) -> list[dict]:
+        """External requests in ``[start, end]`` whose status is not "200 OK".
+
+        NULL status is included. Internal routing rows (``ip_id = 0``) are
+        excluded. Every ``requests`` column is returned, enriched with the
+        client ``ip``, ``model_name`` and the resolved user's ``employee_no`` /
+        ``user_name`` (apikey row first, then the IP's valid ``user_ips`` row;
+        empty when unresolved).
+        """
+        from router.models import Ips, Model, UserIP
+
+        rows = list(
+            RequestRepository.external_requests()
+            .filter(send_time__gte=start, send_time__lte=end)
+            .exclude(status="200 OK")
+            .values()
+            .order_by("-send_time", "-id")
+        )
+        if not rows:
+            return []
+
+        ip_ids = sorted({row["ip_id"] for row in rows if row["ip_id"]})
+        credential_ids = sorted({row["user_ip_id"] for row in rows if row["user_ip_id"]})
+        model_ids = sorted({row["model_id"] for row in rows if row["model_id"]})
+
+        ips_map = {
+            obj.id: obj.ip
+            for obj in Ips.objects.filter(id__in=ip_ids, deleted_at__isnull=True)
+        }
+        models_map = {
+            obj.id: obj.model_name
+            for obj in Model.objects.filter(id__in=model_ids)
+        }
+        credentials_map = {
+            obj.id: obj
+            for obj in UserIP.objects.filter(id__in=credential_ids, deleted_at__isnull=True)
+        }
+        ip_user_map = {
+            obj.ip_id: obj
+            for obj in UserIP.objects.filter(
+                ip_id__in=ip_ids, is_valid=True, deleted_at__isnull=True
+            )
+        }
+
+        result = []
+        for row in rows:
+            credential = credentials_map.get(row["user_ip_id"])
+            ip_user = ip_user_map.get(row["ip_id"])
+            owner = None
+            if credential is not None and credential.apikey and credential.employee_no:
+                owner = credential
+            elif ip_user is not None and ip_user.employee_no:
+                owner = ip_user
+
+            result.append(
+                {
+                    **row,
+                    "ip": ips_map.get(row["ip_id"], ""),
+                    "model_name": models_map.get(row["model_id"], ""),
+                    "employee_no": owner.employee_no if owner else "",
+                    "user_name": owner.user_name if owner else "",
+                }
+            )
+        return result
+
+    @staticmethod
     def average_latency_by_bucket(start: datetime, end: datetime, bucket_expr, model_id: int | None = None) -> dict:
         qs = RequestRepository.external_requests().filter(
             send_time__gte=start,

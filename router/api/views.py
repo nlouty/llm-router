@@ -753,6 +753,44 @@ def user_token_stats(request):
 
 
 @require_http_methods(["GET"])
+def non_ok_requests(request):
+    """查询时间范围内 status 不为 "200 OK" 的 requests 记录。
+
+    查询参数（必填）：
+    - start_time / end_time: 北京时间（YYYY-MM-DD HH:mm:ss），过滤 send_time
+
+    返回：
+    - data: 记录列表（按 send_time 降序），包含 requests 表所有原始字段，
+      并附带 ip、model_name、工号、姓名
+      status 为 NULL 的行也包含在内；内部路由行（ip_id=0）排除
+    """
+    parsed = _time_range_or_error(request)
+    if isinstance(parsed, JsonResponse):
+        return parsed
+    start, end = parsed
+
+    rows = RequestRepository.list_non_ok_requests(start, end)
+    data = []
+    for row in rows:
+        item = dict(row)
+        for field in ("send_time", "end_time", "created_at", "updated_at", "deleted_at"):
+            value = item.get(field)
+            if value is not None:
+                item[field] = value.astimezone(BEIJING_TZ).strftime(TIME_FORMAT)
+        data.append(item)
+
+    return JsonResponse(
+        {
+            "code": 200,
+            "start_time": start.astimezone(BEIJING_TZ).strftime(TIME_FORMAT),
+            "end_time": end.astimezone(BEIJING_TZ).strftime(TIME_FORMAT),
+            "total": len(data),
+            "data": data,
+        }
+    )
+
+
+@require_http_methods(["GET"])
 def model_latency_boxplot(request):
     parsed = _time_range_or_error(request)
     if isinstance(parsed, JsonResponse):

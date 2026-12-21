@@ -4,11 +4,21 @@ from zoneinfo import ZoneInfo
 from django.test import Client
 from django.utils import timezone
 
-from router.models import Model, RequestRecord, UserIP
+from router.models import Ips, Model, RequestRecord, UserIP
 
 
 def _dt(value):
     return timezone.make_aware(datetime.strptime(value, "%Y-%m-%d %H:%M:%S"), ZoneInfo("Asia/Shanghai"))
+
+
+def _serialize_record(record):
+    item = {}
+    for field in RequestRecord._meta.concrete_fields:
+        value = getattr(record, field.attname)
+        if hasattr(value, "astimezone"):
+            value = value.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M:%S")
+        item[field.name] = value
+    return item
 
 
 def _request(
@@ -23,6 +33,8 @@ def _request(
     input_token_cnt=0,
     output_token_cnt=0,
     final_prefix_cache=0,
+    status=None,
+    fail_reason=None,
 ):
     return RequestRecord.objects.create(
         user_ip_id=user_ip_id,
@@ -32,6 +44,8 @@ def _request(
         latency=latency,
         model_id=model.id,
         task_status=task_status,
+        status=status,
+        fail_reason=fail_reason,
         router_result=router_result,
         user_agent=user_agent,
         input_token_cnt=input_token_cnt,
@@ -401,6 +415,62 @@ def test_user_token_stats_groups_tokens_by_employee_with_fuzzy_user_agent_filter
         "E1": {"input_token_cnt": 10, "output_token_cnt": 5, "final_prefix_cache": 2},
         "E2": {"input_token_cnt": 5, "output_token_cnt": 1, "final_prefix_cache": 1},
     }
+
+
+def test_non_ok_requests_returns_non_200_with_ip_model_and_user_info():
+    client = Client()
+    model = Model.objects.create(model_name="model-a", concurrent_limit=3)
+    ip1 = Ips.objects.create(ip="10.0.0.1")
+    ip2 = Ips.objects.create(ip="10.0.0.2")
+    ip3 = Ips.objects.create(ip="10.0.0.3")
+    cred = UserIP.objects.create(ip_id=0, apikey="key1", employee_no="E1", user_name="张三")
+    UserIP.objects.create(ip_id=ip2.id, apikey="", employee_no="E2", user_name="李四")
+
+    _request(model, "2026-01-01 00:10:00", status="200 OK", user_ip_id=cred.id, ip_id=ip1.id)
+    rec_500 = _request(
+        model, "2026-01-01 00:20:00", status="500 Internal Server Error", fail_reason="upstream",
+        user_ip_id=cred.id, ip_id=ip1.id,
+    )
+    # NULL status is included; employee resolved via the IP row.
+    rec_null = _request(model, "2026-01-01 00:30:00", status=None, user_ip_id=0, ip_id=ip2.id)
+    # Internal routing row is excluded.
+    _request(
+        model, "2026-01-01 00:40:00", status="500 Internal Server Error",
+        user_ip_id=0, ip_id=0,
+    )
+    # Unknown owner -> empty employee_no / user_name.
+    rec_499 = _request(model, "2026-01-01 00:50:00", status="499 Client Closed Request", user_ip_id=0, ip_id=ip3.id)
+
+    response = client.get(
+        "/api/non_ok_requests",
+        {"start_time": "2026-01-01 00:00:00", "end_time": "2026-01-01 01:00:00"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["start_time"] == "2026-01-01 00:00:00"
+    assert body["end_time"] == "2026-01-01 01:00:00"
+    assert body["total"] == 3
+    expected_keys = {field.name for field in RequestRecord._meta.concrete_fields} | {
+        "ip",
+        "model_name",
+        "employee_no",
+        "user_name",
+    }
+    assert set(body["data"][0]) == expected_keys
+    assert body["data"] == [
+        {**_serialize_record(rec_499), "ip": "10.0.0.3", "model_name": "model-a", "employee_no": "", "user_name": ""},
+        {**_serialize_record(rec_null), "ip": "10.0.0.2", "model_name": "model-a", "employee_no": "E2", "user_name": "李四"},
+        {**_serialize_record(rec_500), "ip": "10.0.0.1", "model_name": "model-a", "employee_no": "E1", "user_name": "张三"},
+    ]
+
+
+def test_non_ok_requests_requires_time_range():
+    client = Client()
+
+    response = client.get("/api/non_ok_requests")
+
+    assert response.status_code == 400
 
 
 def test_user_agent_stats_rejects_reversed_time_range():
