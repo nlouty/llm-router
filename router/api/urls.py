@@ -23,6 +23,7 @@ urlpatterns = [
     path("user_agent_stats", views.user_agent_stats),
     path("user_agent_usage_stats", views.user_agent_usage_stats),
     path("user_token_stats", views.user_token_stats),
+    path("non_ok_requests", views.non_ok_requests),
     path("model_latency_boxplot", views.model_latency_boxplot),
     path("model_latency_stats", views.model_latency_stats),
     path("download/ai_assistant", views.download_ai_assistant),
