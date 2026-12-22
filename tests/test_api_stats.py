@@ -35,6 +35,7 @@ def _request(
     final_prefix_cache=0,
     status=None,
     fail_reason=None,
+    zone="YELLOW",
 ):
     return RequestRecord.objects.create(
         user_ip_id=user_ip_id,
@@ -51,6 +52,7 @@ def _request(
         input_token_cnt=input_token_cnt,
         output_token_cnt=output_token_cnt,
         final_prefix_cache=final_prefix_cache,
+        zone=zone,
     )
 
 
@@ -482,6 +484,101 @@ def test_user_agent_stats_rejects_reversed_time_range():
     )
 
     assert response.status_code == 400
+
+
+def test_zone_filter_case_insensitive_exact_match_across_all_stats_endpoints():
+    client = Client()
+    model = Model.objects.create(model_name="model-a", concurrent_limit=3)
+    ip1 = Ips.objects.create(ip="10.0.0.1")
+    ip2 = Ips.objects.create(ip="10.0.0.2")
+    ip3 = Ips.objects.create(ip="10.0.0.3")
+    UserIP.objects.create(ip_id=ip1.id, apikey="", employee_no="E1", user_name="张三")
+    UserIP.objects.create(ip_id=ip2.id, apikey="", employee_no="E2", user_name="李四")
+    UserIP.objects.create(ip_id=ip3.id, apikey="", employee_no="E3", user_name="王五")
+
+    _request(
+        model, "2026-01-01 00:10:00", ip_id=ip1.id, user_ip_id=0, latency=111,
+        input_token_cnt=10, output_token_cnt=5, final_prefix_cache=2,
+        user_agent="opencode/1.2.3", status="200 OK", zone="GREEN",
+    )
+    _request(
+        model, "2026-01-01 00:15:00", ip_id=ip3.id, user_ip_id=0, latency=111,
+        input_token_cnt=10, output_token_cnt=5, final_prefix_cache=2,
+        user_agent="opencode/1.2.3", status="200 OK", zone="GREEN",
+    )
+    _request(
+        model, "2026-01-01 00:20:00", ip_id=ip2.id, user_ip_id=0, latency=222,
+        input_token_cnt=30, output_token_cnt=9, final_prefix_cache=4,
+        user_agent="opencode/1.2.3", status="200 OK", zone="YELLOW",
+    )
+    _request(
+        model, "2026-01-01 00:30:00", ip_id=ip1.id, user_ip_id=0, task_status="failed",
+        status="500 Internal Server Error", zone="GREEN",
+    )
+
+    base = {"start_time": "2026-01-01 00:00:00", "end_time": "2026-01-01 01:00:00"}
+
+    def get(path, **params):
+        response = client.get(path, {**base, **params})
+        assert response.status_code == 200, (path, response.content)
+        return response
+
+    assert get("/api/request_stats", zone="green").json()["total_count"] == 2
+    assert get("/api/request_stats", zone="yellow").json()["total_count"] == 1
+    assert get("/api/total_request_count", zone="green").json()["total_count"] == 2
+    assert get("/api/total_request_count", zone="greenish").json()["total_count"] == 0
+
+    input_stats = get("/api/input_token", zone="green").json()["stats"]
+    assert input_stats[0]["total_input_tokens"] == 20
+    assert get("/api/input_token", zone="yellow").json()["stats"][0]["total_input_tokens"] == 30
+    assert get("/api/output_token", zone="green").json()["stats"][0]["total_output_tokens"] == 10
+    assert get("/api/output_token", zone="yellow").json()["stats"][0]["total_output_tokens"] == 9
+
+    summary = get("/api/token_summary", zone="green").json()
+    assert summary["input_token"] == 20 and summary["output_token"] == 10
+    assert get("/api/token_summary", zone="yellow").json()["input_token"] == 30
+
+    assert get("/api/model_request_stats", model_name="model-a", zone="green").json()["total_count"] == 2
+    assert get("/api/all_model_request_stats", zone="green").json()["data"][0]["total_count"] == 2
+
+    assert get("/api/request_time_stats", zone="green").json()["stats"][0]["avg_duration_ms"] == 111.0
+    assert get("/api/model_request_time_stats", model_name="model-a", zone="yellow").json()["stats"][0]["avg_duration_ms"] == 222.0
+    assert get("/api/model_request_count_by_period", zone="green").json()["stats"][0]["count"] == 2
+    assert get("/api/model_ip_count_by_period", zone="green").json()["stats"][0]["count"] == 2
+    assert get("/api/model_ip_count_by_period", zone="yellow").json()["stats"][0]["count"] == 1
+
+    assert get("/api/user_agent_stats", zone="green").json()["stats"] == {"opencode/1.2.3": 2}
+    usage = get("/api/user_agent_usage_stats", zone="green").json()["stats"]["opencode/1.2.3"]
+    assert usage == {
+        "input_token_cnt": 20,
+        "output_token_cnt": 10,
+        "final_prefix_cache": 4,
+        "user_count": 2,
+        "request_count": 2,
+    }
+    user_tokens = get("/api/user_token_stats", zone="green").json()["stats"]
+    assert user_tokens == {
+        "E1": {"input_token_cnt": 10, "output_token_cnt": 5, "final_prefix_cache": 2},
+        "E3": {"input_token_cnt": 10, "output_token_cnt": 5, "final_prefix_cache": 2},
+    }
+    assert get("/api/user_token_stats", zone="yellow").json()["stats"] == {
+        "E2": {"input_token_cnt": 30, "output_token_cnt": 9, "final_prefix_cache": 4},
+    }
+
+    non_ok = get("/api/non_ok_requests", zone="green").json()
+    assert non_ok["total"] == 1 and non_ok["data"][0]["status"] == "500 Internal Server Error"
+    assert get("/api/non_ok_requests", zone="yellow").json()["total"] == 0
+
+    boxplot = get("/api/model_latency_boxplot", zone="green").json()["model_data"]["model-a"]
+    assert boxplot["boxplot_data"] == [[111.0, 111.0, 111.0, 111.0, 111.0]]
+    assert get("/api/model_latency_stats", zone="green").json()["latency_data"]["model-a"]["50%"] == 111.0
+    assert get("/api/model_latency_stats", zone="yellow").json()["latency_data"]["model-a"]["50%"] == 222.0
+
+    assert get("/api/access_stats_by_department", zone="green").json()["total"] == 2
+    assert get("/api/access_stats_by_department", zone="yellow").json()["total"] == 1
+
+    export_green = get("/api/access_stats_by_department/export", zone="green").content.decode("utf-8-sig")
+    assert "E1" in export_green and "E3" in export_green and "E2" not in export_green
 
 
 def test_validation_errors():
