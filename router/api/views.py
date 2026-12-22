@@ -287,7 +287,8 @@ def request_stats(request):
     if isinstance(parsed, JsonResponse):
         return parsed
     start, end = parsed
-    return JsonResponse({"code": 200, "total_count": RequestRepository.count_distinct_ips(start, end)})
+    zone = _zone_param(request)
+    return JsonResponse({"code": 200, "total_count": RequestRepository.count_distinct_ips(start, end, zone=zone)})
 
 
 @require_http_methods(["GET"])
@@ -296,7 +297,8 @@ def total_request_count(request):
     if isinstance(parsed, JsonResponse):
         return parsed
     start, end = parsed
-    return JsonResponse({"code": 200, "total_count": RequestRepository.count_success_requests(start, end)})
+    zone = _zone_param(request)
+    return JsonResponse({"code": 200, "total_count": RequestRepository.count_success_requests(start, end, zone=zone)})
 
 
 @require_http_methods(["GET"])
@@ -326,7 +328,7 @@ def input_token(request):
     # Return bucketed data based on granularity
     labels = bucket_labels(start, end, granularity)
     rows = RequestRepository.sum_input_tokens_by_bucket(
-        start, end, bucket_expression("send_time", granularity), model_id
+        start, end, bucket_expression("send_time", granularity), model_id, zone=_zone_param(request)
     )
     stats = []
     for label in labels:
@@ -378,7 +380,7 @@ def output_token(request):
     # Return bucketed data based on granularity
     labels = bucket_labels(start, end, granularity)
     values = RequestRepository.sum_output_tokens_by_bucket(
-        start, end, bucket_expression("send_time", granularity), model_id
+        start, end, bucket_expression("send_time", granularity), model_id, zone=_zone_param(request)
     )
     response = {"code": 200, "stats": fill_series(labels, values, "total_output_tokens", 0)}
     
@@ -434,8 +436,8 @@ def token_summary(request):
     # If granularity is "hour" (date range <= 2 days), return single aggregate
     if granularity == "hour":
         # Get token statistics
-        input_stats = RequestRepository.sum_input_tokens(start, end, model_id)
-        output_tokens = RequestRepository.sum_output_tokens(start, end, model_id)
+        input_stats = RequestRepository.sum_input_tokens(start, end, model_id, zone=_zone_param(request))
+        output_tokens = RequestRepository.sum_output_tokens(start, end, model_id, zone=_zone_param(request))
 
         # Calculate hit rate
         total_input = input_stats["total_input"]
@@ -461,12 +463,12 @@ def token_summary(request):
 
     # Get input token stats by bucket
     input_rows = RequestRepository.sum_input_tokens_by_bucket(
-        start, end, bucket_expression("send_time", granularity), model_id
+        start, end, bucket_expression("send_time", granularity), model_id, zone=_zone_param(request)
     )
 
     # Get output token stats by bucket
     output_rows = RequestRepository.sum_output_tokens_by_bucket(
-        start, end, bucket_expression("send_time", granularity), model_id
+        start, end, bucket_expression("send_time", granularity), model_id, zone=_zone_param(request)
     )
 
     # Merge data and calculate hit rates
@@ -509,7 +511,9 @@ def model_request_stats(request):
         {
             "code": 200,
             "model_id": model.id,
-            "total_count": RequestRepository.count_success_requests_by_model(start, end, model.id),
+            "total_count": RequestRepository.count_success_requests_by_model(
+                start, end, model.id, zone=_zone_param(request)
+            ),
         }
     )
 
@@ -530,7 +534,9 @@ def all_model_request_stats(request):
         models = [model]
     else:
         models = ModelRepository.list_all()
-    counts = RequestRepository.count_success_requests_grouped_by_model(start, end, [model.id for model in models])
+    counts = RequestRepository.count_success_requests_grouped_by_model(
+        start, end, [model.id for model in models], zone=_zone_param(request)
+    )
     return JsonResponse(
         {
             "code": 200,
@@ -581,7 +587,7 @@ def request_time_stats(request):
     if isinstance(parsed, JsonResponse):
         return parsed
     start, end = parsed
-    return JsonResponse({"code": 200, "stats": _average_latency_stats(start, end)})
+    return JsonResponse({"code": 200, "stats": _average_latency_stats(start, end, zone=_zone_param(request))})
 
 
 @require_http_methods(["GET"])
@@ -593,7 +599,9 @@ def model_request_time_stats(request):
     if isinstance(model, JsonResponse):
         return model
     start, end = parsed
-    return JsonResponse({"code": 200, "stats": _average_latency_stats(start, end, model.id)})
+    return JsonResponse(
+        {"code": 200, "stats": _average_latency_stats(start, end, model.id, zone=_zone_param(request))}
+    )
 
 
 @require_http_methods(["GET"])
@@ -616,7 +624,9 @@ def model_request_count_by_period(request):
 
     granularity = choose_granularity(start, end)
     labels = bucket_labels(start, end, granularity)
-    rows = RequestRepository.count_success_by_bucket(start, end, model_id, bucket_expression("send_time", granularity))
+    rows = RequestRepository.count_success_by_bucket(
+        start, end, model_id, bucket_expression("send_time", granularity), zone=_zone_param(request)
+    )
     values = {format_bucket(bucket, granularity): count for bucket, count in rows.items()}
     response = {"code": 200, "stats": fill_series(labels, values, "count", 0)}
     
@@ -646,7 +656,9 @@ def model_ip_count_by_period(request):
 
     granularity = choose_granularity(start, end)
     labels = bucket_labels(start, end, granularity)
-    rows = RequestRepository.count_distinct_ips_by_bucket(start, end, model_id, bucket_expression("send_time", granularity))
+    rows = RequestRepository.count_distinct_ips_by_bucket(
+        start, end, model_id, bucket_expression("send_time", granularity), zone=_zone_param(request)
+    )
     values = {format_bucket(bucket, granularity): count for bucket, count in rows.items()}
     response = {"code": 200, "stats": fill_series(labels, values, "count", 0)}
     
@@ -677,7 +689,9 @@ def user_agent_stats(request):
     employee = request.GET.get("employee")
     employee = employee.strip() if employee and employee.strip() else None
 
-    counts = RequestRepository.count_success_by_user_agent(start, end, employee)
+    counts = RequestRepository.count_success_by_user_agent(
+        start, end, employee, zone=_zone_param(request)
+    )
 
     return JsonResponse(
         {
@@ -707,7 +721,7 @@ def user_agent_usage_stats(request):
         return parsed
     start, end = parsed
 
-    stats = RequestRepository.summarize_success_by_user_agent(start, end)
+    stats = RequestRepository.summarize_success_by_user_agent(start, end, zone=_zone_param(request))
 
     return JsonResponse(
         {
@@ -739,7 +753,9 @@ def user_token_stats(request):
     user_agent = request.GET.get("user_agent")
     user_agent = user_agent.strip() if user_agent and user_agent.strip() else None
 
-    stats = RequestRepository.summarize_success_tokens_by_user(start, end, user_agent)
+    stats = RequestRepository.summarize_success_tokens_by_user(
+        start, end, user_agent, zone=_zone_param(request)
+    )
 
     return JsonResponse(
         {
@@ -769,7 +785,7 @@ def non_ok_requests(request):
         return parsed
     start, end = parsed
 
-    rows = RequestRepository.list_non_ok_requests(start, end)
+    rows = RequestRepository.list_non_ok_requests(start, end, zone=_zone_param(request))
     data = []
     for row in rows:
         item = dict(row)
@@ -805,7 +821,9 @@ def model_latency_boxplot(request):
     model_by_id = {model.id: model for model in selected_models}
     grouped = defaultdict(list)
 
-    for row in RequestRepository.latency_rows_for_boxplot(start, end, list(model_by_id.keys())):
+    for row in RequestRepository.latency_rows_for_boxplot(
+        start, end, list(model_by_id.keys()), zone=_zone_param(request)
+    ):
         model = model_by_id.get(row["model_id"])
         if model is None:
             continue
@@ -861,7 +879,9 @@ def model_latency_stats(request):
     model_by_id = {model.id: model for model in selected_models}
     grouped = defaultdict(list)
 
-    for row in RequestRepository.latency_rows_for_boxplot(start, end, list(model_by_id.keys())):
+    for row in RequestRepository.latency_rows_for_boxplot(
+        start, end, list(model_by_id.keys()), zone=_zone_param(request)
+    ):
         model = model_by_id.get(row["model_id"])
         if model is None:
             continue
@@ -901,6 +921,11 @@ def _time_range_or_error(request):
         return _bad_request(str(exc))
 
 
+def _zone_param(request) -> str | None:
+    zone = request.GET.get("zone")
+    return zone.strip() if zone and zone.strip() else None
+
+
 def _model_or_error(model_name: str | None):
     if not model_name or not model_name.strip():
         return _bad_request("model_name is required")
@@ -929,10 +954,12 @@ def _short_label(label: str, granularity: str) -> str:
     return label
 
 
-def _average_latency_stats(start, end, model_id: int | None = None):
+def _average_latency_stats(start, end, model_id: int | None = None, zone: str | None = None):
     granularity = choose_granularity(start, end)
     labels = bucket_labels(start, end, granularity)
-    rows = RequestRepository.average_latency_by_bucket(start, end, bucket_expression("send_time", granularity), model_id)
+    rows = RequestRepository.average_latency_by_bucket(
+        start, end, bucket_expression("send_time", granularity), model_id, zone=zone
+    )
     values = {format_bucket(bucket, granularity): round(value, 2) if value is not None else None for bucket, value in rows.items()}
     return fill_series(labels, values, "avg_duration_ms", None)
 
@@ -2011,7 +2038,7 @@ def access_stats_by_department(request):
 
     # 查询数据
     results = RequestRepository.summarize_success_by_employee_and_ip(
-        start, end, dept1, dept2, dept3, dept4, employee_no, user_name, ip
+        start, end, dept1, dept2, dept3, dept4, employee_no, user_name, ip, zone=_zone_param(request)
     )
 
     return JsonResponse({
@@ -2085,7 +2112,7 @@ def export_access_stats_csv(request):
 
     # 查询数据
     results = RequestRepository.summarize_success_by_employee_and_ip(
-        start, end, dept1, dept2, dept3, dept4, employee_no, user_name, ip
+        start, end, dept1, dept2, dept3, dept4, employee_no, user_name, ip, zone=_zone_param(request)
     )
 
     # 创建CSV响应

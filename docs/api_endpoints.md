@@ -113,25 +113,28 @@ end_time=YYYY-MM-DD HH:mm:ss
 
 The range is inclusive. Bucketed endpoints choose granularity automatically: hour for ranges up to 2 days, day for ranges up to 31 days, and month for longer ranges. Internal routing LLM rows (`ip_id = 0`) are excluded from external request statistics.
 
+All statistics endpoints below also accept an optional `zone` parameter (case-insensitive exact match against `requests.zone`, e.g. `zone=green` matches `GREEN`; valid values are `GREEN` / `YELLOW`). The same filter applies to `GET /api/access_stats_by_department/export`.
+
 | Endpoint | Method | Required params | Optional params | Description |
 |----------|--------|-----------------|-----------------|-------------|
-| `/api/request_stats` | GET | `start_time`, `end_time` | | Distinct successful requesting IP count. |
-| `/api/total_request_count` | GET | `start_time`, `end_time` | | Successful external request count. |
-| `/api/input_token` | GET | `start_time`, `end_time` | `model_name`; use `total` or omit for all models | Sum of input tokens with cache hit/miss breakdown. |
-| `/api/output_token` | GET | `start_time`, `end_time` | `model_name`; use `total` or omit for all models | Sum of output tokens. |
-| `/api/model_request_stats` | GET | `start_time`, `end_time`, `model_name` | | Successful request count for one model. |
-| `/api/all_model_request_stats` | GET | `start_time`, `end_time` | `model_name` | Successful request counts grouped by model, or one model when provided. |
-| `/api/request_time_stats` | GET | `start_time`, `end_time` | | Average latency series for all models. |
-| `/api/model_request_time_stats` | GET | `start_time`, `end_time`, `model_name` | | Average latency series for one model. |
-| `/api/model_request_count_by_period` | GET | `start_time`, `end_time` | `model_name`; omit for all models | Bucketed successful request count, optionally filtered by model. |
-| `/api/model_ip_count_by_period` | GET | `start_time`, `end_time` | `model_name`; omit for all models | Bucketed distinct IP count, optionally filtered by model. |
-| `/api/model_latency_boxplot` | GET | `start_time`, `end_time` | `model_names` comma list | Per-model latency boxplot data. Drops latencies above 890 seconds from quartiles and reports their ratio. |
-| `/api/model_latency_stats` | GET | `start_time`, `end_time` | `model_names` comma list | Per-model latency percentile map (`100%`/`99%`/`95%`/`90%`/`75%`/`50%`/`25%`/`0%`) aggregated over the whole range. No bucketing, no 890s drop, no top-1% trim. |
-| `/api/user_agent_stats` | GET | `start_time`, `end_time` | `employee` (optional, employee number) | Successful request counts grouped by raw `user_agent`, as `{user_agent: count}`, descending. Excludes internal routing rows (`ip_id = 0`). The time range is required: `requests` has no index on `user_agent`, so an unbounded aggregate would sequential-scan the whole table. |
-| `/api/user_agent_usage_stats` | GET | `start_time`, `end_time` | | Per-`user_agent` token sums (`input_token_cnt`, `output_token_cnt`, `final_prefix_cache`), distinct user count and request count. Users deduplicated by resolved employee number; excludes internal routing rows (`ip_id = 0`). |
-| `/api/user_token_stats` | GET | `start_time`, `end_time` | `user_agent` (optional, case-insensitive substring match) | Per-user (resolved employee number) token sums: `input_token_cnt`, `output_token_cnt`, `final_prefix_cache`. Excludes internal routing rows (`ip_id = 0`). |
-| `/api/non_ok_requests` | GET | `start_time`, `end_time` | | External requests in the range whose `status` is not `"200 OK"` (NULL status included), enriched with `ip`, `model_name`, `employee_no`, `user_name`. Excludes internal routing rows (`ip_id = 0`). |
-| `/api/access_stats_by_department` | GET | `start_time`, `end_time` | `dept1`, `dept2`, `dept3`, `dept4`, `employee_no`, `user_name`, `ip`; use `all` or omit department params for any department. `employee_no`, `user_name`, `ip` support multiple values via comma-separated (`employee_no=EMP001,EMP002`) or repeated params (`employee_no=EMP001&employee_no=EMP002`) | Aggregates successful requests by `<employee_no, ip>` with token usage (count, prefix-cache, input, output). Employee number resolved from the request's apikey first, then the IP's, else `stale`. Filters by department levels and optional user/IP filters when provided. |
+| `/api/request_stats` | GET | `start_time`, `end_time` | `zone` | Distinct successful requesting IP count. |
+| `/api/total_request_count` | GET | `start_time`, `end_time` | `zone` | Successful external request count. |
+| `/api/input_token` | GET | `start_time`, `end_time` | `model_name`; use `total` or omit for all models; `zone` | Sum of input tokens with cache hit/miss breakdown. |
+| `/api/output_token` | GET | `start_time`, `end_time` | `model_name`; use `total` or omit for all models; `zone` | Sum of output tokens. |
+| `/api/token_summary` | GET | `start_time`, `end_time` | `model_name`; use `total` or omit for all models; `zone` | Token summary (aggregate for ranges ≤ 2 days, bucketed otherwise). |
+| `/api/model_request_stats` | GET | `start_time`, `end_time`, `model_name` | `zone` | Successful request count for one model. |
+| `/api/all_model_request_stats` | GET | `start_time`, `end_time` | `model_name`; `zone` | Successful request counts grouped by model, or one model when provided. |
+| `/api/request_time_stats` | GET | `start_time`, `end_time` | `zone` | Average latency series for all models. |
+| `/api/model_request_time_stats` | GET | `start_time`, `end_time`, `model_name` | `zone` | Average latency series for one model. |
+| `/api/model_request_count_by_period` | GET | `start_time`, `end_time` | `model_name`; omit for all models; `zone` | Bucketed successful request count, optionally filtered by model. |
+| `/api/model_ip_count_by_period` | GET | `start_time`, `end_time` | `model_name`; omit for all models; `zone` | Bucketed distinct IP count, optionally filtered by model. |
+| `/api/model_latency_boxplot` | GET | `start_time`, `end_time` | `model_names` comma list; `zone` | Per-model latency boxplot data. Drops latencies above 890 seconds from quartiles and reports their ratio. |
+| `/api/model_latency_stats` | GET | `start_time`, `end_time` | `model_names` comma list; `zone` | Per-model latency percentile map (`100%`/`99%`/`95%`/`90%`/`75%`/`50%`/`25%`/`0%`) aggregated over the whole range. No bucketing, no 890s drop, no top-1% trim. |
+| `/api/user_agent_stats` | GET | `start_time`, `end_time` | `employee` (optional, employee number); `zone` | Successful request counts grouped by raw `user_agent`, as `{user_agent: count}`, descending. Excludes internal routing rows (`ip_id = 0`). The time range is required: `requests` has no index on `user_agent`, so an unbounded aggregate would sequential-scan the whole table. |
+| `/api/user_agent_usage_stats` | GET | `start_time`, `end_time` | `zone` | Per-`user_agent` token sums (`input_token_cnt`, `output_token_cnt`, `final_prefix_cache`), distinct user count and request count. Users deduplicated by resolved employee number; excludes internal routing rows (`ip_id = 0`). |
+| `/api/user_token_stats` | GET | `start_time`, `end_time` | `user_agent` (optional, case-insensitive substring match); `zone` | Per-user (resolved employee number) token sums: `input_token_cnt`, `output_token_cnt`, `final_prefix_cache`. Excludes internal routing rows (`ip_id = 0`). |
+| `/api/non_ok_requests` | GET | `start_time`, `end_time` | `zone` | External requests in the range whose `status` is not `"200 OK"` (NULL status included), enriched with `ip`, `model_name`, `employee_no`, `user_name`. Excludes internal routing rows (`ip_id = 0`). |
+| `/api/access_stats_by_department` | GET | `start_time`, `end_time` | `dept1`, `dept2`, `dept3`, `dept4`, `employee_no`, `user_name`, `ip`, `zone`; use `all` or omit department params for any department. `employee_no`, `user_name`, `ip` support multiple values via comma-separated (`employee_no=EMP001,EMP002`) or repeated params (`employee_no=EMP001&employee_no=EMP002`) | Aggregates successful requests by `<employee_no, ip>` with token usage (count, prefix-cache, input, output). Employee number resolved from the request's apikey first, then the IP's, else `stale`. Filters by department levels and optional user/IP filters when provided. |
 
 ### Input Token Cache Statistics
 
