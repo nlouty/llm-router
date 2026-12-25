@@ -359,6 +359,7 @@ class RequestRepository:
 
             # Separate records by status: each phase holds different resources.
             processing_targets: dict[str, int] = {}          # target_pod_ip -> count (non-PD)
+            external_targets: dict[str, int] = {}            # "<base_url>#k<id>" -> count (issue #373)
             prefilling_targets: dict[str, int] = {}          # prefiller base_url -> count
             decoding_workload: dict[str, int] = {}           # decoder base_url -> count
             decoder_tokens: dict[str, float] = {}            # decoder base_url -> active_tokens sum
@@ -380,7 +381,11 @@ class RequestRepository:
                         decoder_tokens[decoder_part] = decoder_tokens.get(decoder_part, 0.0) + float(record.input_token_cnt or 0)
 
                 elif record.task_status == "processing" and target:
-                    processing_targets[target] = processing_targets.get(target, 0) + 1
+                    # An external request holds a provider key, not a server.
+                    if (record.router_result or "").startswith("external:"):
+                        external_targets[target] = external_targets.get(target, 0) + 1
+                    else:
+                        processing_targets[target] = processing_targets.get(target, 0) + 1
 
             # Atomic status update
             RequestRecord.objects.filter(id__in=record_ids).update(
@@ -392,6 +397,11 @@ class RequestRepository:
             # Atomic workload decrements
             if processing_targets:
                 ServerRepository.decrement_workload_by_targets(processing_targets)
+
+            if external_targets:
+                from router.repositories.external import ExternalRouteRepository
+
+                ExternalRouteRepository.decrement_workload_by_targets(external_targets)
 
             if prefilling_targets:
                 ServerRepository.decrement_workload_by_targets(prefilling_targets)

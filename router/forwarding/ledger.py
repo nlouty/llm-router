@@ -6,7 +6,8 @@ Two write gates, one per column group:
   phase columns, terminal state). Paths and Proxy write request columns only
   through it.
 * ``ServerLedger`` — every write to server-side state (``servers.workload``,
-  ``active_tokens``, circuit-breaker columns). Implemented by Dispatch
+  ``active_tokens``, circuit-breaker columns, and the per-key
+  ``external_routes.workload`` of issue #373). Implemented by Dispatch
   (``RepositoryServerLedger``); Proxy and the paths call ``reserve`` /
   ``release`` synchronously around each send and never touch
   ``ServerRepository`` counters directly.
@@ -20,7 +21,7 @@ from typing import Any, Protocol
 
 from django.utils import timezone
 
-from router.forwarding.contracts import Usage
+from router.forwarding.contracts import TargetKind, Usage
 from router.forwarding.domain.body import request_non_utf8_fail_reason
 from router.forwarding.domain.usage import find_json_id, parse_json_usage, usage_counts
 from router.repositories.external import ExternalRouteRepository
@@ -55,9 +56,10 @@ class ServerBreaker:
 
 
 class ProviderBreaker:
-    """Circuit breaker for an external provider route. Breaker fields live per
-    ``external_routes`` row but are always updated for the whole ``base_url``
-    group (issue #287), so every employee of a provider sees the same state."""
+    """Circuit breaker for an external provider. The route passed in is one
+    of the provider's key rows (``external_routes``); the breaker columns
+    are always updated for the whole ``base_url`` group (issue #287), so
+    every key of a provider sees the same state."""
 
     def __init__(self, route: Any, service: CircuitBreakerService | None = None):
         self.route = route
@@ -111,13 +113,21 @@ class RepositoryServerLedger:
     ``Target`` contract); raw server rows are accepted for the decoder legs."""
 
     def reserve(self, target: Any) -> None:
+        key = _external_key(target)
+        if key is not None:
+            ExternalRouteRepository.increment_workload(key)
+            return
         server = getattr(target, "server", target)
-        if server is not None and getattr(server, "id", 0) != 0:
+        if server is not None and getattr(server, "id", 0) not in (None, 0):
             ServerRepository.increment_workload(server)
 
     def release(self, target: Any) -> None:
+        key = _external_key(target)
+        if key is not None:
+            ExternalRouteRepository.decrement_workload(key)
+            return
         server = getattr(target, "server", target)
-        if server is not None and getattr(server, "id", 0) != 0:
+        if server is not None and getattr(server, "id", 0) not in (None, 0):
             ServerRepository.decrement_workload(server)
 
     def pick_decoder(self, group_id: str | None, attempted_ids: set[int]) -> Any | None:
@@ -426,6 +436,16 @@ class RequestLedger:
 
     def finish_client_closed(self) -> None:
         self.finish(499, "Client Closed Request", task_status="agent_disconnected")
+
+
+def _external_key(target: Any) -> Any | None:
+    """The ``external_routes`` key row an EXTERNAL target reserves workload
+    on (issue #373), else None. Key rows have no ``servers`` identity: their
+    stand-in ``server`` carries ``id=None`` so the server counters are never
+    touched for them."""
+    if getattr(target, "kind", None) is TargetKind.EXTERNAL:
+        return getattr(target, "route", None)
+    return None
 
 
 def _router_result(context) -> str | None:

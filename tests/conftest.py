@@ -26,6 +26,20 @@ def api_test_tables(django_db_setup, django_db_blocker):
             ):
                 schema_editor.delete_model(UserIP)
                 schema_editor.create_model(UserIP)
+            # Issue #373: external_routes became the providers' key pool and
+            # external_model_mappings the per-model policy. A persisted test
+            # database may still carry the per-employee layout (employee_no /
+            # is_enabled, no workload / mode): rebuild both tables in place.
+            for model, table, retired, added in (
+                (ExternalRoute, "external_routes", ("employee_no",), ("workload", "blocked_until")),
+                (ExternalModelMapping, "external_model_mappings", ("is_enabled",), ("mode",)),
+            ):
+                if table in existing_tables and (
+                    any(has_column(table, column) for column in retired)
+                    or any(not has_column(table, column) for column in added)
+                ):
+                    schema_editor.delete_model(model)
+                    schema_editor.create_model(model)
             for model in (Ips, Model, RequestRecord, Server, Whitelist, ServerOperation, MrLiveReview, DailyMrReview, UserIP, Department, CodehubReview, ExternalRoute, ExternalModelMapping):
                 if model._meta.db_table not in existing_tables:
                     schema_editor.create_model(model)

@@ -26,7 +26,7 @@ from router.forwarding.transport.relay import DisconnectScope
 from router.models import Ips, Model, RequestRecord
 from router.route_algorithm.base import ServerSelectionContext
 from router.utils.headers import filter_request_headers
-from router.utils.target import server_target
+from router.utils.target import external_key_target, server_target
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     # Annotation-only: importing ``router.admission`` from here would run the
@@ -86,20 +86,21 @@ class Target:
 
     ``key`` is the exact string written to ``requests.target_pod_ip`` — the
     DB protocol that ``count_new_prefills_by_targets`` / ``recalculate_workload``
-    parse back — so the factory methods reproduce today's three formats
-    byte for byte.
+    parse back — so the factory methods reproduce today's three server formats
+    byte for byte; an external target names the provider key that served the
+    request (``<base_url>#k<id>``).
     """
 
     kind: TargetKind
     key: str
     base_url: str
     server: Any = None                 # MIXED / PREFILLER / DECODER: the servers row
-    route: Any = None                  # EXTERNAL: the external_routes row
-    mapping: Any = None                # EXTERNAL: the external_model_mappings row
+    route: Any = None                  # EXTERNAL: the external_routes row — the provider API key used
+    mapping: Any = None                # EXTERNAL: the external_model_mappings row (the model's policy)
     context_window: int | None = None
     group_id: str | None = None
     model_id: int | None = None
-    workload: bool = True              # reserve/release servers.workload around the attempt
+    workload: bool = True              # reserve/release servers.workload (external: external_routes.workload) around the attempt
     retry: RetryPolicy = RetryPolicy.CONNECT_ONLY
     breaker: Any = None                # Breaker | None (None ⇒ ServerBreaker(server) via the ledger)
     success_policy: SuccessPolicy = SuccessPolicy.IMMEDIATE
@@ -158,28 +159,32 @@ class Target:
         )
 
     @classmethod
-    def external(cls, route: Any, mapping: Any, model_id: int | None) -> "Target":
+    def external(cls, key: Any, policy: Any, model_id: int | None) -> "Target":
+        """``key``: the ``external_routes`` row (one provider API key);
+        ``policy``: the ``external_model_mappings`` row. ``key`` of the target
+        is ``<base_url>#k<id>`` so the request row names the key that served
+        it (workload accounting, stale cleanup)."""
         from types import SimpleNamespace
 
         # A server-shaped stand-in so ``build_upstream_headers`` swaps the
         # client credential for the provider key (id=None ⇒ never counted as
-        # a servers row: no workload, no server breaker, not in attempted ids).
+        # a servers row: the ledger reserves the *key's* workload instead).
         stand_in = SimpleNamespace(
-            id=None, base_url=route.base_url, model_id=model_id, weight=1, role="external",
-            api_key=route.api_key, csb_token=None, context_window=None, group_id=None,
+            id=None, base_url=key.base_url, model_id=model_id, weight=1, role="external",
+            api_key=key.api_key, csb_token=None, context_window=None, group_id=None,
         )
         return cls(
             TargetKind.EXTERNAL,
-            (route.base_url or "")[:500],
-            route.base_url,
+            external_key_target(key),
+            key.base_url,
             server=stand_in,
-            route=route,
-            mapping=mapping,
+            route=key,
+            mapping=policy,
             model_id=model_id,
-            workload=False,
+            workload=True,
             retry=RetryPolicy.NEVER,
-            breaker=ProviderBreaker(route),
-            router_result=f"external:{route.name}:{mapping.internal_model_name}"[:300],
+            breaker=ProviderBreaker(key),
+            router_result=f"external:{key.name}:{policy.internal_model_name}"[:300],
         )
 
 

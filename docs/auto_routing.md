@@ -56,7 +56,7 @@ Auto selection starts when either condition is true:
 
 Auto selection does not start for concrete model requests on the VIP port. Unknown concrete model names are rejected before auto routing, even if a routing model exists.
 
-Independently of auto selection, a normal-port chat request whose session id matches an entry of `router.forced_routing_sessions` — exactly, or by the prefix of an entry ending in `*` — is rewritten to the routing model whatever model it names (issues #357 and #376; step 3). The view-level gates that run before routing — unknown model names, `models.deprecation`, `max_tokens`, concurrency — still apply to the requested model, but the issue #287 external-route divert is skipped for these sessions so the rewrite can happen.
+Independently of auto selection, a normal-port chat request whose session id matches an entry of `router.forced_routing_sessions` — exactly, or by the prefix of an entry ending in `*` — is rewritten to the routing model whatever model it names (issues #357 and #376; step 3). The view-level gates that run before routing — unknown model names, `models.deprecation`, `max_tokens`, concurrency — still apply to the requested model, but the external divert (issue #373) is skipped for these sessions so the rewrite can happen.
 
 ## Selection Sequence
 

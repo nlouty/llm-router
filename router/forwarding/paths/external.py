@@ -1,8 +1,9 @@
 """④c External provider path (design doc §3.8, decisions D6–D10).
 
-One attempt against the employee's provider: no retry, no workload, no
-prefix cache, no PD. The body's ``model`` is rewritten to the provider's
-name, the per-employee provider ``api_key`` replaces the client credential
+One attempt against the provider with one of its API keys (issue #373; the
+key row is ``target.route``, its workload reserved by the ledger): no retry,
+no prefix cache, no PD. The body's ``model`` is rewritten to the provider's
+name, the provider ``api_key`` replaces the client credential
 (``build_upstream_headers`` via ``Target.server``-less route — see
 ``_headers``), and failures count toward the *provider* breaker (5xx and
 transport errors; 4xx is the client's problem). ``router_result`` is carried
@@ -32,8 +33,7 @@ class External:
     # -- Path protocol -----------------------------------------------------------
 
     def send(self, attempt: Attempt, body: bytes) -> PathResult:
-        ctx, target = attempt.ctx, attempt.target
-        route, mapping = target.route, target.mapping
+        ctx = attempt.ctx
         body = self._rewrite(attempt, body)
         self._log_route(attempt)
         result = attempt.exchange.eager(body, timeout=ctx.external_eager_timeout())
@@ -47,7 +47,7 @@ class External:
         return self._failed(attempt, result)
 
     def open_stream(self, attempt: Attempt, body: bytes):
-        ctx, target = attempt.ctx, attempt.target
+        ctx = attempt.ctx
         body = self._rewrite(attempt, body)
         self._log_route(attempt)
         opened = attempt.exchange.open_stream(body, timeout=ctx.stream_timeout)
@@ -80,6 +80,7 @@ class External:
             "request_id": ctx.request_id,
             "provider": target.route.name,
             "base_url": target.route.base_url,
+            "key_id": target.route.id,
             "internal_model": target.mapping.internal_model_name,
             "external_model": target.mapping.external_model_name,
             "stream": bool(ctx.is_stream),

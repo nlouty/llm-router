@@ -1,54 +1,129 @@
 from __future__ import annotations
 
+import random
+
 from django.db.models import F, Value
-from django.db.models.functions import Least
+from django.db.models.functions import Greatest, Least
 from django.utils import timezone
 
 from router.models import ExternalModelMapping, ExternalRoute
+from router.utils.target import parse_external_key_target
 
 
 class ExternalRouteRepository:
-    """Lookup and circuit-breaker state for external routes (issue #287).
+    """Lookup, key pool and circuit-breaker state for external providers
+    (issue #287; key-pool redesign issue #373).
 
-    Breaker fields live per row but are always updated for the whole
-    ``base_url`` group (one provider = N employee rows), so every employee of
-    a provider sees the same circuit state.
+    A provider is the ``external_routes`` rows sharing one ``base_url`` and
+    one ``model_mapping_policy`` — one row per API key. The provider fields
+    and the breaker columns are denormalized per row but always updated for
+    the whole ``base_url`` group, so every key of a provider sees the same
+    circuit state. ``external_model_mappings`` rows name their provider
+    through ``policy_id`` (the group's ``model_mapping_policy``).
     """
 
+    # -- model policy ----------------------------------------------------------
+
     @staticmethod
-    def get_active_route(employee_no: str) -> ExternalRoute | None:
-        if not employee_no:
+    def get_policy(internal_model_name: str) -> ExternalModelMapping | None:
+        """The model's external policy (whatever its mode), or None."""
+        if not internal_model_name:
             return None
         return (
-            ExternalRoute.objects.filter(
-                employee_no=employee_no,
-                is_active=True,
+            ExternalModelMapping.objects.filter(
+                internal_model_name=internal_model_name,
                 deleted_at__isnull=True,
             )
-            .order_by("id")
             .first()
         )
 
     @staticmethod
-    def get_enabled_mapping(policy_id: int, internal_model_name: str) -> ExternalModelMapping | None:
-        if not internal_model_name:
-            return None
-        return ExternalModelMapping.objects.filter(
-            policy_id=policy_id,
-            internal_model_name=internal_model_name,
-            is_enabled=True,
-            deleted_at__isnull=True,
-        ).first()
+    def list_policies() -> list[ExternalModelMapping]:
+        return list(ExternalModelMapping.objects.filter(deleted_at__isnull=True).order_by("id"))
+
+    # -- provider keys ---------------------------------------------------------
 
     @staticmethod
-    def list_enabled_mappings(policy_id: int) -> list[ExternalModelMapping]:
+    def provider_keys(policy_id: int) -> list[ExternalRoute]:
+        """Every non-deleted key row of the provider, in id order (any state)."""
         return list(
-            ExternalModelMapping.objects.filter(
-                policy_id=policy_id,
-                is_enabled=True,
+            ExternalRoute.objects.filter(
+                model_mapping_policy=policy_id,
                 deleted_at__isnull=True,
             ).order_by("id")
         )
+
+    @staticmethod
+    def provider_name(policy_id: int) -> str | None:
+        """The provider label (``router_result``, catalog ``owned_by``)."""
+        return (
+            ExternalRoute.objects.filter(model_mapping_policy=policy_id, deleted_at__isnull=True)
+            .order_by("id")
+            .values_list("name", flat=True)
+            .first()
+        )
+
+    @staticmethod
+    def list_usable_keys(policy_id: int, now=None) -> list[ExternalRoute]:
+        """Keys a new request may be sent with: active, not blocked, and the
+        provider circuit routable. Empty when the provider has no key left."""
+        now = now or timezone.now()
+        keys = [
+            key
+            for key in ExternalRouteRepository.provider_keys(policy_id)
+            if key.is_active and (key.blocked_until is None or key.blocked_until <= now)
+        ]
+        if not keys or not ExternalRouteRepository.is_routable(keys[0], now):
+            return []
+        return keys
+
+    @staticmethod
+    def pick_least_loaded(keys: list[ExternalRoute]) -> ExternalRoute | None:
+        """A random key among those with the fewest in-flight requests.
+
+        Ties go to a random winner (issue #318's rule for servers): a plain
+        ``min()`` would keep sending every new conversation to the lowest-id
+        key and never spread the provider's per-key prefix caches.
+        """
+        if not keys:
+            return None
+        min_load = min(int(key.workload or 0) for key in keys)
+        return random.choice([key for key in keys if int(key.workload or 0) == min_load])
+
+    @staticmethod
+    def increment_workload(key: ExternalRoute) -> None:
+        ExternalRoute.objects.filter(id=key.id).update(workload=F("workload") + 1)
+        key.workload = (key.workload or 0) + 1
+
+    @staticmethod
+    def decrement_workload(key: ExternalRoute) -> None:
+        ExternalRoute.objects.filter(id=key.id, workload__gt=0).update(workload=F("workload") - 1)
+        key.workload = max((key.workload or 0) - 1, 0)
+
+    @staticmethod
+    def decrement_workload_by_targets(target_counts: dict[str, int]) -> None:
+        """Release key workload for stale requests grouped by target string.
+
+        Only ``<base_url>#k<id>`` targets name a key; legacy bare provider
+        base_urls (issue #287 rows) and foreign strings are skipped.
+        """
+        for target, count in target_counts.items():
+            if not target or count <= 0:
+                continue
+            _base_url, key_id = parse_external_key_target(target)
+            if key_id is None:
+                continue
+            ExternalRoute.objects.filter(id=key_id).update(
+                workload=Greatest(F("workload") - count, Value(0))
+            )
+
+    @staticmethod
+    def block_key(key: ExternalRoute, until) -> None:
+        """Keep new requests off the key until ``until`` (a datetime)."""
+        ExternalRoute.objects.filter(id=key.id).update(blocked_until=until)
+        key.blocked_until = until
+
+    # -- provider circuit ------------------------------------------------------
 
     @staticmethod
     def is_routable(route: ExternalRoute, now=None) -> bool:
@@ -56,9 +131,10 @@ class ExternalRouteRepository:
 
         Mirrors ServerRepository._filter_routable: closed always; an open
         circuit becomes a half-open probe once its cooldown expired; half-open
-        accepts the probe. Unlike servers there is no workload counter, so a
-        half-open probe is accepted without a limit — a failed probe re-opens
-        the circuit with doubled cooldown.
+        accepts the probe. Unlike servers there is no probe limit — the key
+        pool has no bearing on whether the *provider* is healthy — a failed
+        probe re-opens the circuit with doubled cooldown. ``route`` may be any
+        key row of the provider: the breaker columns are kept identical group-wide.
         """
         if route.circuit_state == "closed":
             return True

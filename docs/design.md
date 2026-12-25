@@ -11,7 +11,7 @@ This document describes the design of llm-router: what it does, how the code is 
 llm-router is a reverse proxy and API gateway that sits in front of OpenAI-compatible LLM inference servers (vLLM / SGLang). For every `/v1/*` request it:
 
 1. **Admits** it — path allow-list, identity (Bearer api key or client IP), department/whitelist permission, VIP-port gate, client-version block, body parsing, capacity limits (`max_tokens`, concurrency), and records the request.
-2. **Selects a target** — resolves the model (auto routing via a routing LLM, forced sessions, multimodal detection, small-request routing, external provider mapping), then picks a server with a prefix-cache-aware chooser.
+2. **Selects a target** — resolves the model (auto routing via a routing LLM, forced sessions, multimodal detection, small-request routing, external provider policy), then picks a server with a prefix-cache-aware chooser.
 3. **Forwards** it through one of three symmetric paths — single node (pd-mix), PD disaggregation (prefill → decode), or an external provider — with retries, circuit breaking, context-overflow handling, absolute deadlines, and client-disconnect cancellation.
 4. **Accounts for it** — every request gets one `requests` row with its full lifecycle (status, tokens, latencies, prefix-cache ratio, routing decision), plus a per-request JSON event log.
 
@@ -60,7 +60,7 @@ router/
 │   ├── parser.py                    RequestParser: mutating admission (stream_options.include_usage, default max_tokens, fast token estimate)
 │   ├── opencode.py                  OpencodeVersionService (version block / failure delay predicate)
 │   ├── catalog.py                   GET /v1/models capability payload
-│   ├── external_routes.py           ExternalRouteService: employee + model → provider mapping
+│   ├── external_routes.py           ExternalRouteService: model policy → provider key (least loaded)
 │   └── cmdb.py                      CMDBService: identity provisioning source (ips / user_ips rows)
 │
 ├── forwarding/                      the forwarding kernel
@@ -155,13 +155,13 @@ views.proxy(request, path)
 | 8 | `GET /v1/models` answered locally from `catalog.py` | — |
 | 9 | Parse body (`parser.py`): inject `stream_options.include_usage`, default the generation limit, fast token estimate | — |
 | 10 | Resolve requested model; `auto` detection; forced-session detection | — |
-| 11 | **External hook-1**: a concrete requested name mapped on the employee's provider → `Target.external` override (skips capacity checks and deprecation) | — |
+| 11 | **External hook-1**: a concrete requested name whose external policy is `primary` → `Target.external` override with one of the provider's keys (skips capacity checks and deprecation) | — |
 | 12 | Unknown model / deprecated model / `max_tokens` / concurrency (normal port only) | 400 / 400 / 400 / 429 |
 | 13 | Create the `requests` row (`processing`) → `AdmittedRequest` | — |
 
 ### 4.2 Target resolution (`Dispatch._prepare`)
 
-- **chat/completions**: a hook-1 override ends resolution immediately. Otherwise `Rewrite.resolve()` runs the auto-routing chain (§4.8) when applicable, then **external hook-2** (the *resolved* model mapped on the provider → override), then candidates are selected: the VIP pool (when the request is on the VIP port or carries a VIP identity and the model is VIP-eligible) or the PD-aware routable servers for the model (`list_pd_holders`). A `served_as_vip` decision is persisted on the row.
+- **chat/completions**: a hook-1 override ends resolution immediately. Otherwise `Rewrite.resolve()` runs the auto-routing chain (§4.8) when applicable, then **external hook-2** (the *resolved* model's policy is `primary` → override), then candidates are selected: the VIP pool (when the request is on the VIP port or carries a VIP identity and the model is VIP-eligible) or the PD-aware routable servers for the model (`list_pd_holders`). A `served_as_vip` decision is persisted on the row.
 - **embeddings**: least-connection selection, no auto routing, body forwarded unchanged.
 - **other paths** (e.g. non-GET `/v1/models`): candidates only.
 
@@ -188,7 +188,7 @@ The absolute budget is `stream_total_timeout_seconds` for streams and `normal_re
 
 `Attempt` is the object that owns one attempt's bookkeeping; the "general beginning" and "general ending" are its methods.
 
-- **`begin(ctx, target)`**: increments the attempt counter, marks the target tried, records the attempt (target string, prefix-cache ratio, last match), records the model-choosing latency once, persists an external target's `router_result`, reserves server workload, sets the phase (`prefilling` / `processing`).
+- **`begin(ctx, target)`**: increments the attempt counter, marks the target tried, records the attempt (target string, prefix-cache ratio, last match), records the model-choosing latency once, persists an external target's `router_result`, reserves the target's workload (server or provider key), sets the phase (`prefilling` / `processing`).
 - **`settle(PathResult)`** (eager, or a stream that failed before its status line): translates facts into a decision with `plan_eager` — success finishes the row and passes the response through; a connection failure releases workload and hands `NEXT_SERVER` back to Dispatch; an upstream rejection is passed through (or handed back as `CONTEXT_OVERFLOW` — the attempt itself is over, so its reservation is released before Dispatch retries on a larger window or the next ladder rung; the PD path has already released its prefiller and `_release` is idempotent); timeouts abort to Dispatch, which writes the terminal 504/502.
 - **`complete_stream(StreamHandoff)`**: wraps the iterator in a `StreamingHttpResponse`, attaches the chooser's `on_response` hook to `response.close()`, and hands disconnect-scope ownership to the generator. Nothing is finished yet.
 - **`abort(exc)`** / **`client_closed()`**: router-internal exception → 502 with the traceback in the request log; client gone → 499.
@@ -225,8 +225,8 @@ The prefill probe uses `(prefill_connect_timeout_seconds, None)` — no read tim
 
 ### 4.7 External provider (`paths/external.py`)
 
-- Chosen by hook-1 (requested name) or hook-2 (resolved name); never on the VIP port; forced sessions win over hook-1.
-- One attempt (`RetryPolicy.NEVER`), no workload, no prefix cache, no PD. The body's `model` is rewritten to the provider name; the provider `api_key` replaces the client credential.
+- Chosen by hook-1 (requested name) or hook-2 (resolved name) when the model's `external_model_mappings` policy is `primary` (issue #373): the provider is the only service, for every caller. Never on the VIP port; forced sessions win over hook-1. The key is the `external_routes` row picked least-loaded by `ExternalRouteService` (random among ties, among the provider's active, non-blocked keys).
+- One attempt (`RetryPolicy.NEVER`), no prefix cache, no PD. The body's `model` is rewritten to the provider name; the key's `api_key` replaces the client credential. The key's `workload` is reserved and released through the ledger like a server's; the target string names the key (`<base_url>#k<id>`).
 - Provider breaker: 5xx and transport errors count; 4xx does not. `router_result = external:<provider>:<internal>` is persisted before the send (admission buckets and statistics rely on the prefix). Transport failures record `external provider unreachable: …`.
 - Capacity checks (`max_tokens`, concurrency) are not applied: the provider enforces its own limits.
 
@@ -281,7 +281,7 @@ The one state carrier from Dispatch to the paths. It owns the body (`ctx.body`, 
 Target.for_server(server)                 # mixed or prefiller by role
 Target.prefiller(server)                  # key "P: <server target>"
 Target.decoder(decoder, prefiller_key, recompute)   # key "<prefiller key> -- D: <decoder target>[ -- KV_TRANS_FAIL]"
-Target.external(route, mapping, model_id) # workload=False, retry=NEVER, breaker=ProviderBreaker, router_result="external:…"
+Target.external(key, policy, model_id)       # key = external_routes row (a provider API key), workload=True, retry=NEVER, breaker=ProviderBreaker, router_result="external:…", key "<base_url>#k<id>"
 ```
 
 Capability flags drive the generic code without `if kind == …` branches: `workload`, `retry` (`CONNECT_ONLY` / `NEVER`), `breaker`, `success_policy` (`IMMEDIATE` / `DEFERRED_TO_ATTEMPT` for prefillers), `context_window`, `router_result`. `key` is the exact string persisted in `requests.target_pod_ip` (see §6.3).
@@ -383,6 +383,7 @@ Requests are linked to servers by string, not by foreign key. Formats, all produ
 | `<base_url>#s<id>` | same, when several active rows share a `base_url` |
 | `P: <prefiller target>` | PD request in its prefill phase |
 | `P: <prefiller target> -- D: <decoder target>[ -- KV_TRANS_FAIL]` | PD request in its decode phase (suffix: re-dispatched after a KV-transfer failure) |
+| `<base_url>#k<external_routes.id>` | external request, sent with that provider key (issue #373; rows before it carry the bare provider `base_url`) |
 
 `requests.vllm_id` (issue #383) — the upstream response `id`s, for tracing on the vllm-ascend side — reuses the two PD forms for the ids instead of the targets: a bare `<id>` for single-node and external requests, `P: <prefill id>` once the prefill probe answered, `P: <prefill id> -- D: <decode id>` once the decoder answered (`pd_vllm_id`).
 
@@ -390,9 +391,9 @@ Requests are linked to servers by string, not by foreign key. Formats, all produ
 
 `<origin model>:<decision>` for internal routing (`auto:complexity:5`, `m:auto:session-sticky`, `user-model:forced_session_routing`); `external:<provider>:<internal model>` for providers. The prefix before the first `:` is the *entrance* model and is what admission's concurrency bucketing keys on.
 
-### 6.5 `external_routes`
+### 6.5 `external_routes` / `external_model_mappings`
 
-Per-employee provider routes; breaker columns are updated for the whole `base_url` group so every employee of a provider shares one circuit.
+`external_routes` rows are a provider's API keys (issue #373): a provider is the rows sharing one `base_url` / `model_mapping_policy`, its breaker columns are updated for the whole group so every key sees one circuit, and each key carries its own `workload` (in-flight requests, the least-loaded signal) and `blocked_until`. `external_model_mappings` is the per-model policy — provider (`policy_id`), the provider's model name, and the `mode` (`primary` / `backup` / `never`).
 
 ---
 
@@ -461,7 +462,7 @@ Tests run on SQLite (`USE_SQLITE_FOR_TESTS=1`) and are fast (full suite ≈ 20 s
 | Path contracts | `test_pd_retry_policy.py`, `test_pd_disconnect.py`, `test_pd_repository.py`, `test_fake_success.py`, `test_context_overflow.py`, `test_pd_context_overflow.py` | driven through `tests/pd_helpers.py` (`make_pd_attempt`, `RecordingLedger`, `plan_for`): per-leg retry policy, recompute accounting, decoder release, prefix context, 4xx body logging |
 | Facade seams | `test_proxy.py`, `test_proxy_unhandled_exception.py`, `test_timeout_504_policy.py`, `test_ttft_dispatch_latency.py`, `test_llm_choosing_timeout.py` | end-to-end through `ProxyService.forward` with `_perform_request` / `_route_with_retry` fakes: one terminal row per request, 504 policy, TTFT anchoring, probe budget |
 | Routing | `test_server_chooser.py`, `test_prefix_split.py`, `test_session_sticky.py`, `test_forced_session_routing.py`, `test_auto_availability_fallback.py` | chooser and auto-routing decisions |
-| External | `test_external_routing.py` | hook-1/hook-2, provider breaker, no retry, `router_result`, VIP gating |
+| External | `test_external_routing.py` | per-model policy resolution (`primary`/`backup`/`never`), key pool (least-loaded pick, blocked and inactive keys, workload reserve/release, stale-cleanup release, `#k<id>` targets), schema constraints, hook-1/hook-2, provider breaker, no retry, `router_result`, VIP gating |
 | Data | `test_server_target.py`, `test_workload*.py`, `test_circuit_breaker*.py`, `test_requests_repository.py` | target string protocol, workload/active_tokens accounting, breaker transitions |
 | Observability | `test_request_logger.py`, `test_request_context_logging.py` | file layout, buffering, redaction |
 

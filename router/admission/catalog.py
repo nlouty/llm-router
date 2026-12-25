@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from router.config import APP_CONFIG
-from router.models import Ips
+from router.models import ExternalModelMapping, Ips
 from router.repositories.external import ExternalRouteRepository
 from router.repositories.models import ModelRepository
 from router.repositories.servers import ServerRepository
@@ -59,11 +59,12 @@ class ModelCatalogService:
         limit_exempt = is_vip_channel or is_identity_vip
         data = [self._model_entry(model, limit_exempt) for model in models]
         data.append(self._auto_entry(limit_exempt))
-        # Issue #287: a mapped employee's effective catalog on the normal port
-        # includes their provider's mapped model names. VIP-port requests never
-        # go external, so the VIP-port catalog stays internal-only.
-        if employee_no and not is_vip_channel:
-            data = self._merge_external_entries(data, employee_no)
+        # Issue #373: a model whose external policy is ``primary`` is served
+        # only by its provider, so it is listed as that provider's for every
+        # caller on the normal port. VIP-port requests never go external, so
+        # the VIP-port catalog stays internal-only.
+        if not is_vip_channel:
+            data = self._merge_external_entries(data)
 
         payload = {
             "object": "list",
@@ -75,33 +76,39 @@ class ModelCatalogService:
         return payload
 
     @staticmethod
-    def _merge_external_entries(data: list[dict], employee_no: str) -> list[dict]:
-        """Overlay the employee's provider mappings on the internal list.
+    def _merge_external_entries(data: list[dict]) -> list[dict]:
+        """Overlay the ``primary`` external policies on the internal list.
 
-        A mapped name shadows the internal entry (the mapping wins at request
-        time); internal models without a mapping stay listed because the
-        router still serves them as fallback. The router enforces no limits
-        for external calls, so mapped entries advertise null capabilities.
+        A primary name shadows the internal entry (the provider is the only
+        service); every other model — internal-only, ``backup`` or ``never``
+        policies — keeps its gateway entry. The router enforces no limits for
+        external calls, so these entries advertise null capabilities. A policy
+        whose provider has no key row has nothing to be served by and is
+        skipped.
         """
-        route = ExternalRouteRepository.get_active_route(employee_no)
-        if route is None:
+        entries = []
+        for policy in ExternalRouteRepository.list_policies():
+            if policy.mode != ExternalModelMapping.MODE_PRIMARY:
+                continue
+            provider = ExternalRouteRepository.provider_name(policy.policy_id)
+            if provider is None:
+                continue
+            entries.append((policy.internal_model_name, provider))
+        if not entries:
             return data
-        mappings = ExternalRouteRepository.list_enabled_mappings(route.model_mapping_policy)
-        if not mappings:
-            return data
-        mapped_names = {m.internal_model_name.casefold() for m in mappings}
+        external_names = {name.casefold() for name, _provider in entries}
         data = [
             entry
             for entry in data
-            if entry["id"] == "auto" or entry["id"].casefold() not in mapped_names
+            if entry["id"] == "auto" or entry["id"].casefold() not in external_names
         ]
-        for m in mappings:
+        for name, provider in entries:
             data.append(
                 {
-                    "id": m.internal_model_name,
+                    "id": name,
                     "object": "model",
                     "created": 0,
-                    "owned_by": f"external:{route.name}",
+                    "owned_by": f"external:{provider}",
                     "max_context": None,
                     "max_output_tokens": None,
                     "concurrent_limit": None,

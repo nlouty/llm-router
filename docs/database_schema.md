@@ -32,7 +32,7 @@ Row counts this router serves in production (as of 2026-08; update when the magn
 | --- | --- | --- |
 | `models` | < 10 | hot-path lookups per request |
 | `servers`, `departments`, `whitelist` | < 100 each | `servers` rows are updated per request |
-| `external_routes`, `external_model_mappings` | < 100 each | one indexed equality lookup per chat request; circuit updates write the whole `base_url` group |
+| `external_routes`, `external_model_mappings` | < 100 each | one small lookup per chat request (the requested name's policy, then the provider's keys); circuit updates write the whole `base_url` group |
 | `ips`, `user_ips` | ~1,000 | |
 | `requests` | ~7,000,000, expected to reach ~100,000,000 | ~12k requests/hour, no retention job; append-heavy with several UPDATEs per row |
 
@@ -89,7 +89,7 @@ ALTER TABLE whitelist ADD COLUMN expire_time TIMESTAMPTZ NULL;
 
 `user_ips` supports separate IP-backed and API-key-backed rows. An IP-backed row has `ip_id > 0` and an empty `apikey`; an API-key-backed row has `ip_id = 0` and a nonempty `apikey`. Nonzero IP IDs and nonempty API keys are individually unique, and an employee can have only one active API-key row.
 
-`employee_no` resolution is apikey-first (issue #287): a valid Bearer key makes the API-key-backed row the identity and its `employee_no` wins over the IP-backed row's. A key row stored without an `employee_no` (e.g. inserted directly rather than via `/api/apikey`) borrows the IP-backed row's `employee_no`, so admission, whitelist matching and external-provider routing still resolve one. A Bearer key matching no `user_ips` row falls back to the IP-backed identity — unchanged behavior, but now with a warning logged, since a client presenting an unknown credential is almost always a misconfiguration.
+`employee_no` resolution is apikey-first (issue #287): a valid Bearer key makes the API-key-backed row the identity and its `employee_no` wins over the IP-backed row's. A key row stored without an `employee_no` (e.g. inserted directly rather than via `/api/apikey`) borrows the IP-backed row's `employee_no`, so admission and whitelist matching still resolve one. A Bearer key matching no `user_ips` row falls back to the IP-backed identity — unchanged behavior, but now with a warning logged, since a client presenting an unknown credential is almost always a misconfiguration.
 
 API-key rows are never hard-deleted. Invalidation (and a denied registration) store `is_valid = false` and keep the row as a tombstone, so `requests.user_ip_id` keeps resolving the employee for stats — the partial unique index `uniq_user_ips_active_emp_key` already permits one active plus any number of invalidated rows per employee, so no schema change is involved. Registration checks the key string against every stored row: one owned by the same `employee_no` is revived in place (same id), one owned by a different employee is rejected with HTTP 409, and a fresh string inserts a new row.
 
@@ -253,22 +253,23 @@ ALTER TABLE servers ALTER COLUMN role TYPE varchar(32);
 
 `active_tokens` is a decoder-only load estimate (router-managed): reserved when a decoder is chosen after prefill and released when its decode phase ends. A cluster's decode-side pressure — the average of its decoders' weight-normalized workloads — floors each prefiller's effective load during selection: the prefiller competes as `max(workload / weight, avg(decoder workload / decoder weight))`, the bottleneck of its prefill and decode sides with each normalized by its own capacity exactly once, so a decode-saturated cluster is not mistaken for an idle prefiller no matter how large the prefiller's own `weight` (issue #331: decoders are chosen by `active_tokens`, not workload, so the average, not the least-busy decoder, reflects who serves the next request). The floor applies to cross-scope ranking only (cold/new placement and the escape's global fallback): within a cluster it is a constant offset shared by every prefiller, so the #247 overload escape and the within-cluster least-loaded ranking compare prefillers' own prefill-side workloads instead (issue #339).
 
-## External Routing Tables (issue #287)
+## External Routing Tables (issues #287 / #373)
 
-Employees routed to external third-party OpenAI-compatible providers are configured in two tables, deliberately separate from `servers` (providers never join server selection, health probing, workload, or VIP logic). `requests` is unchanged: external requests reuse its columns with the conventions at the end of this section.
+Models served by third-party OpenAI-compatible providers are configured in two tables, deliberately separate from `servers` (providers never join server selection, health probing or VIP logic). `external_routes` holds the providers' **API keys**, `external_model_mappings` the **per-model policy**. `requests` is unchanged: external requests reuse its columns with the conventions at the end of this section.
 
-`external_routes` holds one row per (provider, employee) — the provider fields are denormalized because every employee uses their own `api_key`. The circuit-breaker fields are per row in storage but always updated for the whole `base_url` group, so every employee of a provider sees the same circuit state. `check_db_schema --fix` creates both tables and their partial unique indexes (expect multiple passes on first run: tables first, then identity/constraints/indexes).
+A *provider* is the set of `external_routes` rows sharing one `base_url` and one `model_mapping_policy`; the rows are that provider's keys (one credential per row). The provider fields (`name`, `base_url`, `model_mapping_policy`) and the circuit-breaker fields are denormalized per row and always written for the whole `base_url` group, so every key of a provider sees the same circuit state — a new key row should be inserted with the group's current breaker values. `check_db_schema --fix` creates both tables and their partial unique indexes (expect multiple passes on first run: tables first, then identity/constraints/indexes).
 
 ```sql
 CREATE TABLE external_routes (
     id BIGSERIAL PRIMARY KEY,
     name VARCHAR(100) NOT NULL,                 -- provider label; appears in router_result, keep short
-    base_url VARCHAR(500) NOT NULL,             -- ends with /v1, same convention as servers
-    employee_no VARCHAR(50) NOT NULL,
-    api_key VARCHAR(500) NOT NULL DEFAULT '',   -- per-employee provider credential
-    is_active BOOLEAN NOT NULL DEFAULT TRUE,    -- admin kill-switch; FALSE => fallback to internal
-    model_mapping_policy INTEGER NOT NULL,      -- groups external_model_mappings rows
-    circuit_state VARCHAR(20) NOT NULL DEFAULT 'closed',
+    base_url VARCHAR(500) NOT NULL,             -- provider endpoint; ends with /v1, same convention as servers
+    api_key VARCHAR(500) NOT NULL,              -- the key: the credential sent upstream (never empty)
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,    -- per-key admin kill-switch; FALSE => the key is never picked
+    model_mapping_policy INTEGER NOT NULL,      -- the provider id: == external_model_mappings.policy_id of its models
+    workload INTEGER NOT NULL DEFAULT 0,        -- in-flight requests on the key (router-managed; least-loaded pick)
+    blocked_until TIMESTAMPTZ NULL,             -- router-managed: new requests skip the key until then (RPH exhausted)
+    circuit_state VARCHAR(20) NOT NULL DEFAULT 'closed',   -- provider circuit (written for the whole base_url group)
     consecutive_failures INTEGER NOT NULL DEFAULT 0,
     last_state_change_at TIMESTAMPTZ NULL,
     cooldown_seconds INTEGER NOT NULL DEFAULT 30,
@@ -276,36 +277,52 @@ CREATE TABLE external_routes (
     updated_at TIMESTAMPTZ NULL,
     deleted_at TIMESTAMPTZ NULL
 );
-CREATE UNIQUE INDEX CONCURRENTLY uniq_external_routes_active
-    ON external_routes (employee_no) WHERE is_active AND deleted_at IS NULL;
+CREATE UNIQUE INDEX CONCURRENTLY uniq_external_routes_key
+    ON external_routes (base_url, api_key) WHERE deleted_at IS NULL;
+-- CHECK (api_key <> '')  (external_routes_api_key_nonempty)
 
 CREATE TABLE external_model_mappings (
     id BIGSERIAL PRIMARY KEY,
-    policy_id INTEGER NOT NULL,
+    policy_id INTEGER NOT NULL,                 -- the provider (external_routes.model_mapping_policy)
     internal_model_name VARCHAR(100) NOT NULL,  -- name clients request; == models.model_name when served internally
     external_model_name VARCHAR(200) NOT NULL,  -- exact name this provider expects (case-sensitive)
-    is_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    mode VARCHAR(16) NOT NULL DEFAULT 'never',  -- primary | backup | never
     created_at TIMESTAMPTZ NULL,
     updated_at TIMESTAMPTZ NULL,
     deleted_at TIMESTAMPTZ NULL
 );
-CREATE UNIQUE INDEX CONCURRENTLY uniq_external_model_mappings_active
-    ON external_model_mappings (policy_id, internal_model_name) WHERE deleted_at IS NULL;
+CREATE UNIQUE INDEX CONCURRENTLY uniq_external_model_mappings_active   -- name kept from #287; definition narrowed to the model name
+    ON external_model_mappings (internal_model_name) WHERE deleted_at IS NULL;
+-- CHECK (mode IN ('primary', 'backup', 'never'))  (external_model_mappings_mode_valid)
 ```
 
-Model-name resolution is exact-match only — the GLM-5.2 vs glm-5.2 casing difference is an explicit mapping row, not fuzzy logic. `internal_model_name` must equal `models.model_name` exactly whenever the model is also served internally; provider-only models (e.g. `deepseek-v4-pro`) have no `models` row and their `internal_model_name` is simply the exposed alias (there is no FK, so admin tooling should validate the exact-match rule on insert). Write mapping rows even for identical names so each provider's catalog is explicit.
+`mode` is how the router uses the provider for the model:
 
-Routing rules (VIP-port requests never go external; identity VIP does not matter on the normal port):
+| Mode | Meaning |
+|---|---|
+| `primary` | The provider is the only service (there is no internal deployment): every normal-port chat request for the name goes there. |
+| `backup` | Internal servers serve; the provider takes over new conversations once the internal deployment is over its workload threshold. *Accepted and stored, served internally until the overflow policy of issue #373 lands.* |
+| `never` | The mapping is kept but never used (internal only; provider-only names then get the unknown-model 400). |
 
-- Concrete model name with a mapping → forwarded to the provider: body `model` rewritten to `external_model_name`, client `Authorization`/`x-api-key`/`api-key` stripped, `Authorization: Bearer <api_key>` sent. Deprecation / max_tokens / concurrency checks are skipped (they govern internal capacity).
-- Concrete name without a mapping → internal pipeline as usual (unknown names keep the standard 400).
-- Concrete name whose model has `auto = TRUE` → the mapping wins; without one, the request enters auto routing as usual.
-- `model: auto` → auto routing runs first; if the resolved model is mapped, the request is diverted to the provider, otherwise it serves internally.
-- Circuit open or `is_active = FALSE` → `ExternalRouteService.resolve` returns None and the request falls back to the internal pipeline (provider-only names then get the standard 400).
+Model-name resolution is exact-match only — the GLM-5.2 vs glm-5.2 casing difference is an explicit policy row, not fuzzy logic. `internal_model_name` must equal `models.model_name` exactly whenever the model is also served internally; provider-only models (e.g. `deepseek-v4-pro`) have no `models` row and their `internal_model_name` is simply the exposed alias (there is no FK, so admin tooling should validate the exact-match rule on insert). A model has at most one policy (`uniq_external_model_mappings_active`).
 
-The provider circuit mirrors `servers` (`load_balancer.circuit_breaker.*` thresholds): transport errors and HTTP >= 500 count as failures; 4xx passes through without tripping (a bad per-employee key must not open the circuit for colleagues). Open → half-open probe after `cooldown_seconds` (no probe limit — there is no workload counter; a failed probe doubles the cooldown), success closes. On a failure the whole `base_url` group is updated in one statement.
+Routing rules for a `primary` policy (VIP-port requests never go external; identity VIP does not matter on the normal port):
 
-Recording conventions: `router_result = "external:{name}:{internal_model_name}"` — the `external:` prefix must stay first because `AdmissionService` buckets in-flight rows by the prefix before the first colon (any other format would count external requests toward an internal model's or the auto concurrency bucket); it is persisted at dispatch, never NULL in flight. `target_pod_ip` stores the provider `base_url` (matches no `servers` row, so stale cleanup's workload decrement is a no-op). `model_id` is the internal model's id when one exists, else 0 — provider-only names never get a `models` row created. `GET /v1/models` merges the mapped names (owned_by `external:{name}`, null capability limits) over the internal list for mapped employees on the normal port; mapped names shadow the internal entries.
+- Concrete model name → forwarded to the provider: body `model` rewritten to `external_model_name`, client `Authorization`/`x-api-key`/`api-key` stripped, `Authorization: Bearer <api_key>` sent. Deprecation / max_tokens / concurrency checks are skipped (they govern internal capacity). The divert depends on the model only, not on the caller.
+- Key choice: among the provider's *usable* keys — `is_active`, `blocked_until` NULL or past, provider circuit routable — a random one with the fewest in-flight requests (`workload`), so ties spread over the keys instead of always loading the lowest id. The key's `workload` is reserved at dispatch and released at completion (eager) or at the end of the stream, through the same ledger gate as `servers.workload`.
+- Concrete name whose model has `auto = TRUE` → the policy wins; without one, the request enters auto routing as usual.
+- `model: auto` → auto routing runs first; if the resolved model's policy is `primary`, the request is diverted to the provider, otherwise it serves internally.
+- No usable key (circuit open, every key inactive or blocked) → `ExternalRouteService.resolve` returns None and the request falls back to the internal pipeline (provider-only names then get the standard 400).
+
+The provider circuit mirrors `servers` (`load_balancer.circuit_breaker.*` thresholds): transport errors and HTTP >= 500 count as failures; 4xx passes through without tripping (a bad key must not open the circuit for the provider's other keys). Open → half-open probe after `cooldown_seconds` (no probe limit — the key pool says nothing about the provider's health; a failed probe doubles the cooldown), success closes. On a failure the whole `base_url` group is updated in one statement.
+
+Recording conventions: `router_result = "external:{name}:{internal_model_name}"` — the `external:` prefix must stay first because `AdmissionService` buckets in-flight rows by the prefix before the first colon (any other format would count external requests toward an internal model's or the auto concurrency bucket); it is persisted at dispatch, never NULL in flight. `target_pod_ip` stores `"<base_url>#k<external_routes.id>"` — the key that served the request, so `cleanup_stale_processing` releases the key's `workload` from in-flight rows the same way it releases servers' (rows written before issue #373 carry the bare `base_url` and name no key: nothing is released for them). `model_id` is the internal model's id when one exists, else 0 — provider-only names never get a `models` row created. `GET /v1/models` lists every `primary` name as its provider's (owned_by `external:<name>`, null capability limits) for every caller on the normal port, shadowing the internal entry; `backup` and `never` policies keep the gateway entry.
+
+Upgrading from the per-employee layout of issue #287 (`external_routes.employee_no`, `external_model_mappings.is_enabled`) needs no hand-written DDL — `check_db_schema` converges the whole change (rehearsed on PostgreSQL 17 against a schema created by the old build). Because the old build reads the old columns while the new build reads `workload` / `blocked_until` / `mode`, the service must not be serving with the old build once the fix has run, nor with the new build before it:
+
+1. With the new build checked out and gunicorn stopped: `python manage.py prod check_db_schema --dry-run`, which should list exactly this drift — missing `workload`, `blocked_until`, `mode`; extra `employee_no`, `is_enabled`; the extra `api_key` default; the two missing CHECK constraints; the missing `uniq_external_routes_key`; and *index definition drift* on `uniq_external_model_mappings_active` (same name as before, column list narrowed to `internal_model_name`).
+2. `python manage.py prod check_db_schema --fix` applies it: the old per-employee routes index disappears with its column, the mapping unique is recreated under its kept name, and every existing policy row gets `mode = 'never'` (the column default). Rows with an empty `api_key` would violate the new CHECK constraint — deactivate or delete them first; the old build already kept such rows internal.
+3. Start the new build, then set each policy's `mode` as configuration: `primary` for names that have no internal deployment (until then they answer the unknown-model 400), `backup` where the provider should take new conversations off a busy internal pool, `never` to keep a mapping unused.
 
 Statistics (issue #308): the `external:` prefix also marks provider rows for the stats API. Latency queries (`request_time_stats`, `model_request_time_stats`, `model_latency_boxplot`) and `model_request_count_by_period` exclude them via `internal_only_q()` in `router/repositories/requests.py` (NULL-safe: a NULL or non-`external:` `router_result` counts as internally served); every other stats query — request counts, token sums, distinct IPs, per-employee access stats — keeps them.
 
