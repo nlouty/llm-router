@@ -154,11 +154,17 @@ class ExternalRoute(TimestampedSoftDeleteModel):
       ``servers.workload``);
     * ``blocked_until`` — set when the provider reports the key's request
       budget exhausted (RPH); new requests skip the key until then.
+
+    ``employee_no`` is a record only — who the key was issued to (the
+    issue #287 layout had one row per employee). It takes no part in
+    routing and is not unique: an employee may own several keys, and a key
+    may be registered without one.
     """
 
     name = models.CharField(max_length=100)
     base_url = models.CharField(max_length=500)
     api_key = models.CharField(max_length=500)
+    employee_no = models.CharField(max_length=50, blank=True, default="")
     is_active = models.BooleanField(default=True)
     model_mapping_policy = models.IntegerField()
     workload = models.IntegerField(default=0)

@@ -1,30 +1,50 @@
-"""④c External provider path (design doc §3.8, decisions D6–D10).
+"""④c External provider path (design doc §3.8, decisions D6–D10; issue #373).
 
-One attempt against the provider with one of its API keys (issue #373; the
-key row is ``target.route``, its workload reserved by the ledger): no retry,
-no prefix cache, no PD. The body's ``model`` is rewritten to the provider's
-name, the provider ``api_key`` replaces the client credential
-(``build_upstream_headers`` via ``Target.server``-less route — see
+One attempt against the provider with one of its API keys (the key row is
+``target.route``, its workload reserved by the ledger): no retry on another
+*server*, no internal prefix cache, no PD. The body's ``model`` is rewritten
+to the provider's name, the provider ``api_key`` replaces the client
+credential (``build_upstream_headers`` via ``Target.server``-less route — see
 ``_headers``), and failures count toward the *provider* breaker (5xx and
 transport errors; 4xx is the client's problem). ``router_result`` is carried
 on the target and persisted by ``Attempt.begin``.
+
+Two things live inside the attempt (issue #373):
+
+* **Rate limits.** A 429 whose error names the per-minute budget ("RPM limit
+  exceeded") is waited out and retried on the same key, a bounded number of
+  times; a 429 naming the per-hour budget ("RPH limit exceeded") benches the
+  key (``blocked_until``) and the request continues with another key of the
+  provider — the reservation is handed over and the new key recorded. Any
+  other answer, including a 429 of another kind, is returned as is.
+* **Key affinity.** A successful request records its key as the holder of the
+  request's prefix in the prefix cache (``on_external_response``), so the
+  conversation's next turn is sent with the same key — the provider routes by
+  prefix cache per key.
 """
 from __future__ import annotations
 
 import json
 import logging
+import time
 
+from router.config import APP_CONFIG
 from router.forwarding.attempt import Attempt, AttemptStreamCallbacks
+from router.forwarding.contexts import Target
 from router.forwarding.domain.body import rewrite_model
 from router.forwarding.contracts import AttemptDetails, Outcome, PathResult
 from router.forwarding.transport.exchange import EagerResult
 from router.forwarding.domain.outcomes import FailurePolicy, extract_fail_reason
 from router.forwarding.domain.usage import usage_and_id_from_json
+from router.observability import events
 from router.observability.request_log import append_request_log
 
 logger = logging.getLogger(__name__)
 
-EXTERNAL_POLICY = FailurePolicy.SURFACE_UPSTREAM  # never retry: Target.retry is NEVER
+EXTERNAL_POLICY = FailurePolicy.SURFACE_UPSTREAM  # never retry another server: Target.retry is NEVER
+
+RPM_MARKER = "rpm limit exceeded"
+RPH_MARKER = "rph limit exceeded"
 
 
 class External:
@@ -36,9 +56,12 @@ class External:
         ctx = attempt.ctx
         body = self._rewrite(attempt, body)
         self._log_route(attempt)
-        result = attempt.exchange.eager(body, timeout=ctx.external_eager_timeout())
+        result = self._exchange(attempt, lambda: attempt.exchange.eager(body, timeout=ctx.external_eager_timeout()))
+        if result.outcome is Outcome.CLIENT_CLOSED:
+            return PathResult(Outcome.CLIENT_CLOSED)
         if result.ok:
             self._success(attempt)
+            self._record_prefix(attempt, result.status_code)
             usage, response_id = usage_and_id_from_json(result.content)
             return PathResult(
                 Outcome.SUCCEEDED, result.status_code, result.reason, result.content, result.headers,
@@ -50,13 +73,127 @@ class External:
         ctx = attempt.ctx
         body = self._rewrite(attempt, body)
         self._log_route(attempt)
-        opened = attempt.exchange.open_stream(body, timeout=ctx.stream_timeout)
+        opened = self._exchange(attempt, lambda: attempt.exchange.open_stream(body, timeout=ctx.stream_timeout))
         if isinstance(opened, EagerResult):
+            if opened.outcome is Outcome.CLIENT_CLOSED:
+                return PathResult(Outcome.CLIENT_CLOSED)
             return self._failed(attempt, opened)
         return attempt.handoff(
             opened,
             callbacks=_ExternalStreamCallbacks(attempt, status_code=opened.status_code, reason=opened.reason),
         )
+
+    # -- rate limits ---------------------------------------------------------------
+
+    def _exchange(self, attempt: Attempt, call):
+        """Run ``call`` against the provider and absorb its rate-limit answers
+        within this attempt (see the module docstring). ``call`` is re-run
+        after a wait or a key switch; it reads ``attempt.exchange``, which a
+        switch rebinds to the new key. Everything that is not a recognised
+        rate limit is returned untouched."""
+        config = APP_CONFIG.get("external", {})
+        rpm_left = int(config.get("rpm_max_retries", 2))
+        delay = float(config.get("rpm_retry_delay_seconds", 3))
+        tried_key_ids = {attempt.target.route.id}
+        while True:
+            result = call()
+            if not isinstance(result, EagerResult):
+                return result
+            action = self._rate_limit_action(result)
+            if action is None:
+                return result
+            key = attempt.target.route
+            if action == "rpm":
+                if rpm_left <= 0:
+                    return result
+                rpm_left -= 1
+                append_request_log(attempt.ctx.request_id, json.dumps({
+                    "event": "external_rate_limited",
+                    "kind": "rpm",
+                    "key_id": key.id,
+                    "retries_left": rpm_left,
+                    "delay_seconds": delay,
+                }, ensure_ascii=False))
+                if self._wait(attempt, delay):
+                    return EagerResult(Outcome.CLIENT_CLOSED)
+                continue
+            cooldown = float(config.get("rph_key_cooldown_seconds", 300))
+            attempt.servers.bench_external_key(key, cooldown)
+            next_key = self._other_key(attempt, tried_key_ids)
+            append_request_log(attempt.ctx.request_id, json.dumps({
+                "event": "external_rate_limited",
+                "kind": "rph",
+                "key_id": key.id,
+                "blocked_for_seconds": cooldown,
+                "next_key_id": next_key.id if next_key is not None else None,
+            }, ensure_ascii=False))
+            if next_key is None:
+                return result
+            tried_key_ids.add(next_key.id)
+            self._switch_key(attempt, next_key)
+
+    @staticmethod
+    def _rate_limit_action(result) -> str | None:
+        """``"rpm"`` / ``"rph"`` for a 429 whose error names that budget
+        (case-insensitive, as the provider words it), else None."""
+        if result.outcome is not Outcome.UPSTREAM_REJECTED or (result.status_code or 0) != 429:
+            return None
+        reason = extract_fail_reason(result.content, result.reason).lower()
+        if RPM_MARKER in reason:
+            return "rpm"
+        if RPH_MARKER in reason:
+            return "rph"
+        return None
+
+    @staticmethod
+    def _wait(attempt: Attempt, seconds: float) -> bool:
+        """Sleep ``seconds`` in slices while watching the client. True when the
+        client is gone — the attempt then ends as 499 like any other
+        disconnect, instead of retrying a request nobody waits for."""
+        deadline = time.monotonic() + seconds
+        while True:
+            if attempt.ctx.disconnect.disconnect_event.is_set() or attempt.ctx.client_disconnected():
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.2, remaining))
+
+    @staticmethod
+    def _other_key(attempt: Attempt, tried_key_ids: set[int]):
+        """Another usable key of the same provider, least loaded; None when
+        the request has run out of keys (read through the ledger)."""
+        return attempt.servers.other_external_key(attempt.target, tried_key_ids)
+
+    @staticmethod
+    def _switch_key(attempt: Attempt, new_key) -> None:
+        """Continue the attempt with another key: the reservation is handed
+        over (release the old key, reserve the new one — the attempt's own
+        final release then frees exactly the key in use), the request row
+        names the new target, and the exchange is rebound so the next send
+        carries the new credential."""
+        ctx, old_target = attempt.ctx, attempt.target
+        new_target = Target.external(new_key, old_target.mapping, old_target.model_id)
+        ctx.state.attempts += 1
+        ctx.state.last_target_pod_ip = new_target.key
+        ctx.state.last_server = new_target.server
+        selection = ctx.selection
+        ctx.ledger.record_attempt(
+            new_target.key,
+            ctx.state.attempts,
+            getattr(selection, "prefix_cache", None) if selection is not None else None,
+            getattr(selection, "last_match", None) if selection is not None else None,
+        )
+        append_request_log(ctx.request_id, json.dumps({
+            "event": "external_key_switch",
+            "from_key_id": old_target.route.id,
+            "to_key_id": new_key.id,
+            "attempt": ctx.state.attempts,
+        }, ensure_ascii=False))
+        attempt.servers.release(old_target)
+        attempt.target = new_target
+        attempt.exchange = attempt.exchange_for(new_target)
+        attempt.servers.reserve(new_target)
 
     # -- helpers ------------------------------------------------------------------
 
@@ -83,11 +220,24 @@ class External:
             "key_id": target.route.id,
             "internal_model": target.mapping.internal_model_name,
             "external_model": target.mapping.external_model_name,
+            "reason": ctx.external_reason,
             "stream": bool(ctx.is_stream),
         }, ensure_ascii=False))
 
+    @staticmethod
+    def _record_prefix(attempt: Attempt, status_code: int) -> None:
+        """Tell the chooser's prefix cache which key served the request, so the
+        conversation's next turn keeps it (issue #373)."""
+        hook = getattr(attempt.ctx.effective_chooser(), "on_external_response", None)
+        if hook is None:
+            return
+        try:
+            hook(attempt.target.route, attempt.ctx.selection, status_code, model_name=attempt.target.mapping.internal_model_name)
+        except Exception as exc:  # noqa: BLE001 — the cache is an optimisation
+            events.log_chooser_response_hook_error(attempt.ctx.selection, attempt.target.route, status_code, exc)
+
     def _success(self, attempt: Attempt) -> None:
-        attempt.servers.record_success(attempt.target)   # → ProviderBreaker(route)
+        attempt.servers.record_success(attempt.target)   # → ProviderBreaker(key row)
 
     def _failure(self, attempt: Attempt) -> None:
         attempt.servers.record_failure(attempt.target)
@@ -96,14 +246,15 @@ class External:
         ctx, target = attempt.ctx, attempt.target
         if result.outcome is Outcome.UPSTREAM_REJECTED:
             # Only provider-side failures (5xx) count toward the circuit: a
-            # 4xx (e.g. a bad per-employee key) is the client's problem and
-            # must not open the circuit for colleagues sharing the provider.
+            # 4xx (e.g. a bad key) is the client's problem and must not open
+            # the circuit for the provider's other keys.
             if (result.status_code or 0) >= 500:
                 self._failure(attempt)
             fail_reason = extract_fail_reason(result.content, result.reason)
             append_request_log(ctx.request_id, json.dumps({
                 "event": "external_upstream_error",
                 "provider": target.route.name,
+                "key_id": target.route.id,
                 "status": result.status_code,
                 "fail_reason": fail_reason[:200],
             }, ensure_ascii=False))
@@ -137,11 +288,13 @@ class External:
 class _ExternalStreamCallbacks(AttemptStreamCallbacks):
     """Relay callbacks for the provider stream: no fake-success rule, the
     terminal row never carries a model name (so no ``models`` row is created
-    for a provider-only name), and every failure counts toward the provider
-    breaker except a client disconnect."""
+    for a provider-only name), every failure counts toward the provider
+    breaker except a client disconnect, and a success records its key as the
+    prefix holder (issue #373)."""
 
     def on_success(self, usage: dict | None) -> None:
         self._record_success()
+        External._record_prefix(self.a, self.status_code)
         self._finish_success(usage)
 
     def _finish_success(self, usage: dict | None) -> None:

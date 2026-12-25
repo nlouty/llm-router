@@ -17,6 +17,7 @@ with the attempt, the policy of *what* to write lives here.
 """
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any, Protocol
 
 from django.utils import timezone
@@ -106,6 +107,12 @@ class ServerLedger(Protocol):
         nobody, see ``CircuitBreakerService.record_failure``."""
         ...
 
+    # External key pool (issue #373): the external path asks for another key
+    # of the provider while absorbing rate limits, and benches a key whose
+    # hourly budget the provider reported exhausted.
+    def other_external_key(self, target: Any, tried_key_ids: set[int]) -> Any | None: ...
+    def bench_external_key(self, key: Any, seconds: float) -> None: ...
+
 
 class RepositoryServerLedger:
     """``ServerLedger`` over the repositories (the production implementation).
@@ -168,6 +175,19 @@ class RepositoryServerLedger:
             return
         # Provider breakers (external routes) never see a routing probe.
         breaker.failure()
+
+    def other_external_key(self, target: Any, tried_key_ids: set[int]) -> Any | None:
+        """The least-loaded usable key of the external target's provider,
+        skipping the keys the request already tried; None when none is left."""
+        policy = getattr(target, "mapping", None)
+        if policy is None:
+            return None
+        keys = ExternalRouteRepository.list_usable_keys(policy.policy_id, exclude_ids=tried_key_ids)
+        return ExternalRouteRepository.pick_least_loaded(keys)
+
+    def bench_external_key(self, key: Any, seconds: float) -> None:
+        """Keep new requests off the key for ``seconds`` (RPH exhausted)."""
+        ExternalRouteRepository.block_key(key, timezone.now() + timedelta(seconds=seconds))
 
 
 class RequestServerLedger:

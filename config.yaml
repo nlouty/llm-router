@@ -51,6 +51,15 @@ pd:
   recompute_max: 3
   prefill_connect_timeout_seconds: 5
 
+external:
+  overflow_ratio: 0.7
+  continuation_prefix_hit: 0.5
+  rpm_retry_delay_seconds: 3
+  rpm_max_retries: 2
+  rph_key_cooldown_seconds: 300
+  prefix_cache_ttl_seconds: 3600
+  forced_rules: []
+
 opencode:
   enabled: true
   block_max_version: "1.2.26"

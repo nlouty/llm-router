@@ -191,8 +191,8 @@ class Target:
 @dataclass(frozen=True)
 class AdmittedRequest:
     """① → ②: a request that passed admission (design §3.3). ``record`` is the
-    ``requests`` row created by Entrance; ``target_override`` is set when the
-    requested model name maps to an external provider (hook-1)."""
+    ``requests`` row created by Entrance; ``external_reason`` is set when the
+    request is certain to go to an external provider (hook-1)."""
 
     django_request: HttpRequest
     path: str
@@ -208,7 +208,10 @@ class AdmittedRequest:
     is_auto: bool
     employee_no: str
     record: RequestRecord
-    target_override: Target | None = None
+    # Set by admission (hook-1) when the request is certain to go external
+    # (``primary`` / ``forced``): the internal capacity checks were skipped.
+    # Dispatch's hook-2 then builds the target.
+    external_reason: str | None = None
 
 
 @dataclass
@@ -238,6 +241,7 @@ class RequestContext:
     disconnect: DisconnectScope
     timeouts: http.Timeouts
     target_override: Target | None = None
+    external_reason: str | None = None    # why an external target was chosen (hook-1 intent, refined by hook-2)
     legacy_send: Callable[..., Any] | None = None   # transitional: ProxyService._perform_request
     candidate_cache: dict = field(default_factory=dict)
     candidates: list = field(default_factory=list)
@@ -394,7 +398,7 @@ class RequestContext:
             state=RetryState(),
             disconnect=disconnect or http_open_scope(admitted.django_request),
             timeouts=timeouts or http.Timeouts.from_config(),
-            target_override=admitted.target_override,
+            external_reason=admitted.external_reason,
             legacy_send=legacy_send,
             chooser=chooser,
             maybe_delay_opencode=maybe_delay_opencode,

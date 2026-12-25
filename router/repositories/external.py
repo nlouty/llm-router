@@ -64,14 +64,19 @@ class ExternalRouteRepository:
         )
 
     @staticmethod
-    def list_usable_keys(policy_id: int, now=None) -> list[ExternalRoute]:
-        """Keys a new request may be sent with: active, not blocked, and the
-        provider circuit routable. Empty when the provider has no key left."""
+    def list_usable_keys(policy_id: int, now=None, exclude_ids: set[int] | None = None) -> list[ExternalRoute]:
+        """Keys a new request may be sent with: active, not blocked, the
+        provider circuit routable, and not in ``exclude_ids`` (keys a request
+        already tried while absorbing rate limits). Empty when the provider
+        has no such key left."""
         now = now or timezone.now()
+        exclude_ids = exclude_ids or set()
         keys = [
             key
             for key in ExternalRouteRepository.provider_keys(policy_id)
-            if key.is_active and (key.blocked_until is None or key.blocked_until <= now)
+            if key.is_active
+            and key.id not in exclude_ids
+            and (key.blocked_until is None or key.blocked_until <= now)
         ]
         if not keys or not ExternalRouteRepository.is_routable(keys[0], now):
             return []

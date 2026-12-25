@@ -26,7 +26,7 @@ Request handling includes:
 - normal-port small-request routing
 - VIP-channel eligibility and pool scaling
 - retry, circuit breaker, workload accounting, and request lifecycle logging
-- external-provider routing for models whose external policy is `primary` (issue #373): the provider is the only service, so the request is forwarded there for every caller (model name and API key rewritten — the key picked least-loaded among the provider's keys); `model: auto` routes internally first and diverts only if the resolved model is `primary`. Other policies (`backup`, `never`) and names without one serve internally; VIP-port requests always stay internal
+- external-provider routing by the resolved model's policy (issue #373): `primary` — the provider is the only service — forwards every request (model name and API key rewritten; the key is the one holding the conversation's prefix, else the least-loaded); `backup` forwards new conversations (prefix hit rate below 50 %) once the model's in-flight workload exceeds 70 % of its designed workload and keeps continuations where their cache lives; a forced rule (`external.forced_rules`, e.g. all GREEN-zone traffic) forwards regardless; `never` and names without a policy serve internally. `model: auto` routes internally first and the resolved model's policy then applies; VIP-port requests always stay internal
 
 Example:
 

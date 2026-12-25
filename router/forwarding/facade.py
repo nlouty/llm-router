@@ -221,8 +221,9 @@ class ProxyService:
                 "is_vip_channel": admitted.is_vip_channel,
                 "user_ip_id": admitted.user_ip_id,
             }
-            if admitted.target_override is not None:
+            if admitted.external_reason:
                 event["external"] = True
+                event["external_reason"] = admitted.external_reason
             append_request_log(record.id, json.dumps(event, ensure_ascii=False))
             ctx = RequestContext.from_admitted(
                 admitted,
