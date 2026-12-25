@@ -137,21 +137,32 @@ class Server(TimestampedSoftDeleteModel):
 
 
 class ExternalRoute(TimestampedSoftDeleteModel):
-    """One employee's passthrough route to an external provider (issue #287).
+    """One provider API key — the credential a request is sent upstream with
+    (issue #287, redesigned as a key pool by issue #373).
 
-    Provider fields (``name``, ``base_url``) are denormalized per row — one
-    row per (provider, employee), because every employee uses their own
-    ``api_key`` — and the circuit-breaker fields are always updated for the
-    whole ``base_url`` group so every employee of a provider sees the same
-    circuit state.
+    A *provider* is the set of rows sharing one ``base_url`` and one
+    ``model_mapping_policy``. The provider fields (``name``, ``base_url``,
+    ``model_mapping_policy``) and the circuit-breaker fields are denormalized
+    per row and always written for the whole ``base_url`` group, so every key
+    of a provider sees the same circuit state. Per-key fields:
+
+    * ``api_key`` — the credential (never empty: a request must not reach a
+      provider with the client's own router credential);
+    * ``is_active`` — the admin kill-switch for this key;
+    * ``workload`` — in-flight requests on the key, reserved and released by
+      the ledger around every send (the "least loaded key" signal, like
+      ``servers.workload``);
+    * ``blocked_until`` — set when the provider reports the key's request
+      budget exhausted (RPH); new requests skip the key until then.
     """
 
     name = models.CharField(max_length=100)
     base_url = models.CharField(max_length=500)
-    employee_no = models.CharField(max_length=50)
-    api_key = models.CharField(max_length=500, blank=True, default="")
+    api_key = models.CharField(max_length=500)
     is_active = models.BooleanField(default=True)
     model_mapping_policy = models.IntegerField()
+    workload = models.IntegerField(default=0)
+    blocked_until = models.DateTimeField(blank=True, null=True)
     circuit_state = models.CharField(max_length=20, default="closed")
     consecutive_failures = models.IntegerField(default=0)
     last_state_change_at = models.DateTimeField(blank=True, null=True)
@@ -161,37 +172,69 @@ class ExternalRoute(TimestampedSoftDeleteModel):
         managed = False
         db_table = "external_routes"
         constraints = [
+            # The same endpoint may hand each api_key a different backend
+            # pool, exactly like servers sharing a base_url (issue #310).
             models.UniqueConstraint(
-                fields=["employee_no"],
-                condition=Q(is_active=True, deleted_at__isnull=True),
-                name="uniq_external_routes_active",
+                fields=["base_url", "api_key"],
+                condition=Q(deleted_at__isnull=True),
+                name="uniq_external_routes_key",
+            ),
+            models.CheckConstraint(
+                check=~Q(api_key=""),
+                name="external_routes_api_key_nonempty",
             ),
         ]
 
 
-class ExternalModelMapping(TimestampedSoftDeleteModel):
-    """Model-name mapping for one external provider policy (issue #287).
+EXTERNAL_MODEL_MODES = ("primary", "backup", "never")
 
-    ``internal_model_name`` is the router-facing name clients request: exactly
+
+class ExternalModelMapping(TimestampedSoftDeleteModel):
+    """The external-serving policy of one router-facing model name (issues
+    #287 / #373).
+
+    ``internal_model_name`` is the name clients request: exactly
     ``models.model_name`` when the model is also served internally, or the
     exposed alias for a provider-only model (which has no ``models`` row).
-    Rows are grouped by ``policy_id``; ``external_routes.model_mapping_policy``
-    references the same value.
+    ``policy_id`` names the provider — the ``external_routes.
+    model_mapping_policy`` every key row of that provider carries — and
+    ``external_model_name`` is what that provider expects. ``mode`` says how
+    the router uses the provider for this model:
+
+    * ``primary`` — the provider is the only service: every request goes there;
+    * ``backup``  — internal servers serve; the provider takes new
+      conversations once the internal deployment is over its workload
+      threshold (issue #373 phase 2);
+    * ``never``   — the mapping is kept but never used.
+
+    One row per model name: a model has at most one external policy.
     """
+
+    MODE_PRIMARY, MODE_BACKUP, MODE_NEVER = EXTERNAL_MODEL_MODES
+    MODES = EXTERNAL_MODEL_MODES
 
     policy_id = models.IntegerField()
     internal_model_name = models.CharField(max_length=100)
     external_model_name = models.CharField(max_length=200)
-    is_enabled = models.BooleanField(default=True)
+    mode = models.CharField(max_length=16, default=MODE_NEVER)
 
     class Meta:
         managed = False
         db_table = "external_model_mappings"
         constraints = [
+            # One policy per model name. The constraint keeps the name it had
+            # when it was still unique per (policy_id, internal_model_name):
+            # check_db_schema compares a constraint's definition when its
+            # name already exists, so ``--fix`` replaces the old definition
+            # instead of leaving it in place under a retired name.
             models.UniqueConstraint(
-                fields=["policy_id", "internal_model_name"],
+                fields=["internal_model_name"],
                 condition=Q(deleted_at__isnull=True),
                 name="uniq_external_model_mappings_active",
+            ),
+            models.CheckConstraint(
+                check=Q(mode__in=EXTERNAL_MODEL_MODES),
+                name="external_model_mappings_mode_valid",
             ),
         ]
 

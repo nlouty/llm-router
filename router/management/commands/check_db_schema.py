@@ -1,7 +1,18 @@
+from dataclasses import dataclass
+
 from django.apps import apps
 from django.conf import settings
 from django.core.management.base import BaseCommand
-from django.db import connection
+from django.db import connection, models
+
+
+@dataclass(frozen=True)
+class _Drifted:
+    """A declared index or partial unique constraint that exists by name but
+    with a different definition; ``create_sql`` rebuilds it as declared."""
+
+    name: str
+    create_sql: str
 
 
 class Command(BaseCommand):
@@ -149,16 +160,14 @@ class Command(BaseCommand):
                 if not dry_run:
                     self._execute_index_sql(sql)
 
-        for table, indexes in drift["drifted_indexes"].items():
-            model = {m._meta.db_table: m for m in models}[table]
-            for index in indexes:
-                drop_sql = self._drop_index_sql(index.name)
-                create_sql = self._create_index_sql(model, index)
+        for table, drifted in drift["drifted_indexes"].items():
+            for item in drifted:
+                drop_sql = self._drop_index_sql(item.name)
                 self.stdout.write(drop_sql)
-                self.stdout.write(create_sql)
+                self.stdout.write(item.create_sql)
                 if not dry_run:
                     self._execute_index_sql(drop_sql)
-                    self._execute_index_sql(create_sql)
+                    self._execute_index_sql(item.create_sql)
 
     def _inspect_schema(self, models):
         drift = {
@@ -571,10 +580,10 @@ class Command(BaseCommand):
             for index in indexes:
                 self.stderr.write(f"Missing index in {table}: {index.name}")
 
-        for table, indexes in drift["drifted_indexes"].items():
-            for index in indexes:
+        for table, drifted in drift["drifted_indexes"].items():
+            for item in drifted:
                 self.stderr.write(
-                    f"Index definition drift in {table}: {index.name} "
+                    f"Index definition drift in {table}: {item.name} "
                     "(exists with a different column list or partial-index condition; must be recreated)"
                 )
 
@@ -598,24 +607,40 @@ class Command(BaseCommand):
         return missing
 
     def _drifted_indexes(self, cursor, table, model):
-        """Declared indexes that exist by name but with a different definition.
+        """Declared indexes and partial unique constraints that exist by name
+        but with a different definition.
 
-        Name-only comparison (as ``_missing_indexes`` does) hides condition
-        drift: an index recreated with the same name but an old ``WHERE``
-        predicate stays "present" while Postgres silently stops using it for
-        queries whose predicate is no longer implied. To compare definitions
-        soundly, the expected index is built on an empty temporary copy of
-        the table (``LIKE table`` keeps column names and types) using the
-        same SQL the fixer would apply, and both live and expected indexes
-        are compared through ``pg_get_expr`` so both sides are canonicalized
-        by PostgreSQL itself.
+        Name-only comparison (as ``_missing_indexes`` and
+        ``_missing_constraints`` do) hides definition drift: an index
+        recreated with the same name but an old ``WHERE`` predicate stays
+        "present" while Postgres silently stops using it for queries whose
+        predicate is no longer implied, and a unique constraint whose column
+        list changed keeps enforcing the old one. So the declared definition
+        is built on an empty temporary copy of the table (``LIKE table``
+        keeps column names and types) using the same SQL the fixer would
+        apply, and both live and expected definitions are compared through
+        ``pg_get_expr`` so both sides are canonicalized by PostgreSQL itself.
+
+        ``UniqueConstraint``s are compared the same way when Django creates
+        them as a unique index (partial constraints); ones it creates with
+        ``ALTER TABLE ... ADD CONSTRAINT`` cannot be probed on the copy and
+        are left to the name check.
         """
         if connection.vendor != "postgresql":
             return []
 
-        declared = model._meta.indexes
+        declared: list[tuple[str, str]] = [
+            (index.name, self._create_index_sql(model, index)) for index in model._meta.indexes
+        ]
+        for constraint in model._meta.constraints:
+            if not isinstance(constraint, models.UniqueConstraint):
+                continue
+            create_sql = self._create_constraint_sql(model, constraint)
+            if create_sql.startswith("CREATE UNIQUE INDEX "):
+                declared.append((constraint.name, create_sql))
+
         existing = self._existing_index_names(cursor, table)
-        candidates = [index for index in declared if index.name in existing]
+        candidates = [(name, create_sql) for name, create_sql in declared if name in existing]
         if not candidates:
             return []
 
@@ -625,21 +650,21 @@ class Command(BaseCommand):
         cursor.execute(f"DROP TABLE IF EXISTS {quote_name(probe_table)}")
         cursor.execute(f"CREATE TEMP TABLE {quote_name(probe_table)} (LIKE {quote_name(table)})")
         try:
-            for index in candidates:
+            for name, create_sql in candidates:
                 try:
-                    cursor.execute(self._probe_index_sql(model, index, table, probe_table))
+                    cursor.execute(self._probe_index_sql(create_sql, table, probe_table))
                 except Exception as exc:  # noqa: BLE001
                     self.stderr.write(
-                        f"Could not validate index {index.name} on {table} "
+                        f"Could not validate index {name} on {table} "
                         f"({str(exc)[:60]}); skipping definition check"
                     )
                     continue
-                live = self._index_signature(cursor, index.name, "to_regnamespace(current_schema())")
-                expected = self._index_signature(cursor, index.name, "pg_my_temp_schema()")
+                live = self._index_signature(cursor, name, "to_regnamespace(current_schema())")
+                expected = self._index_signature(cursor, name, "pg_my_temp_schema()")
                 if live is None or expected is None:
                     continue
                 if live != expected:
-                    drifted.append(index)
+                    drifted.append(_Drifted(name, create_sql))
         finally:
             cursor.execute(f"DROP TABLE IF EXISTS {quote_name(probe_table)}")
         return drifted
@@ -657,8 +682,8 @@ class Command(BaseCommand):
         )
         return {row[0] for row in cursor.fetchall()}
 
-    def _probe_index_sql(self, model, index, table, probe_table):
-        sql = self._create_index_sql(model, index)
+    def _probe_index_sql(self, create_sql, table, probe_table):
+        sql = create_sql
         # Concurrent builds are not possible on temporary tables, and the
         # probe must target the copy, not the live table.
         sql = sql.replace("CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS ", "CREATE UNIQUE INDEX ", 1)

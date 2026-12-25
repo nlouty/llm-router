@@ -4,7 +4,7 @@ from django.conf import settings
 from django.core.management import call_command
 from django.db import connection
 
-from router.models import RequestRecord, Server
+from router.models import ExternalModelMapping, RequestRecord, Server
 
 postgres_only = pytest.mark.skipif(
     connection.vendor != "postgresql",
@@ -105,6 +105,50 @@ def has_index(index_name):
             [index_name],
         )
         return cursor.fetchone() is not None
+
+
+def index_columns(index_name):
+    """Key columns of a live index, in order (None when it does not exist)."""
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT array_agg(a.attname ORDER BY k.ord)
+            FROM pg_index i
+            JOIN pg_class c ON c.oid = i.indexrelid
+            JOIN unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) ON true
+            JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+            WHERE c.relname = %s AND c.relnamespace = current_schema()::regnamespace
+            """,
+            [index_name],
+        )
+        row = cursor.fetchone()
+        return tuple(row[0]) if row and row[0] is not None else None
+
+
+MAPPINGS_UNIQUE = "uniq_external_model_mappings_active"
+
+
+def create_mappings_unique_with_old_columns():
+    """The issue #287 definition of the per-model policy's unique: per
+    (policy_id, internal_model_name). Issue #373 kept the name and narrowed
+    it to the model name — the exact "same name, new definition" drift the
+    name-only constraint check cannot see."""
+    with connection.schema_editor() as schema_editor:
+        schema_editor.execute(f'DROP INDEX IF EXISTS "{MAPPINGS_UNIQUE}";')
+        schema_editor.execute(
+            f'CREATE UNIQUE INDEX "{MAPPINGS_UNIQUE}" ON external_model_mappings '
+            "(policy_id, internal_model_name) WHERE deleted_at IS NULL;"
+        )
+
+
+def restore_mappings_unique():
+    constraint = next(
+        c for c in ExternalModelMapping._meta.constraints if c.name == MAPPINGS_UNIQUE
+    )
+    if index_columns(MAPPINGS_UNIQUE) != ("internal_model_name",):
+        with connection.schema_editor() as schema_editor:
+            schema_editor.execute(f'DROP INDEX IF EXISTS "{MAPPINGS_UNIQUE}";')
+            schema_editor.execute(str(constraint.create_sql(ExternalModelMapping, schema_editor)))
 
 
 def has_column(table, column):
@@ -446,3 +490,41 @@ def test_check_db_schema_accepts_matching_partial_index_condition(capsys):
     finally:
         if not has_index(index_name):
             create_request_index(index_name)
+
+
+@postgres_only
+def test_check_db_schema_reports_unique_constraint_definition_drift(capsys):
+    # Issue #373: a partial UniqueConstraint that kept its name but changed
+    # its column list is "present" for the name check — only the definition
+    # check sees that the live index still enforces the old columns.
+    create_mappings_unique_with_old_columns()
+    try:
+        with pytest.raises(SystemExit):
+            call_command("check_db_schema", "--dry-run")
+
+        output = capsys.readouterr()
+        assert f"Index definition drift in external_model_mappings: {MAPPINGS_UNIQUE}" in output.err
+        assert f'DROP INDEX CONCURRENTLY IF EXISTS "{MAPPINGS_UNIQUE}"' in output.out
+        assert (
+            f'CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS "{MAPPINGS_UNIQUE}" '
+            'ON "external_model_mappings" ("internal_model_name")'
+        ) in output.out
+        # Preview only: the drifted constraint is untouched.
+        assert index_columns(MAPPINGS_UNIQUE) == ("policy_id", "internal_model_name")
+    finally:
+        restore_mappings_unique()
+
+
+@postgres_only
+def test_check_db_schema_fix_recreates_drifted_unique_constraint(capsys):
+    create_mappings_unique_with_old_columns()
+
+    call_command("check_db_schema", "--fix")
+
+    output = capsys.readouterr()
+    assert f"Index definition drift in external_model_mappings: {MAPPINGS_UNIQUE}" in output.err
+    assert index_columns(MAPPINGS_UNIQUE) == ("internal_model_name",)
+    assert has_index(MAPPINGS_UNIQUE)
+
+    call_command("check_db_schema")
+    assert "Database schema matches Django model definitions" in capsys.readouterr().out

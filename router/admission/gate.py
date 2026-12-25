@@ -231,11 +231,12 @@ class AdmissionGate:
             model = None if input_is_auto else ModelRepository.get_by_name(input_model_name)
             is_auto = input_is_auto or ModelRepository.should_auto_select(model)
 
-            # Issue #287 hook-1: an employee with an active external route is
-            # forwarded to their provider when the requested (concrete,
-            # non-auto) model name is mapped there — before the unknown-model
-            # check so provider-only names work. Returning here skips the
-            # capacity checks (max_tokens / concurrency): those are
+            # Issue #373 (ex #287) hook-1: a concrete requested name whose
+            # external policy is ``primary`` — the provider is the only
+            # service — is forwarded there with one of the provider's keys —
+            # before the unknown-model check so provider-only names work, and
+            # for every caller (no identity involved). Returning here skips
+            # the capacity checks (max_tokens / concurrency): those are
             # internal-capacity controls, the provider enforces its own
             # limits (decisions D6/D7). VIP-port requests never go external.
             # Issue #357: a forced-routing session is served by the routing
@@ -244,15 +245,15 @@ class AdmissionGate:
                 extract_session_id(dict(request.headers))
             )
             target_override: Target | None = None
-            if (identity.has_employee and not input_is_auto and not vip_channel
+            if (input_model_name and not input_is_auto and not vip_channel
                     and normalized_path == "chat/completions" and request.method == "POST"
                     and not forced_session):
-                external = ExternalRouteService().resolve(identity.employee_no, input_model_name)
+                external = ExternalRouteService().resolve(input_model_name)
                 if external is not None:
-                    route, mapping = external
-                    mapped_model = ModelRepository.get_by_name(mapping.internal_model_name)
+                    key, policy = external
+                    mapped_model = ModelRepository.get_by_name(policy.internal_model_name)
                     model = mapped_model
-                    target_override = Target.external(route, mapping, mapped_model.id if mapped_model else None)
+                    target_override = Target.external(key, policy, mapped_model.id if mapped_model else None)
 
             if target_override is None:
                 if input_model_name and not input_is_auto and model is None:

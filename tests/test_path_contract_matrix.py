@@ -53,6 +53,8 @@ DECODER = dict(id=2, base_url="http://d.example", role="decoder", context_window
 DECODER2 = dict(id=4, base_url="http://d2.example", role="decoder", context_window=8192, group_id="g1", model_id=3)
 ROUTE = dict(id=5, name="prov", base_url="http://ext.example", api_key="k", csb_token=None)
 MAPPING = dict(id=9, internal_model_name="m", external_model_name="prov-m")
+# An external attempt records the provider key that served it (issue #373).
+EXTERNAL_TARGET = "http://ext.example#k5"
 
 
 # --------------------------------------------------------------------------
@@ -333,7 +335,7 @@ SCENARIOS = [
             PD: Expect(Outcome.SUCCEEDED, successes=2, finish=200, recompute_count=0,
                        record_attempt_target="P: http://p.example -- D: http://d.example",
                        prefill_vllm_id=PREFILL_ID, finish_vllm_id=DECODE_PAIR),
-            EXTERNAL: Expect(Outcome.SUCCEEDED, successes=1, finish=200, record_attempt_target="http://ext.example",
+            EXTERNAL: Expect(Outcome.SUCCEEDED, successes=1, finish=200, record_attempt_target=EXTERNAL_TARGET,
                              finish_vllm_id="chatcmpl-ok"),
         },
     ),
@@ -449,7 +451,7 @@ MATRIX = [(s.name, path) for s in SCENARIOS for path in s.paths]
 DEFAULT_TARGET = {
     MIXED: "http://s.example",
     PD: "P: http://p.example -- D: http://d.example",
-    EXTERNAL: "http://ext.example",
+    EXTERNAL: EXTERNAL_TARGET,
 }
 
 
@@ -490,10 +492,10 @@ def test_path_contract(name, path, seq):
 
     # ledger discipline (D4 / D13): reserve precedes every send and is balanced
     assert seq.kinds()[0] == "record_attempt"
-    if wired.attempt.target.workload:                               # external targets carry no workload
-        assert seq.count("reserve") == seq.count("release") == 1      # the attempt's own target
-    else:
-        assert seq.count("reserve") == seq.count("release") == 0
+    # The attempt's own target (a server, or the provider key of an external
+    # target — issue #373) is reserved once and released once.
+    assert seq.count("reserve") == seq.count("release") == 1
+    assert seq.kinds().index("record_attempt") < seq.kinds().index("reserve")
     assert seq.count("reserve_decoder") == seq.count("release_decoder")
     if path == PD:
         rounds = expected.decode_rounds if expected.decode_rounds is not None else 1 + (expected.recompute_count or 0)

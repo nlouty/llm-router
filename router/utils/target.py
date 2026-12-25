@@ -34,6 +34,14 @@ PD_DECODE_PREFIX = "D: "
 PD_DECODE_SEPARATOR = " -- " + PD_DECODE_PREFIX
 PD_KV_TRANSFER_FAIL_SUFFIX = " -- KV_TRANS_FAIL"
 
+# External provider keys (issue #373): a request sent with one of a
+# provider's API keys records "<base_url>#k<external_routes.id>" so the row
+# names the key that served it — key workload is reserved and released per
+# key, and the stale cleanup releases it from this string, like the "#s<id>"
+# form above does for servers. Legacy external rows carry the bare base_url.
+EXTERNAL_KEY_SUFFIX = "#k"
+_EXTERNAL_KEY_RE = re.compile(r"#k(\d+)$")
+
 _duplication_cache: tuple[float, frozenset[str]] | None = None
 
 
@@ -94,11 +102,37 @@ def parse_server_target(target: str | None) -> tuple[str, int | None]:
     """Split a recorded target into ``(base_url, server_id | None)``.
 
     The ``#s<id>`` suffix self-describes the owning row; targets without it
-    are plain/legacy strings attributed by base_url.
+    are plain/legacy strings attributed by base_url. An external key target
+    (``#k<id>``) does not match, so it names no server — as intended.
     """
     if not target:
         return "", None
     match = _ID_SUFFIX_RE.search(target)
+    if match:
+        return target[: match.start()], int(match.group(1))
+    return target, None
+
+
+def external_key_target(key) -> str:
+    """``<base_url>#k<id>`` of the ``external_routes`` row a request is sent
+    with; the bare ``base_url`` when the row has no id yet."""
+    base = (getattr(key, "base_url", "") or "")
+    key_id = getattr(key, "id", None)
+    if not base or key_id is None:
+        return base[:TARGET_MAX_LENGTH]
+    suffix = f"{EXTERNAL_KEY_SUFFIX}{key_id}"
+    return base[: TARGET_MAX_LENGTH - len(suffix)] + suffix
+
+
+def parse_external_key_target(target: str | None) -> tuple[str, int | None]:
+    """Split an external key target into ``(base_url, key_id | None)``.
+
+    A legacy bare provider ``base_url`` (issue #287 rows) yields no key id:
+    it names no ``external_routes`` row, so nothing is released for it.
+    """
+    if not target:
+        return "", None
+    match = _EXTERNAL_KEY_RE.search(target)
     if match:
         return target[: match.start()], int(match.group(1))
     return target, None

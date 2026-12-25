@@ -65,14 +65,14 @@ class Rewrite:
         append_request_log(record.id, json.dumps(tokenizer_event, ensure_ascii=False))
 
     def external_override(self, ctx: RequestContext) -> bool:
-        """Issue #287 hook-2: after auto routing ran, a resolved model that is
-        mapped on the employee's provider diverts the request there. VIP-port
-        requests never go external."""
-        if not ctx.employee_no or ctx.is_vip_channel or ctx.model is None:
+        """Issue #373 (ex #287) hook-2: after auto routing ran, a resolved
+        model whose external policy is ``primary`` diverts the request to
+        its provider. VIP-port requests never go external."""
+        if ctx.is_vip_channel or ctx.model is None:
             return False
-        external = ExternalRouteService().resolve(ctx.employee_no, ctx.model.model_name)
+        external = ExternalRouteService().resolve(ctx.model.model_name)
         if external is None:
             return False
-        route, mapping = external
-        ctx.target_override = Target.external(route, mapping, ctx.model_id)
+        key, policy = external
+        ctx.target_override = Target.external(key, policy, ctx.model_id)
         return True

@@ -26,7 +26,7 @@ Request handling includes:
 - normal-port small-request routing
 - VIP-channel eligibility and pool scaling
 - retry, circuit breaker, workload accounting, and request lifecycle logging
-- external-provider routing for mapped employees (issue #287): a concrete model name mapped on the employee's provider is forwarded there (model name and API key rewritten); `model: auto` routes internally first and diverts only if the resolved model is mapped. Unmapped names serve internally; VIP-port requests always stay internal
+- external-provider routing for models whose external policy is `primary` (issue #373): the provider is the only service, so the request is forwarded there for every caller (model name and API key rewritten — the key picked least-loaded among the provider's keys); `model: auto` routes internally first and diverts only if the resolved model is `primary`. Other policies (`backup`, `never`) and names without one serve internally; VIP-port requests always stay internal
 
 Example:
 
@@ -52,7 +52,7 @@ curl -i http://localhost:8001/v1/chat/completions \
 - `data[].concurrent_limit`: concurrency ceiling admission enforces right now (base `concurrent_limit`, ×4 during the off-peak boost window); `null` when there is no ceiling — the VIP port, or a VIP identity (`user_ips.vip`), where the concurrency check is skipped. Concurrency is counted per employee (issue #301): in-flight requests on any of his `user_ips` rows (apikey or IP-backed) or from his bound IPs share one bucket; anonymous traffic is counted per client IP
 - top-level `ip`, and `employee_no` when the identity resolved
 
-For an employee with an active external route (issue #287), the normal-port list also merges their provider's mapped model names (owned_by `external:{provider}`) with null capability limits; a mapped name shadows the internal entry, unmapped internal models stay listed, and `auto` is kept. The VIP-port list stays internal-only.
+A model whose external policy is `primary` (issue #373) is served only by its provider, so the normal-port list shows it as that provider's for every caller (owned_by `external:{provider}`, null capability limits), shadowing the internal entry; models with a `backup` or `never` policy keep their gateway entry, and `auto` is kept. The VIP-port list stays internal-only.
 
 Gateway internals (port, VIP channel state, boost window) are deliberately not exposed. Deprecated models (`models.deprecation` set) are hidden on the normal port but listed on the VIP port. The response is OpenAI-compatible (`object: "list"`) so existing clients keep working. Other methods on `/v1/models` keep the legacy behavior: the request is proxied to a random online routable server.
 

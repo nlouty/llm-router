@@ -95,11 +95,11 @@ A Django + Gunicorn based reverse-proxy / API gateway that sits in front of one 
   - `POST /api/mr_live_review` and `POST /api/codehub_review` — ingest review records for reporting
   - `GET /api/download/ai_assistant` — download `AI_Assistant.exe`
 
-- **External Provider Routing** (issue #287)
-  - Employees with an active `external_routes` row (matched by `employee_no`) are forwarded to their third-party OpenAI-compatible provider: the request is recorded, the body `model` is rewritten via `external_model_mappings` (`policy_id` grouping; exact match, case-sensitive), and the per-employee provider `api_key` replaces the client credential
-  - Concrete mapped names divert before internal validation (provider-only model names work); `model: auto` and `auto = TRUE` models route internally first and divert only when the (resolved) model is mapped; unmapped names keep the internal pipeline or the standard unknown-model 400
-  - Provider circuit breaker grouped by `base_url` (transport errors and 5xx trip; 4xx passes through): open circuit or `is_active = FALSE` falls routing back to internal servers instantly
-  - VIP-port requests always stay internal; identity VIP does not affect the normal port; `GET /v1/models` merges mapped names (`owned_by: external:<provider>`) for mapped employees
+- **External Provider Routing** (issue #373; the per-employee divert of #287 is retired)
+  - A model whose `external_model_mappings` policy is `primary` is served only by its provider: the request is recorded, the body `model` is rewritten to the policy's `external_model_name` (exact match, case-sensitive), and one of the provider's API keys — the `external_routes` rows sharing the policy's `policy_id` — replaces the client credential. The key is picked least-loaded (`workload`, random among ties) among the provider's active, non-blocked keys; the divert depends on the model only, not on the caller
+  - Concrete `primary` names divert before internal validation (provider-only model names work); `model: auto` and `auto = TRUE` models route internally first and divert only when the (resolved) model is `primary`; `backup` / `never` policies and names without a policy keep the internal pipeline or the standard unknown-model 400
+  - Provider circuit breaker grouped by `base_url` (transport errors and 5xx trip; 4xx passes through): an open circuit or no usable key falls routing back to internal servers instantly
+  - VIP-port requests always stay internal; identity VIP does not affect the normal port; `GET /v1/models` lists `primary` names (`owned_by: external:<provider>`) for every caller
 
 - **Management Commands**
   - `init_db` — validate DB connectivity and required tables

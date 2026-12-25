@@ -31,7 +31,6 @@ from router.models import (
     Model,
     RequestRecord,
     Server,
-    UserIP,
 )
 from router.repositories.requests import LLM_CHOOSING_IP_ID
 from router.route_algorithm.auto import AutoRouteAlgorithm
@@ -499,24 +498,27 @@ def test_forced_record_does_not_pin_the_session(monkeypatch):
 
 
 def _seed_external_route(internal="user-model"):
-    ip = Ips.objects.create(ip="127.0.0.1")
-    UserIP.objects.create(ip_id=ip.id, employee_no="E1001", user_name="External Tester")
+    # Issue #373: the divert is a per-model policy (``primary`` = the provider
+    # is the only service), served with one of the provider's key rows.
+    Ips.objects.create(ip="127.0.0.1")
     ExternalRoute.objects.create(
         name="vendor-a",
         base_url="http://ext.example/v1",
-        employee_no="E1001",
         api_key="sk-emp-1",
         model_mapping_policy=1,
     )
     ExternalModelMapping.objects.create(
-        policy_id=1, internal_model_name=internal, external_model_name="User-Model-Ext"
+        policy_id=1,
+        internal_model_name=internal,
+        external_model_name="User-Model-Ext",
+        mode=ExternalModelMapping.MODE_PRIMARY,
     )
 
 
 def test_mapped_concrete_model_from_forced_session_stays_internal(monkeypatch):
-    # Issue #357 wins over the issue #287 view-level divert: a mapped concrete
-    # model requested by a forced session is rewritten to the internal routing
-    # model instead of being forwarded to the employee's provider.
+    # Issue #357 wins over the issue #373 view-level divert: a ``primary``
+    # external model requested by a forced session is rewritten to the
+    # internal routing model instead of being forwarded to the provider.
     _, routing_model = _setup()
     _seed_external_route()
     calls = _patch_upstream(monkeypatch, [])
@@ -532,9 +534,9 @@ def test_mapped_concrete_model_from_forced_session_stays_internal(monkeypatch):
 
 
 def test_mapped_concrete_model_from_trivial_chrys_role_stays_internal(monkeypatch):
-    # Same precedence for the role sessions (issue #376): a mapped concrete
-    # model requested by a trivial chrys role goes to the routing model, not
-    # to the employee's provider.
+    # Same precedence for the role sessions (issue #376): a ``primary``
+    # external model requested by a trivial chrys role goes to the routing
+    # model, not to the provider.
     _, routing_model = _setup()
     _seed_external_route()
     calls = _patch_upstream(monkeypatch, [])
