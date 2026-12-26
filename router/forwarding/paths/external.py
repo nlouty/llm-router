@@ -308,10 +308,14 @@ class _ExternalStreamCallbacks(AttemptStreamCallbacks):
     def on_total_timeout(self) -> None:
         self._record_failure()
 
-    def on_read_timeout(self) -> None:
+    def on_read_timeout(self, exc: BaseException | None = None) -> None:
+        self._note_stream_exception(exc, event="stream_read_timeout")
         self._record_failure()
 
-    def on_request_exception(self) -> None:
+    def on_request_exception(self, exc: BaseException | None = None) -> None:
+        # Issue #191: the inherited finish_request_exception names the
+        # reader's exception on the row; the breaker counts the provider.
+        self._note_stream_exception(exc, event="stream_request_exception")
         self._record_failure()
 
     def on_unhandled(self, exc: BaseException) -> None:

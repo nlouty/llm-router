@@ -784,8 +784,10 @@ class PdDisaggregation:
                 except Exception:  # noqa: BLE001
                     pass
                 try:
+                    # The row carries the same self-describing reason as the
+                    # log (issue #191), not a second copy of the status line.
                     ctx.ledger.finish_stream_request_exception(
-                        "502 Bad Gateway", current_target, state.attempts, ctx.model, selection
+                        fail_reason, current_target, state.attempts, ctx.model, selection
                     )
                 except Exception:  # noqa: BLE001
                     logger.exception("failed to finish PD streaming record %s after unhandled exception", ctx.request_id)
@@ -905,12 +907,16 @@ class _PdStreamCallbacks(AttemptStreamCallbacks):
         # cut-off, not evidence against the decoder.
         events.log_request_context_for(self.a.ctx.selection)
 
-    def on_read_timeout(self) -> None:
+    def on_read_timeout(self, exc: BaseException | None = None) -> None:
         events.log_request_context_for(self.a.ctx.selection)
+        self._note_stream_exception(exc, event="stream_read_timeout")
         self.path._failure(self.a, self.decoder_target)
 
-    def on_request_exception(self) -> None:
+    def on_request_exception(self, exc: BaseException | None = None) -> None:
+        # Issue #191: the inherited finish_request_exception then names the
+        # reader's exception on the row, against the decoder's key.
         events.log_request_context_for(self.a.ctx.selection)
+        self._note_stream_exception(exc, event="stream_request_exception")
         self.path._failure(self.a, self.decoder_target)
 
     def on_release(self) -> None:

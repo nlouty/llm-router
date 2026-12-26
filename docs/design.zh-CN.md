@@ -422,7 +422,7 @@ ProxyService().ask(ctx, routing_model, payload, timeout=None) -> ProbeResponse  
 
 | 阶段 | 事件 |
 |---|---|
-| 生命周期 | `request_received` · `route_start` · `server_chosen` · `no_server_available` · `no_candidates` · `multi_server_route` · `timeout_budget_exceeded` · `context_overflow_output_reduction` · `server_attempt` · `fake_success` · `failure_response` · `request_context` · `upstream_error` · `chooser_response_hook_error` · `harness_retry_new_server` |
+| 生命周期 | `request_received` · `route_start` · `server_chosen` · `no_server_available` · `no_candidates` · `multi_server_route` · `timeout_budget_exceeded` · `context_overflow_output_reduction` · `server_attempt` · `fake_success` · `failure_response` · `request_context` · `stream_request_exception` · `stream_read_timeout` · `upstream_error` · `chooser_response_hook_error` · `harness_retry_new_server` |
 | 前缀缓存 | `prefix_cache_match` · `prefix_server_chosen` |
 | PD | `pd_holders_list` · `pd_prefill_start` · `pd_prefill_success` · `pd_prefill_error` · `pd_prefill_cancelled` · `pd_decoder_pick` · `pd_decoder_chosen` · `pd_decode_response` · `pd_decode_error` · `pd_decode_success` · `pd_recompute` · `pd_recompute_limit_exceeded` · `pd_no_decoder` |
 | 外部 | `external_route`（含决策 `reason`）· `external_rate_limited` · `external_key_switch` · `external_upstream_error` · `external_read_timeout` · `external_upstream_exception` · `prefix_holder_error` |
@@ -467,6 +467,6 @@ ProxyService().ask(ctx, routing_model, payload, timeout=None) -> ProbeResponse  
 | 路由 | `test_server_chooser.py`、`test_prefix_split.py`、`test_session_sticky.py`、`test_forced_session_routing.py`、`test_auto_availability_fallback.py` | chooser 与 auto 路由决策 |
 | 外部 | `test_external_routing.py`、`test_external_policy.py` | 策略解析（`primary`/`backup`/`never`）、纯决策表、设计负载/溢出算术、强制规则、密钥池（最少负载、封锁与停用的密钥、workload 记账、stale 清理释放、`#k<id>` 目标串）、经前缀缓存的密钥亲和（`k<id>` 持有者、不再写匿名条目）、供应商 429 处理（RPM 等待重试、RPH 封锁切换、其他 429、等待中断连、流式）、schema 约束、hook-1/hook-2、供应商熔断、VIP 门禁 |
 | 数据 | `test_server_target.py`、`test_workload*.py`、`test_circuit_breaker*.py`、`test_requests_repository.py` | 目标串协议、workload/active_tokens 记账、熔断迁移 |
-| 可观测性 | `test_request_logger.py`、`test_request_context_logging.py` | 文件布局、缓冲、脱敏 |
+| 可观测性 | `test_request_logger.py`、`test_request_context_logging.py` | 文件布局、缓冲、脱敏、流式异常事件与 `fail_reason`（#191） |
 
 新增一条转发路径：实现 `Path` 协议，在 `ProxyService` 的路径表注册，并加入路径契约矩阵（同样的场景、同样的 `PathResult` 形状与账本调用序列）。

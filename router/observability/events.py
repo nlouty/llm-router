@@ -170,6 +170,29 @@ def log_failure_response(
     safe_append_request_log(request_id, json.dumps(payload, ensure_ascii=False))
 
 
+def log_stream_exception(
+    request_id: int,
+    exc: BaseException,
+    *,
+    event: str = "stream_request_exception",
+    ttft_ms: int | None = None,
+) -> None:
+    """The relay's reader raised while the upstream stream was open (issue
+    #191). Records *which* exception — ELB reset, truncated chunk, decode
+    error, a read timeout — so the bare 502/504 on the row can be told apart
+    from the router's own records instead of the peer's logs. Diagnostics
+    only: a logging failure must never break the terminal write."""
+    payload = {
+        "event": event,
+        "request_id": request_id,
+        "error_type": type(exc).__name__,
+        "reason": str(exc)[:500],
+    }
+    if ttft_ms is not None:
+        payload["ttft_ms"] = ttft_ms
+    safe_append_request_log(request_id, json.dumps(payload, ensure_ascii=False))
+
+
 def log_chooser_response_hook_error(context, server, status_code: int, exc: Exception) -> None:
     append_request_log(
         context.request_id,
