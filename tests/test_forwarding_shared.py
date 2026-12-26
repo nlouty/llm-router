@@ -48,6 +48,8 @@ class _Recorder:
         self.response_ids: list[str] = []
         self.unhandled: BaseException | None = None
         self.client_left: dict | None = None
+        self.read_timeout_exc: BaseException | None = None
+        self.request_exc: BaseException | None = None
 
     def on_first_chunk(self): self.calls.append("first_chunk")
     def on_response_id(self, response_id): self.calls.append("response_id"); self.response_ids.append(response_id)
@@ -59,9 +61,9 @@ class _Recorder:
         self.calls.append("client_left")
         self.client_left = dict(generation_done=generation_done, done_seen=done_seen,
                                 chunks_forwarded=chunks_forwarded, bytes_forwarded=bytes_forwarded)
-    def on_read_timeout(self): self.calls.append("read_timeout")
+    def on_read_timeout(self, exc=None): self.calls.append("read_timeout"); self.read_timeout_exc = exc
     def finish_read_timeout(self): self.calls.append("finish_read_timeout")
-    def on_request_exception(self): self.calls.append("request_exception")
+    def on_request_exception(self, exc=None): self.calls.append("request_exception"); self.request_exc = exc
     def finish_request_exception(self): self.calls.append("finish_request_exception")
     def on_unhandled(self, exc): self.calls.append("unhandled"); self.unhandled = exc
     def on_release(self): self.calls.append("release")
@@ -328,6 +330,8 @@ def test_relay_read_timeout_emits_timeout_frame_then_finishes():
     assert frames[-1].startswith(b"data: ") and b"gateway_timeout_error" in frames[-1]
     assert result.outcome is relay.RelayOutcome.READ_TIMEOUT
     assert rec.calls == ["first_chunk", "read_timeout", "finish_read_timeout", "release", "stream_done"]
+    # Issue #191: the reader's exception reaches the attempt, not just the outcome
+    assert rec.read_timeout_exc is upstream._error
 
 
 def test_relay_read_timeout_after_watcher_cancel_is_client_closed():
@@ -343,6 +347,8 @@ def test_relay_request_exception_emits_502_frame():
     assert b'"server_error"' in frames[-1]
     assert result.outcome is relay.RelayOutcome.REQUEST_EXCEPTION
     assert rec.calls == ["first_chunk", "request_exception", "finish_request_exception", "release", "stream_done"]
+    # Issue #191: the reader's exception reaches the attempt, not just the outcome
+    assert rec.request_exc is upstream._error
 
 
 def test_relay_total_timeout(monkeypatch):

@@ -374,6 +374,9 @@ class AttemptStreamCallbacks:
         self.status_code = status_code
         self.reason = reason
         self.target_key = attempt.target.key
+        # The relay reader's exception (issue #191), kept between on_* and
+        # finish_* so the terminal fail_reason can name it.
+        self.stream_exc: BaseException | None = None
 
     # -- success ---------------------------------------------------------------
 
@@ -436,8 +439,17 @@ class AttemptStreamCallbacks:
             "ttft_ms": self.a.ttft_ms,
         }, ensure_ascii=False))
 
-    def on_read_timeout(self) -> None:
+    def _note_stream_exception(self, exc: BaseException | None, *, event: str) -> None:
+        """Issue #191: keep the reader's exception for the terminal
+        ``fail_reason`` and log it as its own event. ``None`` is the
+        pre-issue call shape: the row keeps the generic reason."""
+        self.stream_exc = exc
+        if exc is not None:
+            events.log_stream_exception(self.a.ctx.request_id, exc, event=event, ttft_ms=self.a.ttft_ms)
+
+    def on_read_timeout(self, exc: BaseException | None = None) -> None:
         events.log_request_context_for(self.a.ctx.selection)
+        self._note_stream_exception(exc, event="stream_read_timeout")
         self.a.servers.record_failure(self.a.target)
         self.a.ctx.state.last_status, self.a.ctx.state.last_reason = 504, "Gateway Timeout"
 
@@ -446,15 +458,25 @@ class AttemptStreamCallbacks:
             self.target_key, self.a.ctx.state.attempts, self.a.ctx.model, self.a.ctx.selection
         )
 
-    def on_request_exception(self) -> None:
+    def on_request_exception(self, exc: BaseException | None = None) -> None:
         events.log_request_context_for(self.a.ctx.selection)
+        self._note_stream_exception(exc, event="stream_request_exception")
         self.a.servers.record_failure(self.a.target)
         self.a.ctx.state.last_status, self.a.ctx.state.last_reason = 502, "Bad Gateway"
 
     def finish_request_exception(self) -> None:
         self.a.ledger.finish_stream_request_exception(
-            "502 Bad Gateway", self.target_key, self.a.ctx.state.attempts, self.a.ctx.model, self.a.ctx.selection
+            self._stream_fail_reason(), self.target_key, self.a.ctx.state.attempts, self.a.ctx.model, self.a.ctx.selection
         )
+
+    def _stream_fail_reason(self) -> str:
+        """Issue #191: the terminal row names the reader's exception instead
+        of repeating its status line; the generic text stays when the relay
+        reported none. 200 is the column's width."""
+        exc = self.stream_exc
+        if exc is None:
+            return "502 Bad Gateway"
+        return f"stream {type(exc).__name__}: {exc}"[:200]
 
     def on_unhandled(self, exc: BaseException) -> None:
         fail_reason = f"unhandled stream {type(exc).__name__}: {exc}"[:200]
@@ -466,8 +488,10 @@ class AttemptStreamCallbacks:
         except Exception:  # noqa: BLE001
             pass
         try:
+            # The row carries the same self-describing reason as the log
+            # (issue #191), not a second copy of the status line.
             self.a.ledger.finish_stream_request_exception(
-                "502 Bad Gateway", self.target_key, self.a.ctx.state.attempts, self.a.ctx.model, self.a.ctx.selection
+                fail_reason, self.target_key, self.a.ctx.state.attempts, self.a.ctx.model, self.a.ctx.selection
             )
         except Exception:  # noqa: BLE001
             logger.exception("failed to finish streaming record %s after unhandled exception", self.a.ctx.request_id)

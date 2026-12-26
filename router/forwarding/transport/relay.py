@@ -286,7 +286,12 @@ class StreamCallbacks(Protocol):
     told about the first chunk and computes the latency from ``send_time``.
     ``on_response_id`` runs once per relay, with the ``id`` of the first
     ``data:`` frame that carried one (issue #383), before that frame is
-    forwarded — so the id is on the row whatever happens to the stream next."""
+    forwarded — so the id is on the row whatever happens to the stream next.
+    ``on_read_timeout`` / ``on_request_exception`` receive the reader's
+    exception (issue #191): the attempt logs it and names it in the terminal
+    ``fail_reason``, so a bare 502/504 can be told apart from the router's
+    own records. ``None`` is the pre-issue call shape and keeps the generic
+    reason."""
 
     def on_first_chunk(self) -> None: ...
     def on_response_id(self, response_id: str) -> None: ...
@@ -294,9 +299,9 @@ class StreamCallbacks(Protocol):
     def on_total_timeout(self) -> None: ...
     def finish_total_timeout(self) -> None: ...
     def on_client_closed(self) -> None: ...
-    def on_read_timeout(self) -> None: ...
+    def on_read_timeout(self, exc: BaseException | None = None) -> None: ...
     def finish_read_timeout(self) -> None: ...
-    def on_request_exception(self) -> None: ...
+    def on_request_exception(self, exc: BaseException | None = None) -> None: ...
     def finish_request_exception(self) -> None: ...
     def on_unhandled(self, exc: BaseException) -> None: ...
     def on_release(self) -> None: ...        # workload / decoder release — before upstream.close()
@@ -414,7 +419,7 @@ def relay_sse(
                 if tap is not None and tap.aborted:
                     return _relay_result(RelayOutcome.TAPPED, usage_parser, tail)
         return complete()
-    except requests.exceptions.ReadTimeout:
+    except requests.exceptions.ReadTimeout as exc:
         if left_after_finish():
             return complete()
         if scope_disconnected():
@@ -423,18 +428,21 @@ def relay_sse(
             report_client_left()
             callbacks.on_client_closed()
             return _relay_result(RelayOutcome.CLIENT_CLOSED, usage_parser, tail)
-        callbacks.on_read_timeout()
+        callbacks.on_read_timeout(exc)
         yield timeout_sse_event()
         callbacks.finish_read_timeout()
         return _relay_result(RelayOutcome.READ_TIMEOUT, usage_parser, tail)
-    except requests.RequestException:
+    except requests.RequestException as exc:
         if left_after_finish():
             return complete()
         if scope_disconnected():
             report_client_left()
             callbacks.on_client_closed()
             return _relay_result(RelayOutcome.CLIENT_CLOSED, usage_parser, tail)
-        callbacks.on_request_exception()
+        # Issue #191: the exception goes to the attempt — the request log and
+        # the terminal fail_reason name it (ELB reset, truncated chunk, decode
+        # error, a read timeout that requests wraps as ConnectionError, ...).
+        callbacks.on_request_exception(exc)
         yield sse_error_frame("502 Bad Gateway", "server_error")
         callbacks.finish_request_exception()
         return _relay_result(RelayOutcome.REQUEST_EXCEPTION, usage_parser, tail)

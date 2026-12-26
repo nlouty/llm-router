@@ -423,7 +423,7 @@ Requests are linked to servers by string, not by foreign key. Formats, all produ
 
 | Stage | Events |
 |---|---|
-| lifecycle | `request_received` · `route_start` · `server_chosen` · `no_server_available` · `no_candidates` · `multi_server_route` · `timeout_budget_exceeded` · `context_overflow_output_reduction` · `server_attempt` · `fake_success` · `failure_response` · `request_context` · `upstream_error` · `chooser_response_hook_error` · `harness_retry_new_server` |
+| lifecycle | `request_received` · `route_start` · `server_chosen` · `no_server_available` · `no_candidates` · `multi_server_route` · `timeout_budget_exceeded` · `context_overflow_output_reduction` · `server_attempt` · `fake_success` · `failure_response` · `request_context` · `stream_request_exception` · `stream_read_timeout` · `upstream_error` · `chooser_response_hook_error` · `harness_retry_new_server` |
 | prefix cache | `prefix_cache_match` · `prefix_server_chosen` |
 | PD | `pd_holders_list` · `pd_prefill_start` · `pd_prefill_success` · `pd_prefill_error` · `pd_prefill_cancelled` · `pd_decoder_pick` · `pd_decoder_chosen` · `pd_decode_response` · `pd_decode_error` · `pd_decode_success` · `pd_recompute` · `pd_recompute_limit_exceeded` · `pd_no_decoder` |
 | external | `external_route` (with the decision `reason`) · `external_rate_limited` · `external_key_switch` · `external_upstream_error` · `external_read_timeout` · `external_upstream_exception` · `prefix_holder_error` |
@@ -470,6 +470,6 @@ Tests run on SQLite (`USE_SQLITE_FOR_TESTS=1`) and are fast (full suite ≈ 20 s
 | Routing | `test_server_chooser.py`, `test_prefix_split.py`, `test_session_sticky.py`, `test_forced_session_routing.py`, `test_auto_availability_fallback.py` | chooser and auto-routing decisions |
 | External | `test_external_routing.py`, `test_external_policy.py` | policy resolution (`primary`/`backup`/`never`), the pure decision table, designed workload / overflow arithmetic, forced rules, key pool (least-loaded, blocked and inactive keys, workload accounting, stale-cleanup release, `#k<id>` targets), key affinity through the prefix cache (`k<id>` holders, no anonymous write), provider 429 handling (RPM wait/retry, RPH bench/switch, other 429s, disconnect during the wait, streaming), schema constraints, hook-1/hook-2, provider breaker, VIP gating |
 | Data | `test_server_target.py`, `test_workload*.py`, `test_circuit_breaker*.py`, `test_requests_repository.py` | target string protocol, workload/active_tokens accounting, breaker transitions |
-| Observability | `test_request_logger.py`, `test_request_context_logging.py` | file layout, buffering, redaction |
+| Observability | `test_request_logger.py`, `test_request_context_logging.py` | file layout, buffering, redaction, the stream-exception events and `fail_reason` (#191) |
 
 To add a forwarding path: implement the `Path` protocol, register it in `ProxyService`'s path map, and add it to the path-contract matrix (same scenarios, same `PathResult` shape and ledger call sequence as the existing paths).
