@@ -246,6 +246,9 @@ class Attempt:
             scope_disconnected=lambda: ctx.disconnect.disconnected,
             callbacks=callbacks or self.stream_callbacks(opened.status_code, opened.reason),
             tap=tap,
+            # Issue #390: once the model finished, a client that leaves must not
+            # cancel the upstream; the relay drains the usage/[DONE] tail.
+            mark_generation_done=ctx.disconnect.mark_generation_done,
         )
         return StreamHandoff(opened.status_code, opened.reason, opened.headers, iterator)
 
@@ -419,6 +422,19 @@ class AttemptStreamCallbacks:
 
     def on_client_closed(self) -> None:
         self.a.ledger.finish_stream_client_disconnected(self.target_key, self.a.ctx.state.attempts)
+
+    def on_client_left(self, *, generation_done: bool, done_seen: bool, chunks_forwarded: int, bytes_forwarded: int) -> None:
+        # Issue #390 diagnostics: what the client had received when it went
+        # away, so the 499s can be split into "left after the answer" and
+        # "left mid-generation" from the request log instead of guessing.
+        events.safe_append_request_log(self.a.ctx.request_id, json.dumps({
+            "event": "client_left",
+            "generation_done": generation_done,
+            "done_seen": done_seen,
+            "chunks_forwarded": chunks_forwarded,
+            "bytes_forwarded": bytes_forwarded,
+            "ttft_ms": self.a.ttft_ms,
+        }, ensure_ascii=False))
 
     def on_read_timeout(self) -> None:
         events.log_request_context_for(self.a.ctx.selection)

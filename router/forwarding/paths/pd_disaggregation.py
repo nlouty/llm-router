@@ -747,6 +747,9 @@ class PdDisaggregation:
                         scope_disconnected=lambda: ctx.disconnect.disconnected,
                         callbacks=callbacks,
                         tap=tap,
+                        # Issue #390: once the model finished, a client that leaves
+                        # must not cancel the decoder; the relay drains the tail.
+                        mark_generation_done=ctx.disconnect.mark_generation_done,
                     )
                     generated, completion_tokens = tap.generated, tap.completion_tokens
                     release_current_decoder()

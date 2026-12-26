@@ -140,3 +140,28 @@ def test_accumulator_response_id_none_without_a_usable_id():
     accumulator = SseUsageAccumulator()
     accumulator.feed(b'data: nope\n\ndata: {"id":"chatcmpl-after-garbage"}\n\n')
     assert accumulator.response_id == "chatcmpl-after-garbage"
+
+
+def test_accumulator_detects_generation_done_from_finish_reason_or_done_sentinel():
+    """Issue #390: the relay needs to know when the model finished — a choice
+    with a non-null finish_reason or the [DONE] sentinel — even when the frame
+    is split across chunks."""
+    accumulator = SseUsageAccumulator()
+    accumulator.feed(b'data: {"choices":[{"delta":{"content":"a"},"finish_reason":null}]}\n\n')
+    assert accumulator.generation_done is False
+    accumulator.feed(b'data: {"choices":[{"delta":{},"finish_r')
+    assert accumulator.generation_done is False
+    accumulator.feed(b'eason":"stop"}]}\n\n')
+    assert accumulator.finish_reason_seen is True
+    assert accumulator.done_seen is False and accumulator.generation_done is True
+    accumulator.feed(b"data: [DONE]\n\n")
+    assert accumulator.done_seen is True
+    assert accumulator.flush() is None
+
+
+def test_accumulator_done_sentinel_alone_marks_generation_done():
+    accumulator = SseUsageAccumulator()
+    accumulator.feed(b"data: [DONE]\n\n")
+    assert accumulator.generation_done and accumulator.done_seen
+    assert accumulator.finish_reason_seen is False
+    assert accumulator.flush() is None

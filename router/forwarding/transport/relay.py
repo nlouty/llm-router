@@ -29,6 +29,13 @@ from router.forwarding.transport.cancellable import CancellableUpstreamRequest
 
 logger = logging.getLogger(__name__)
 
+# How long relay_sse keeps reading the upstream once the client has left AFTER
+# the model finished (issue #390). Only the usage/[DONE] tail is still in
+# flight at that point, so this is generous; the bound exists so a hung
+# upstream cannot hold the attempt's workload reservation until the read
+# timeout. DisconnectScope arms the same bound against its watcher.
+TAIL_DRAIN_SECONDS = 5.0
+
 
 # --------------------------------------------------------------------------
 # Disconnect scope (moved from services/disconnect.py, unchanged semantics)
@@ -114,11 +121,19 @@ class DisconnectScope:
     Eager (non-streaming) paths close the scope as soon as the response is
     complete; streaming responses hand ownership to the SSE generator, which
     closes it in its finally. close() is idempotent.
+
+    ``mark_generation_done()`` is set by ``relay_sse`` once the model has
+    finished (a ``finish_reason`` frame, issue #390): from then on a client
+    that leaves no longer cancels the upstream — the relay is reading the
+    usage/[DONE] tail to finish the record as a success. The disconnect
+    event is still set, so the relay knows nobody is listening any more.
     """
 
     def __init__(self, tracker: ClientDisconnectTracker | None = None, check_interval: float = 0.5):
         self.disconnect_event = threading.Event()
         self.stop_event = threading.Event()
+        self.generation_done = threading.Event()
+        self._drain_timer: threading.Timer | None = None
         self.upstream_client = CancellableUpstreamRequest()
         self.watcher: DisconnectWatcher | None = None
         self.handed_off = False
@@ -127,7 +142,7 @@ class DisconnectScope:
                 tracker,
                 self.disconnect_event,
                 self.stop_event,
-                self.upstream_client.cancel,
+                self._on_client_disconnect,
                 check_interval,
             )
             self.watcher.start()
@@ -140,12 +155,30 @@ class DisconnectScope:
     def disconnected(self) -> bool:
         return self.disconnect_event.is_set()
 
+    def mark_generation_done(self) -> None:
+        """The model finished; a client leaving from here on is not a cancel."""
+        self.generation_done.set()
+
+    def _on_client_disconnect(self) -> None:
+        if not self.generation_done.is_set():
+            self.upstream_client.cancel()
+            return
+        # Issue #390: the model finished, so let relay_sse read the usage/[DONE]
+        # tail and finish the record as a success — but only for a bounded
+        # time: a hung upstream must not hold the attempt (workload
+        # reservation, connection) until the read timeout.
+        self._drain_timer = threading.Timer(TAIL_DRAIN_SECONDS, self.upstream_client.cancel)
+        self._drain_timer.daemon = True
+        self._drain_timer.start()
+
     def hand_off(self) -> None:
         """Transfer ownership (and the duty to close) to the streaming generator."""
         self.handed_off = True
 
     def close(self) -> None:
         self.stop_event.set()
+        if self._drain_timer is not None:
+            self._drain_timer.cancel()
         self.upstream_client.close()
         if self.watcher is not None:
             self.watcher.join(timeout=0.1)
@@ -268,6 +301,10 @@ class StreamCallbacks(Protocol):
     def on_unhandled(self, exc: BaseException) -> None: ...
     def on_release(self) -> None: ...        # workload / decoder release — before upstream.close()
     def on_stream_done(self) -> None: ...    # VIP scale-down, scope close, log flush
+    # Issue #390: the client went away while the stream was relayed — with what
+    # delivered. Runs before on_client_closed (client left before the model
+    # finished → 499) or before on_success (left after it → 200); never both.
+    def on_client_left(self, *, generation_done: bool, done_seen: bool, chunks_forwarded: int, bytes_forwarded: int) -> None: ...
 
 
 def relay_sse(
@@ -279,28 +316,76 @@ def relay_sse(
     scope_disconnected: Callable[[], bool],
     callbacks: StreamCallbacks,
     tap: ChunkTap | None = None,
+    mark_generation_done: Callable[[], None] | None = None,
 ) -> Iterator[bytes]:
     """Yield upstream SSE chunks to the client with the shared lifecycle.
 
     The caller ``yield from``s this generator inside its own
     ``StreamingHttpResponse`` iterator; the generator returns a
     ``RelayResult`` (the value of the ``yield from`` expression).
+
+    Issue #390: a client that leaves AFTER the model finished (a frame carried
+    ``finish_reason`` or ``[DONE]``) already has the answer. The relay then
+    delivers nothing more, reads the remaining usage/[DONE] frames for the
+    record and finishes as COMPLETED. Only a client that leaves before that is
+    a CLIENT_CLOSED. ``mark_generation_done`` (the scope's) keeps the watcher
+    from cancelling the upstream once the model has finished, so the tail can
+    actually be read; the scope bounds that grace period.
     """
     usage_parser = SseUsageAccumulator()
     tail = _BoundedChunkBuffer()
     first_chunk_seen = False
     response_id_announced = False
+    generation_done = False
+    draining = False            # client left after generation_done: keep accounting, deliver nothing
+    drain_deadline = 0.0
+    chunks_forwarded = 0
+    bytes_forwarded = 0
+
+    def complete() -> RelayResult:
+        usage = usage_parser.flush()
+        callbacks.on_success(usage)
+        return RelayResult(RelayOutcome.COMPLETED, usage, tail.chunks, tail.truncated)
+
+    def report_client_left() -> None:
+        callbacks.on_client_left(
+            generation_done=generation_done, done_seen=usage_parser.done_seen,
+            chunks_forwarded=chunks_forwarded, bytes_forwarded=bytes_forwarded,
+        )
+
+    def left_after_finish() -> bool:
+        """The reader raised while the client was gone after the model had
+        finished (the watcher's bounded cancel, a timeout on the tail, ...):
+        the stream is complete as far as the client is concerned."""
+        nonlocal draining
+        if draining:
+            return True
+        if generation_done and scope_disconnected():
+            report_client_left()
+            draining = True
+            return True
+        return False
+
     try:
         deadline = request_start + total_timeout
         for chunk in upstream.iter_content(chunk_size=8192):
-            if time.monotonic() > deadline:
+            if draining and time.monotonic() > drain_deadline:
+                break
+            if not draining and time.monotonic() > deadline:
                 callbacks.on_total_timeout()
                 yield timeout_sse_event()
                 callbacks.finish_total_timeout()
                 return _relay_result(RelayOutcome.TOTAL_TIMEOUT, usage_parser, tail)
-            if client_disconnected():
-                callbacks.on_client_closed()
-                return _relay_result(RelayOutcome.CLIENT_CLOSED, usage_parser, tail)
+            if not draining and client_disconnected():
+                report_client_left()
+                if not generation_done:
+                    callbacks.on_client_closed()
+                    return _relay_result(RelayOutcome.CLIENT_CLOSED, usage_parser, tail)
+                # The answer is delivered; only accounting frames remain. Stop
+                # delivering (writing to the dead socket would fail in gunicorn
+                # and skip the terminal write) and read them for the record.
+                draining = True
+                drain_deadline = min(time.monotonic() + TAIL_DRAIN_SECONDS, deadline)
             if chunk:
                 if not first_chunk_seen:
                     first_chunk_seen = True
@@ -310,6 +395,10 @@ def relay_sse(
                 # (including cached_tokens) must keep seeing those bytes.
                 usage_parser.feed(chunk)
                 tail.append(chunk)
+                if not generation_done and usage_parser.generation_done:
+                    generation_done = True
+                    if mark_generation_done is not None:
+                        mark_generation_done()
                 # The first frame naming the response is announced before it
                 # is forwarded (and before a tap may abort on it), so the
                 # id reaches the row even if this very frame ends the stream.
@@ -318,17 +407,20 @@ def relay_sse(
                     response_id_announced = True
                     callbacks.on_response_id(response_id)
                 forwarded = tap.on_chunk(chunk) if tap is not None else chunk
-                if forwarded is not None:
+                if forwarded is not None and not draining:
+                    chunks_forwarded += 1
+                    bytes_forwarded += len(forwarded)
                     yield forwarded
                 if tap is not None and tap.aborted:
                     return _relay_result(RelayOutcome.TAPPED, usage_parser, tail)
-        usage = usage_parser.flush()
-        callbacks.on_success(usage)
-        return RelayResult(RelayOutcome.COMPLETED, usage, tail.chunks, tail.truncated)
+        return complete()
     except requests.exceptions.ReadTimeout:
+        if left_after_finish():
+            return complete()
         if scope_disconnected():
             # The watcher aborted the upstream after the client cancelled —
             # not an upstream failure (issue #323).
+            report_client_left()
             callbacks.on_client_closed()
             return _relay_result(RelayOutcome.CLIENT_CLOSED, usage_parser, tail)
         callbacks.on_read_timeout()
@@ -336,7 +428,10 @@ def relay_sse(
         callbacks.finish_read_timeout()
         return _relay_result(RelayOutcome.READ_TIMEOUT, usage_parser, tail)
     except requests.RequestException:
+        if left_after_finish():
+            return complete()
         if scope_disconnected():
+            report_client_left()
             callbacks.on_client_closed()
             return _relay_result(RelayOutcome.CLIENT_CLOSED, usage_parser, tail)
         callbacks.on_request_exception()
@@ -344,12 +439,15 @@ def relay_sse(
         callbacks.finish_request_exception()
         return _relay_result(RelayOutcome.REQUEST_EXCEPTION, usage_parser, tail)
     except Exception as exc:  # noqa: BLE001 - Scenario-2 guard
+        if left_after_finish():
+            return complete()
         if scope_disconnected():
             # The watcher aborted the upstream after the client left (issue
             # #391): whatever the reader raised on the way out is a symptom of
             # that cancellation, not a router fault. Like the RequestException
             # branch above it ends as CLIENT_CLOSED, never as an unhandled 502.
             logger.warning("stream exception after client disconnect, recorded as client_closed", exc_info=exc)
+            report_client_left()
             callbacks.on_client_closed()
             return _relay_result(RelayOutcome.CLIENT_CLOSED, usage_parser, tail)
         callbacks.on_unhandled(exc)

@@ -47,6 +47,8 @@ class SseUsageAccumulator:
         self._carry = ""
         self._usage: dict | None = None
         self._response_id: str | None = None
+        self._finish_reason_seen = False
+        self._done_seen = False
         self._finalized = False
 
     def feed(self, chunk: bytes) -> None:
@@ -91,12 +93,32 @@ class SseUsageAccumulator:
         happens to the stream afterwards. None while no frame carried an id."""
         return self._response_id
 
+    @property
+    def finish_reason_seen(self) -> bool:
+        """A frame carried a choice with a non-null ``finish_reason``."""
+        return self._finish_reason_seen
+
+    @property
+    def done_seen(self) -> bool:
+        """The ``data: [DONE]`` sentinel arrived."""
+        return self._done_seen
+
+    @property
+    def generation_done(self) -> bool:
+        """The model has finished generating (issue #390): a frame carried a
+        ``finish_reason`` or the ``[DONE]`` sentinel. Everything after it is
+        accounting (usage) and framing, not content."""
+        return self._finish_reason_seen or self._done_seen
+
     def _scan_line(self, line: str) -> None:
         stripped = line.strip()
         if not stripped.startswith("data:"):
             return
         payload = stripped[5:].strip()
-        if not payload or payload == "[DONE]":
+        if not payload:
+            return
+        if payload == "[DONE]":
+            self._done_seen = True
             return
         try:
             obj = json.loads(payload)
@@ -108,6 +130,11 @@ class SseUsageAccumulator:
             self._response_id = response_id_of(obj)
         if isinstance(obj.get("usage"), dict):
             self._usage = obj["usage"]
+        choices = obj.get("choices")
+        if not self._finish_reason_seen and isinstance(choices, list) and any(
+            isinstance(choice, dict) and choice.get("finish_reason") is not None for choice in choices
+        ):
+            self._finish_reason_seen = True
 
 
 def response_id_of(data: dict | None) -> str | None:
