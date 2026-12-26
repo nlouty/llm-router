@@ -4,7 +4,7 @@ from django.conf import settings
 from django.core.management import call_command
 from django.db import connection
 
-from router.models import ExternalModelMapping, RequestRecord, Server
+from router.models import ExternalModelMapping, RequestRecord, RETIRED_INDEXES, Server
 
 postgres_only = pytest.mark.skipif(
     connection.vendor != "postgresql",
@@ -76,6 +76,20 @@ def create_request_index_with_old_predicate(index_name):
             f'CREATE INDEX "{index_name}" ON requests (target_pod_ip) '
             "WHERE task_status = 'processing';"
         )
+
+
+def create_undeclared_request_index(index_name, definition):
+    """Create an index no model declares, as a database that predates a
+    retirement (or an administrator's hand-made tuning) would carry it."""
+    with connection.schema_editor() as schema_editor:
+        schema_editor.execute(f'DROP INDEX IF EXISTS "{index_name}";')
+        schema_editor.execute(f'CREATE INDEX "{index_name}" ON requests {definition};')
+
+
+RETIRED_MODEL_SEND_IP = (
+    "idx_requests_model_send_ip",
+    "(model_id, send_time, ip_id) WHERE ip_id IS NOT NULL",
+)
 
 
 def live_index_predicate(index_name):
@@ -220,6 +234,27 @@ def test_check_db_schema_reports_validated_database_target(capsys):
     assert settings.DATABASES["default"]["NAME"] in output.out
     assert "models defined in" in output.out
     assert "router/models.py" in output.out
+
+
+def test_request_indexes_for_issue_396():
+    # The periodic failure aggregation (failed rows inside an end_time
+    # window) needs a thin partial index, and the planner-never-chosen
+    # idx_requests_model_send_ip must stay retired: undeclared, so
+    # check_db_schema never recreates it, and registered, so --fix drops the
+    # live one.
+    declared = {index.name: index for index in RequestRecord._meta.indexes}
+    failed = declared["idx_requests_failed_end"]
+    assert list(failed.fields) == ["end_time"]
+    assert ("task_status", "failed") in failed.condition.children
+    assert "idx_requests_model_send_ip" not in declared
+    assert RETIRED_INDEXES["requests"] == ("idx_requests_model_send_ip",)
+    # A registered name that is also declared would be created and dropped
+    # in a loop by --fix; the registry must only name retired indexes.
+    for table, names in RETIRED_INDEXES.items():
+        model = next(m for m in apps.get_models() if m._meta.db_table == table)
+        still_declared = {index.name for index in model._meta.indexes}
+        still_declared.update(constraint.name for constraint in model._meta.constraints)
+        assert not still_declared & set(names)
 
 
 @postgres_only
@@ -445,6 +480,59 @@ def test_check_db_schema_fix_creates_missing_request_index(capsys):
     assert "CREATE INDEX CONCURRENTLY IF NOT EXISTS" in output.out
     assert f'"{index_name}"' in output.out
     assert has_index(index_name)
+
+
+@postgres_only
+def test_check_db_schema_reports_retired_index(capsys):
+    # A database that lived through issue #396 still carries the retired
+    # index; no model declares it any more, only RETIRED_INDEXES names it.
+    index_name, definition = RETIRED_MODEL_SEND_IP
+    create_undeclared_request_index(index_name, definition)
+    try:
+        with pytest.raises(SystemExit):
+            call_command("check_db_schema", "--fix", "--dry-run")
+
+        output = capsys.readouterr()
+        assert f"Retired index in requests: {index_name}" in output.err
+        # The report carries the live definition, so the operator can see
+        # exactly what --fix will drop.
+        assert "(model_id, send_time, ip_id)" in output.err
+        assert f'DROP INDEX CONCURRENTLY IF EXISTS "{index_name}"' in output.out
+        assert f'CREATE INDEX CONCURRENTLY IF NOT EXISTS "{index_name}"' not in output.out
+        # Preview only: the retired index is untouched.
+        assert has_index(index_name)
+    finally:
+        drop_index(index_name)
+
+
+@postgres_only
+def test_check_db_schema_fix_drops_retired_index(capsys):
+    index_name, definition = RETIRED_MODEL_SEND_IP
+    create_undeclared_request_index(index_name, definition)
+
+    call_command("check_db_schema", "--fix")
+
+    output = capsys.readouterr()
+    assert f"Retired index in requests: {index_name}" in output.err
+    assert f'DROP INDEX CONCURRENTLY IF EXISTS "{index_name}"' in output.out
+    assert not has_index(index_name)
+
+
+@postgres_only
+def test_check_db_schema_leaves_undeclared_unregistered_indexes_alone(capsys):
+    # Not every undeclared index is drift: an administrator's hand-made one
+    # is left alone unless a model registers its name as retired.
+    index_name = "idx_requests_adhoc_tuning"
+    create_undeclared_request_index(index_name, "(user_agent)")
+    try:
+        call_command("check_db_schema")
+
+        output = capsys.readouterr()
+        assert "Database schema matches Django model definitions" in output.out
+        assert "Retired index" not in output.err
+        assert has_index(index_name)
+    finally:
+        drop_index(index_name)
 
 
 @postgres_only

@@ -380,9 +380,19 @@ Internal routing-model calls used to classify auto-routed targets are also recor
 
 The required request-table indexes are declared in `RequestRecord._meta.indexes`. Processing partial indexes are important on large `requests` tables because the hot path counts only active `processing` rows.
 
+Every declared index costs write work: a request row is inserted as `processing` and updated several times before it finishes, and each non-HOT update inserts a new entry into every index the row belongs to. Keep indexes thin and partial where the query allows it — the in-flight partial indexes hold only the few hundred active rows and are nearly free; the full-width ones (`idx_requests_session_send`, `idx_req_succ_model_send`, `idx_requests_success_send`) are the expensive ones — and check `EXPLAIN` plus `pg_stat_user_indexes.idx_scan` before adding or keeping one (issue #396).
+
+`idx_requests_failed_end` (`end_time` where `task_status = 'failed'`, issue #396) backs the periodic failure aggregation: failed rows grouped by model, target pod and user inside an `end_time` window, with residual `status` / `fail_reason` exclusions. It is intentionally a bare `(end_time)` key — the grouping columns come from the heap, so no wide `varchar` column is duplicated into the index. Without it the query is a parallel sequential scan of the whole table.
+
 > **Condition drift warning:** `check_db_schema` detects index *definition* drift — an index that exists under the declared name but with a different column list or partial-index `WHERE` condition — and `--fix` recreates it (`DROP INDEX CONCURRENTLY` + `CREATE INDEX CONCURRENTLY`). It does this by building the expected index on a temporary empty copy of the table and comparing the `pg_get_expr`-canonicalized definitions of both sides.
 >
 > This matters because Postgres silently stops using a partial index when the query predicate stops implying the index predicate (a query filtering `task_status IN ('processing','prefilling','decoding')` cannot use a partial index whose predicate is `task_status = 'processing'`). This exact drift disabled all four processing partial indexes from 2026-07-25 (PD-disaggregation statuses added to queries but not to the live indexes) until 2026-08-21, forcing every hot-path query into full sequential scans of the multi-million-row table.
+
+**Retired indexes.** `check_db_schema` creates the declared indexes and drops the ones the models *retired*: a retired index is removed from `RequestRecord._meta.indexes` and its name registered in `RETIRED_INDEXES` (`router/models.py`). The command then reports it (`Retired index in requests: <name> …`) and `--fix` drops it with `DROP INDEX CONCURRENTLY IF EXISTS`, so the retirement reaches every environment through the tool instead of by hand. An undeclared index that is *not* registered is left alone — it may be an administrator's hand-made tuning (`servers_online_model_idx` is one) — which is why a retirement is registered rather than performed ad hoc. Register a name only after `EXPLAIN` shows no query needs it and `pg_stat_user_indexes.idx_scan` (read together with `pg_stat_database.stats_reset`) confirms nothing on the live database used it:
+
+| Index | Retired | Why |
+| --- | --- | --- |
+| `idx_requests_model_send_ip` (`model_id, send_time, ip_id` where `ip_id IS NOT NULL`) | issue #396 | Its only candidate query, `count_distinct_ips_by_bucket`, has filtered `task_status = 'success'` since the index was introduced and is served by `idx_req_succ_model_send`; `EXPLAIN` chose the latter with or without it. A near-full-width index (second largest on the table) maintained on every insert for no reads. |
 
 ## Admin And Review Tables
 
@@ -630,4 +640,4 @@ python manage.py test init_db
 python manage.py test check_db_schema --dry-run
 ```
 
-`check_db_schema --fix` can create missing tables, add missing columns, drop extra columns/defaults, fix nullable/type/unique mismatches, add missing auto-increment identity, and create missing model-declared indexes. Review the dry-run output before applying fixes to production.
+`check_db_schema --fix` can create missing tables, add missing columns, drop extra columns/defaults, fix nullable/type/unique mismatches, add missing auto-increment identity, create missing model-declared indexes, and drop indexes registered as retired (`RETIRED_INDEXES`). Review the dry-run output before applying fixes to production.
