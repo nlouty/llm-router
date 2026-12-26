@@ -46,6 +46,7 @@ class _Recorder:
         self.calls: list[str] = []
         self.usage = ...
         self.response_ids: list[str] = []
+        self.unhandled: BaseException | None = None
 
     def on_first_chunk(self): self.calls.append("first_chunk")
     def on_response_id(self, response_id): self.calls.append("response_id"); self.response_ids.append(response_id)
@@ -57,7 +58,7 @@ class _Recorder:
     def finish_read_timeout(self): self.calls.append("finish_read_timeout")
     def on_request_exception(self): self.calls.append("request_exception")
     def finish_request_exception(self): self.calls.append("finish_request_exception")
-    def on_unhandled(self, exc): self.calls.append("unhandled")
+    def on_unhandled(self, exc): self.calls.append("unhandled"); self.unhandled = exc
     def on_release(self): self.calls.append("release")
     def on_stream_done(self): self.calls.append("stream_done")
 
@@ -368,6 +369,19 @@ def test_relay_unhandled_exception_emits_502_and_reports():
     assert b'"server_error"' in frames[-1]
     assert result.outcome is relay.RelayOutcome.UNHANDLED
     assert rec.calls == ["first_chunk", "unhandled", "release", "stream_done"]
+    # The exception object itself reaches the callback (it carries the traceback to the request log).
+    assert isinstance(rec.unhandled, ValueError) and str(rec.unhandled) == "bug"
+
+
+def test_relay_non_requests_exception_after_watcher_cancel_is_client_closed():
+    """Issue #391: when the scope is disconnected, an exception that is not a
+    RequestException (the old cancel() race surfaced as AttributeError) is a
+    symptom of the cancellation, not an unhandled 502."""
+    upstream = _FakeUpstream(chunks=[b"a"], error=AttributeError("'NoneType' object has no attribute 'readline'"))
+    frames, rec, result = _run_relay_result(upstream, scope_gone=lambda: True)
+    assert frames == [b"a"] and result.outcome is relay.RelayOutcome.CLIENT_CLOSED
+    assert rec.calls == ["first_chunk", "client_closed", "release", "stream_done"]
+    assert rec.unhandled is None and upstream.closed is True
 
 
 def test_relay_tap_rewrites_and_abort_returns_tapped_without_finish():

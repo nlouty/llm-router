@@ -344,6 +344,14 @@ def relay_sse(
         callbacks.finish_request_exception()
         return _relay_result(RelayOutcome.REQUEST_EXCEPTION, usage_parser, tail)
     except Exception as exc:  # noqa: BLE001 - Scenario-2 guard
+        if scope_disconnected():
+            # The watcher aborted the upstream after the client left (issue
+            # #391): whatever the reader raised on the way out is a symptom of
+            # that cancellation, not a router fault. Like the RequestException
+            # branch above it ends as CLIENT_CLOSED, never as an unhandled 502.
+            logger.warning("stream exception after client disconnect, recorded as client_closed", exc_info=exc)
+            callbacks.on_client_closed()
+            return _relay_result(RelayOutcome.CLIENT_CLOSED, usage_parser, tail)
         callbacks.on_unhandled(exc)
         try:
             yield sse_error_frame("502 Bad Gateway", "server_error")
