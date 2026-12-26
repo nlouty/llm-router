@@ -5,6 +5,8 @@ from django.conf import settings
 from django.core.management.base import BaseCommand
 from django.db import connection, models
 
+from router.models import RETIRED_INDEXES
+
 
 @dataclass(frozen=True)
 class _Drifted:
@@ -19,7 +21,11 @@ class Command(BaseCommand):
     help = "Check required table columns, constraints, and indexes against Django model definitions."
 
     def add_arguments(self, parser):
-        parser.add_argument("--fix", action="store_true", help="Drop extra columns and column defaults that are not defined by the models.")
+        parser.add_argument(
+            "--fix",
+            action="store_true",
+            help="Drop extra columns and column defaults that are not defined by the models, and indexes the models retired.",
+        )
         parser.add_argument("--dry-run", action="store_true")
 
     def handle(self, *args, **options):
@@ -151,6 +157,13 @@ class Command(BaseCommand):
                 if not dry_run:
                     self._execute_schema_sql(sql)
 
+        for table, retired in drift["retired_indexes"].items():
+            for name, _indexdef in retired:
+                sql = self._drop_index_sql(name)
+                self.stdout.write(sql)
+                if not dry_run:
+                    self._execute_index_sql(sql)
+
         for table, constraints in drift["missing_constraints"].items():
             model = {m._meta.db_table: m for m in models}[table]
             for constraint in constraints:
@@ -187,6 +200,7 @@ class Command(BaseCommand):
             "type_mismatches": {},
             "unique_mismatches": {},
             "extra_unique_indexes": {},
+            "retired_indexes": {},
             "missing_constraints": {},
             "missing_indexes": {},
             "drifted_indexes": {},
@@ -235,6 +249,10 @@ class Command(BaseCommand):
                 extra_unique_indexes = self._extra_unique_indexes(cursor, table, model)
                 if extra_unique_indexes:
                     drift["extra_unique_indexes"][table] = extra_unique_indexes
+
+                retired_indexes = self._retired_indexes(cursor, table, model)
+                if retired_indexes:
+                    drift["retired_indexes"][table] = retired_indexes
 
                 missing_constraints = self._missing_constraints(cursor, table, model)
                 if missing_constraints:
@@ -591,6 +609,13 @@ class Command(BaseCommand):
                     "(declared by no model; must be dropped)"
                 )
 
+        for table, retired in drift["retired_indexes"].items():
+            for name, indexdef in retired:
+                self.stderr.write(
+                    f"Retired index in {table}: {name} "
+                    f"(retired in router/models.py RETIRED_INDEXES; --fix drops it): {indexdef}"
+                )
+
         for table, constraints in drift["missing_constraints"].items():
             for constraint in constraints:
                 self.stderr.write(f"Missing constraint in {table}: {constraint.name}")
@@ -619,8 +644,9 @@ class Command(BaseCommand):
         rule under a name the models no longer know, so it must be dropped.
         Returns ``[(index_name, is_constraint)]``; constraint-backed ones
         (``ALTER TABLE ... ADD CONSTRAINT``) are dropped with ``DROP
-        CONSTRAINT``. Non-unique indexes are left alone: they change no insert
-        semantics and may be an administrator's tuning.
+        CONSTRAINT``. Other non-unique indexes are left alone here — they
+        change no insert semantics and may be an administrator's tuning —
+        except the ones the models explicitly retired (``_retired_indexes``).
         """
         if connection.vendor != "postgresql":
             return []
@@ -660,6 +686,39 @@ class Command(BaseCommand):
                 continue
             extras.append((name, bool(is_constraint)))
         return extras
+
+    def _retired_indexes(self, cursor, table, model):
+        """Live indexes the models retired (``RETIRED_INDEXES`` in
+        ``router/models.py``): their declaration was removed, but the index
+        on a live database is still paid for on every INSERT/UPDATE (issue
+        #396), so ``--fix`` drops it. Only registered names are considered —
+        an undeclared index nobody retired may be hand-made tuning — and a
+        registered name that is declared again is left to the declaration
+        (``_missing_indexes`` creates it). Returns ``[(index_name,
+        indexdef)]``; PostgreSQL only.
+        """
+        retired = RETIRED_INDEXES.get(table, ())
+        if connection.vendor != "postgresql" or not retired:
+            return []
+        cursor.execute(
+            """
+            SELECT ic.relname, pg_get_indexdef(i.indexrelid)
+            FROM pg_index i
+            JOIN pg_class c ON c.oid = i.indrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            JOIN pg_class ic ON ic.oid = i.indexrelid
+            WHERE c.relname = %s
+              AND n.nspname = current_schema()
+            """,
+            [table],
+        )
+        declared = {constraint.name for constraint in model._meta.constraints}
+        declared.update(index.name for index in model._meta.indexes)
+        return [
+            (name, indexdef)
+            for name, indexdef in cursor.fetchall()
+            if name in retired and name not in declared
+        ]
 
     def _missing_constraints(self, cursor, table, model):
         if connection.vendor != "postgresql":

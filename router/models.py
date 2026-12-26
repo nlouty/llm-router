@@ -327,16 +327,45 @@ class RequestRecord(TimestampedSoftDeleteModel):
                 fields=["model_id", "send_time"],
                 condition=Q(task_status="success"),
             ),
+            # Periodic failure aggregation (issue #396): failed rows inside an
+            # ``end_time`` window, grouped by model / pod / user. Deliberately
+            # thin - the grouping columns and the status / fail_reason
+            # exclusions are applied from the heap - because every requests
+            # index costs one entry per finished request.
             models.Index(
-                name="idx_requests_model_send_ip",
-                fields=["model_id", "send_time", "ip_id"],
-                condition=Q(ip_id__isnull=False),
+                name="idx_requests_failed_end",
+                fields=["end_time"],
+                condition=Q(task_status="failed"),
             ),
+            # idx_requests_model_send_ip (model_id, send_time, ip_id WHERE
+            # ip_id IS NOT NULL) was retired by issue #396: its only candidate
+            # query (count_distinct_ips_by_bucket) also filters
+            # task_status = 'success' and is served by idx_req_succ_model_send,
+            # which the planner chose with or without it. Its live counterpart
+            # is dropped by ``check_db_schema --fix`` through RETIRED_INDEXES
+            # below.
             models.Index(
                 name="idx_requests_session_send",
                 fields=["session", "send_time"],
             ),
         ]
+
+
+# Live indexes the models no longer declare, per ``db_table``. ``check_db_schema``
+# reports them as drift and ``--fix`` drops them (``DROP INDEX CONCURRENTLY``),
+# so a retirement reaches every environment through the tool instead of by
+# hand. Only registered names are dropped: an undeclared index that is not
+# listed here is left alone, because it may be an administrator's hand-made
+# tuning (``servers_online_model_idx``, for instance). Register a name only
+# after ``EXPLAIN`` shows no query needs it and ``pg_stat_user_indexes.idx_scan``
+# confirms nothing on the live database used it.
+RETIRED_INDEXES = {
+    "requests": (
+        # issue #396: (model_id, send_time, ip_id) WHERE ip_id IS NOT NULL -
+        # near-full-width, second largest index on the table, never chosen.
+        "idx_requests_model_send_ip",
+    ),
+}
 
 
 class Whitelist(models.Model):
