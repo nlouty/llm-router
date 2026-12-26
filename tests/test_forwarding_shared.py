@@ -47,6 +47,7 @@ class _Recorder:
         self.usage = ...
         self.response_ids: list[str] = []
         self.unhandled: BaseException | None = None
+        self.client_left: dict | None = None
 
     def on_first_chunk(self): self.calls.append("first_chunk")
     def on_response_id(self, response_id): self.calls.append("response_id"); self.response_ids.append(response_id)
@@ -54,6 +55,10 @@ class _Recorder:
     def on_total_timeout(self): self.calls.append("total_timeout")
     def finish_total_timeout(self): self.calls.append("finish_total_timeout")
     def on_client_closed(self): self.calls.append("client_closed")
+    def on_client_left(self, *, generation_done, done_seen, chunks_forwarded, bytes_forwarded):
+        self.calls.append("client_left")
+        self.client_left = dict(generation_done=generation_done, done_seen=done_seen,
+                                chunks_forwarded=chunks_forwarded, bytes_forwarded=bytes_forwarded)
     def on_read_timeout(self): self.calls.append("read_timeout")
     def finish_read_timeout(self): self.calls.append("finish_read_timeout")
     def on_request_exception(self): self.calls.append("request_exception")
@@ -91,6 +96,7 @@ def _run_relay_result(upstream, **kw):
             scope_disconnected=kw.get("scope_gone", lambda: False),
             callbacks=rec,
             tap=kw.get("tap"),
+            mark_generation_done=kw.get("mark_generation_done"),
         )
         return result
 
@@ -310,7 +316,8 @@ def test_relay_client_disconnect_mid_stream_finishes_499_without_frames():
     upstream = _FakeUpstream(chunks=[b"a", b"b"])
     frames, rec, result = _run_relay_result(upstream, client_gone=lambda: True)
     assert frames == [] and result.outcome is relay.RelayOutcome.CLIENT_CLOSED
-    assert rec.calls == ["client_closed", "release", "stream_done"]
+    assert rec.calls == ["client_left", "client_closed", "release", "stream_done"]
+    assert rec.client_left == {"generation_done": False, "done_seen": False, "chunks_forwarded": 0, "bytes_forwarded": 0}
     assert upstream.closed is True
 
 
@@ -380,8 +387,99 @@ def test_relay_non_requests_exception_after_watcher_cancel_is_client_closed():
     upstream = _FakeUpstream(chunks=[b"a"], error=AttributeError("'NoneType' object has no attribute 'readline'"))
     frames, rec, result = _run_relay_result(upstream, scope_gone=lambda: True)
     assert frames == [b"a"] and result.outcome is relay.RelayOutcome.CLIENT_CLOSED
-    assert rec.calls == ["first_chunk", "client_closed", "release", "stream_done"]
+    assert rec.calls == ["first_chunk", "client_left", "client_closed", "release", "stream_done"]
     assert rec.unhandled is None and upstream.closed is True
+
+
+# -- issue #390: a client that leaves AFTER the model finished is not a cancel --
+
+_CONTENT = b'data: {"id":"c1","choices":[{"delta":{"content":"hel"}}]}\n\n'
+_FINISH = b'data: {"id":"c1","choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+_USAGE = b'data: {"id":"c1","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2}}\n\n'
+_DONE = b"data: [DONE]\n\n"
+
+
+class _RecordingTap:
+    """Sees exactly the chunks the relay accounted for, drain included."""
+
+    aborted = False
+
+    def __init__(self):
+        self.fed = []
+
+    def on_chunk(self, chunk):
+        self.fed.append(chunk)
+        return chunk
+
+
+def _gone_after(n: int):
+    """client_disconnected() that turns True once ``n`` chunks were checked."""
+    seen = {"n": 0}
+
+    def gone():
+        seen["n"] += 1
+        return seen["n"] > n
+    return gone
+
+
+def test_relay_client_leaving_after_finish_reason_completes_with_usage_and_delivers_nothing_more():
+    """The agent got the answer (content + finish_reason) and closed before the
+    usage/[DONE] frames arrived. The per-chunk disconnect check used to book
+    that as 499; now nothing more is written to the dead socket, the tail is
+    read for the record and the stream completes as 200 with the usage."""
+    marks = []
+    frames, rec, result = _run_relay_result(
+        _FakeUpstream(chunks=[_CONTENT, _FINISH, _USAGE, _DONE]),
+        client_gone=_gone_after(2),                       # gone by the time _USAGE arrives
+        mark_generation_done=lambda: marks.append(1),
+    )
+    assert frames == [_CONTENT, _FINISH]
+    assert result.outcome is relay.RelayOutcome.COMPLETED
+    assert result.usage == {"prompt_tokens": 3, "completion_tokens": 2}
+    assert rec.calls == ["first_chunk", "response_id", "client_left", "success", "release", "stream_done"]
+    assert rec.client_left == {"generation_done": True, "done_seen": False,
+                               "chunks_forwarded": 2, "bytes_forwarded": len(_CONTENT) + len(_FINISH)}
+    assert marks == [1]
+
+
+def test_relay_client_leaving_after_done_with_a_failing_tail_read_is_completed():
+    """Scenario B of #390: the client closes right after [DONE] and the read of
+    the chunked terminator fails (the watcher's cancel, a timeout on the
+    tail). With the scope disconnected that used to end as 499 — the stream
+    had in fact been delivered completely."""
+    upstream = _FakeUpstream(chunks=[_CONTENT, _FINISH, _USAGE, _DONE],
+                             error=requests.exceptions.ChunkedEncodingError("Response ended prematurely"))
+    frames, rec, result = _run_relay_result(upstream, scope_gone=lambda: True, mark_generation_done=lambda: None)
+    assert frames == [_CONTENT, _FINISH, _USAGE, _DONE]
+    assert result.outcome is relay.RelayOutcome.COMPLETED
+    assert rec.calls == ["first_chunk", "response_id", "client_left", "success", "release", "stream_done"]
+    assert rec.client_left["generation_done"] is True and rec.client_left["done_seen"] is True
+    assert "request_exception" not in rec.calls and rec.unhandled is None
+
+
+def test_relay_tail_drain_is_bounded(monkeypatch):
+    """After the client left post-finish the relay keeps reading only for
+    TAIL_DRAIN_SECONDS: a hung upstream must not hold the attempt. Works
+    without a mark_generation_done callable too."""
+    monkeypatch.setattr(relay, "TAIL_DRAIN_SECONDS", 0.0)
+    tap = _RecordingTap()
+    frames, rec, result = _run_relay_result(
+        _FakeUpstream(chunks=[_CONTENT, _FINISH, _USAGE, _DONE]), client_gone=_gone_after(2), tap=tap,
+    )
+    assert frames == [_CONTENT, _FINISH] and result.outcome is relay.RelayOutcome.COMPLETED
+    assert tap.fed == [_CONTENT, _FINISH, _USAGE]          # the budget was 0: [DONE] is not accounted
+    assert result.usage == {"prompt_tokens": 3, "completion_tokens": 2}
+    assert rec.calls == ["first_chunk", "response_id", "client_left", "success", "release", "stream_done"]
+
+
+def test_relay_marks_generation_done_once_and_keeps_streaming_to_a_live_client():
+    marks = []
+    frames, rec, result = _run_relay_result(
+        _FakeUpstream(chunks=[_CONTENT, _FINISH, _USAGE, _DONE]), mark_generation_done=lambda: marks.append(1),
+    )
+    assert frames == [_CONTENT, _FINISH, _USAGE, _DONE]    # a live client still gets the whole tail
+    assert result.outcome is relay.RelayOutcome.COMPLETED and marks == [1]
+    assert rec.client_left is None
 
 
 def test_relay_tap_rewrites_and_abort_returns_tapped_without_finish():
@@ -424,7 +522,7 @@ def test_relay_response_id_from_a_split_frame_is_on_record_before_a_client_disco
     frames, rec, result = _run_relay_result(upstream, client_gone=client_gone)
     assert b"".join(frames) == frame                  # both pieces went out untouched
     assert result.outcome is relay.RelayOutcome.CLIENT_CLOSED
-    assert rec.calls == ["first_chunk", "response_id", "client_closed", "release", "stream_done"]
+    assert rec.calls == ["first_chunk", "response_id", "client_left", "client_closed", "release", "stream_done"]
     assert rec.response_ids == ["chatcmpl-split"]
 
 

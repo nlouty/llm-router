@@ -104,3 +104,53 @@ def test_disconnect_watcher_survives_readiness_failure(monkeypatch):
 
     assert not watcher.is_alive()
     assert not disconnect_event.is_set()
+
+
+def test_scope_after_generation_done_does_not_cancel_upstream_but_bounds_the_drain(monkeypatch):
+    """Issue #390: once the model finished, a client that leaves must not abort
+    the upstream (relay_sse is reading the usage/[DONE] tail) — but only for
+    TAIL_DRAIN_SECONDS, after which the upstream is cancelled anyway so a hung
+    one cannot hold the attempt."""
+    from unittest import mock
+
+    from router.forwarding.transport import relay
+
+    monkeypatch.setattr(relay, "TAIL_DRAIN_SECONDS", 0.05)
+    client, peer = socket.socketpair()
+    scope = relay.DisconnectScope(ClientDisconnectTracker(client), 0.01)
+    scope.upstream_client.cancel = mock.Mock()
+    try:
+        scope.mark_generation_done()
+        peer.close()                                   # the agent got its answer and left
+        assert scope.disconnect_event.wait(timeout=1)
+        scope.watcher.join(timeout=1)
+        assert scope.upstream_client.cancel.call_count == 0   # grace period: not cancelled at once
+        deadline = time.monotonic() + 2
+        while scope.upstream_client.cancel.call_count == 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert scope.upstream_client.cancel.call_count == 1   # ... and bounded
+        scope.close()
+    finally:
+        scope.close()
+        client.close()
+        peer.close()
+
+
+def test_scope_before_generation_done_still_cancels_upstream_at_once():
+    from unittest import mock
+
+    from router.forwarding.transport import relay
+
+    client, peer = socket.socketpair()
+    scope = relay.DisconnectScope(ClientDisconnectTracker(client), 0.01)
+    scope.upstream_client.cancel = mock.Mock()
+    try:
+        peer.close()                                   # mid-generation: a real cancel
+        assert scope.disconnect_event.wait(timeout=1)
+        scope.watcher.join(timeout=1)
+        assert scope.upstream_client.cancel.call_count == 1
+        assert scope._drain_timer is None
+    finally:
+        scope.close()
+        client.close()
+        peer.close()
