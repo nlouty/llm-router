@@ -178,12 +178,19 @@ class CancellableUpstreamRequest:
         return response
 
     def cancel(self) -> None:
+        """Abort the in-flight I/O only (issue #391).
+
+        Runs on the DisconnectWatcher thread while the request thread may be
+        inside ``iter_content()`` / ``read()`` on the same response. Closing
+        the response or the session here used to pull ``http.client.
+        HTTPResponse.fp`` out from under that reader, which then failed with a
+        bare ``AttributeError`` instead of a ``requests.RequestException`` and
+        was booked as an unhandled 502. The socket shutdown is all it takes:
+        it wakes the blocked read, urllib3 turns that into a ProtocolError and
+        requests into a RequestException the relay classifies as CLIENT_CLOSED.
+        The owning thread releases the response and the session in close().
+        """
         self._controller.cancel()
-        with self._lock:
-            response = self._response
-        if response is not None:
-            response.close()
-        self._session.close()
 
     def close(self) -> None:
         with self._lock:
