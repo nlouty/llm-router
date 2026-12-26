@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import random
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -78,6 +79,69 @@ class _PrefixMatch:
     # no holder path placed the request (cold, small-request lane, escapes
     # that left every holder behind).
     holder_rank: int | None = None
+
+
+# External provider keys share the prefix hashes with servers (issue #373):
+# a successful external request records its ``external_routes`` row under a
+# ``k<id>`` field next to the numeric server-id fields, so the conversation's
+# next turn can be sent with the same key (the provider routes by prefix
+# cache per API key). Server selection reads only its own id, so these fields
+# never interfere with it.
+EXTERNAL_KEY_FIELD_PREFIX = "k"
+_EXTERNAL_KEY_FIELD_RE = re.compile(r"^k(\d+)$")
+
+
+def external_key_field(key_id: Any) -> str:
+    return f"{EXTERNAL_KEY_FIELD_PREFIX}{key_id}"
+
+
+def parse_holder_field(field: Any) -> tuple[str | None, int | None]:
+    """``("server", id)`` for a numeric server-id field, ``("key", id)`` for
+    an external key field, ``(None, None)`` for anything else."""
+    text = str(field)
+    match = _EXTERNAL_KEY_FIELD_RE.match(text)
+    if match:
+        return "key", int(match.group(1))
+    if text.isdigit():
+        return "server", int(text)
+    return None, None
+
+
+def rid_order(rid: Any) -> float:
+    """Recency key of a cache entry's request id. ``requests.id`` is an
+    auto-increment primary key, so a larger id is a later request; an entry
+    without a numeric id sorts as the oldest."""
+    if isinstance(rid, bool) or not isinstance(rid, (int, float)):
+        return -1.0
+    return float(rid)
+
+
+@dataclass(frozen=True)
+class PrefixHolder:
+    """Where the longest cached prefix of a request lives (issue #373).
+
+    ``ratio`` is the matched character count over the request length at the
+    best cached block (0: nothing cached). The hashes at that block name the
+    holders: ``server_request_ids`` maps internal server ids and
+    ``key_request_ids`` maps external provider key ids (``external_routes.
+    id``) each to the request id that wrote its entry.
+    """
+
+    ratio: float = 0.0
+    server_request_ids: dict[int, Any] = field(default_factory=dict)
+    key_request_ids: dict[int, Any] = field(default_factory=dict)
+
+    def latest(self) -> tuple[str, int] | None:
+        """``("server" | "key", id)`` of the holder that wrote the most recent
+        entry — the conversation's latest turn ran there (same recency key as
+        the chooser's holder affinity, issue #358). None without a holder."""
+        best: tuple[float, str, int] | None = None
+        for kind, holders in (("server", self.server_request_ids), ("key", self.key_request_ids)):
+            for holder_id, request_id in holders.items():
+                order = rid_order(request_id)
+                if best is None or order > best[0]:
+                    best = (order, kind, holder_id)
+        return (best[1], best[2]) if best is not None else None
 
 
 class PrefixCachePrebleServerChooser(LeastConnectionServerChooser):
@@ -871,12 +935,8 @@ class PrefixCachePrebleServerChooser(LeastConnectionServerChooser):
 
     @staticmethod
     def _rid_order(rid: Any) -> float:
-        """Recency key of a cache entry's request id. ``requests.id`` is an
-        auto-increment primary key, so a larger id is a later request; an
-        entry without a numeric id sorts as the oldest."""
-        if isinstance(rid, bool) or not isinstance(rid, (int, float)):
-            return -1.0
-        return float(rid)
+        """Recency key of a cache entry's request id (see ``rid_order``)."""
+        return rid_order(rid)
 
     def _ordered_holders(
         self,
@@ -992,7 +1052,46 @@ class PrefixCachePrebleServerChooser(LeastConnectionServerChooser):
             return
         raw_cache_time = getattr(server, "cache_time", 3600)
         cache_time = 3600 if raw_cache_time is None else int(raw_cache_time)
-        field_value = json.dumps({"exp": time.time() + cache_time, "rid": context.request_id})
+        self._write_prefix_entries(
+            model_key, prefix_data, str(server.id), cache_time, context.request_id
+        )
+
+    def on_external_response(
+        self, key: Any, context: ServerSelectionContext, status_code: int, model_name: str | None = None
+    ) -> None:
+        """Record a successful external request's key as the holder of the
+        request's prefix (issue #373), under a ``k<id>`` field next to the
+        server ids in the same hash. The provider routes by prefix cache per
+        API key, so the conversation's next turn must go out with the same
+        key; ``prefix_holder`` finds it again. ``model_name`` is the policy's
+        router-facing name — the key the lookup uses; the selection's own
+        model name is empty for a provider-only name. Internal selection
+        never reads these fields (it looks up its own server id), and the
+        #362 eviction removes only its own ids, so a key entry lives until it
+        expires.
+        """
+        if not 200 <= status_code < 300 or self._redis_client is None:
+            return
+        key_id = getattr(key, "id", None)
+        if key_id is None:
+            return
+        request_chars, prefix_data = self._prefix_work_for_context(context)
+        if not request_chars or not prefix_data:
+            return
+        model_key = model_name or self._model_key(context)
+        ttl = int(APP_CONFIG.get("external", {}).get("prefix_cache_ttl_seconds", 3600))
+        self._write_prefix_entries(model_key, prefix_data, external_key_field(key_id), ttl, context.request_id)
+
+    def _write_prefix_entries(
+        self,
+        model_key: str,
+        prefix_data: list[tuple[str, int]],
+        field: str,
+        cache_time: int,
+        request_id: Any,
+    ) -> None:
+        cache_time = 3600 if cache_time is None else int(cache_time)
+        field_value = json.dumps({"exp": time.time() + cache_time, "rid": request_id})
         try:
             # transaction=False: same reason as the read probes — the write
             # batch is 2x the block count and must not run as one atomic
@@ -1000,7 +1099,7 @@ class PrefixCachePrebleServerChooser(LeastConnectionServerChooser):
             pipe = self._redis_client.pipeline(transaction=False)
             for prefix_hash, _ in prefix_data:
                 key = self._cache_key(model_key, prefix_hash)
-                pipe.hset(key, str(server.id), field_value)
+                pipe.hset(key, field, field_value)
                 pipe.expire(key, cache_time)
             pipe.execute()
         except Exception as e:
@@ -1403,18 +1502,32 @@ class PrefixCachePrebleServerChooser(LeastConnectionServerChooser):
             return {name: 0.0 for name in model_names}
 
         results = {name: 0.0 for name in model_names}
-        # Per-model longest cached prefix via binary search: any valid server
-        # entry at block k implies entries at every smaller block-multiple
-        # (same monotonicity as the per-server search), so log2(n) probes per
-        # model replace one HGETALL per block per model. All models share the
-        # lattice, so one pipeline per round covers every unresolved model.
+        best_index = self._best_block_indexes(model_names, prefix_data, request_chars)
+        for name, index in best_index.items():
+            if index >= 0:
+                results[name] = prefix_data[index][1] / len(request_chars)
+        return results
+
+    def _best_block_indexes(
+        self, model_keys: Sequence[str], prefix_data: list[tuple[str, int]], request_chars: str
+    ) -> dict[str, int]:
+        """Per model key, the index of the longest prefix block whose hash
+        holds any valid entry — server or external key (issue #373).
+
+        Any valid entry at block k implies entries at every smaller
+        block-multiple (a successful request writes every block up to its
+        length with the same expiry), so log2(n) probes per model replace one
+        HGETALL per block. All models share the lattice, so one pipeline per
+        round covers every unresolved model. -1 when nothing is cached.
+        """
+        results = {name: -1 for name in model_keys}
+        if not model_keys:
+            return results
         now_ts = time.time()
         block_count = len(prefix_data)
-        request_len = len(request_chars)
-        lower = {name: 0 for name in model_names}
-        upper = {name: block_count for name in model_names}
-        best_index = {name: -1 for name in model_names}
-        active = list(model_names)
+        lower = {name: 0 for name in model_keys}
+        upper = {name: block_count for name in model_keys}
+        active = list(model_keys)
         while active:
             pipe = self._redis_client.pipeline(transaction=False)
             probes: list[tuple[str, int]] = []
@@ -1427,26 +1540,70 @@ class PrefixCachePrebleServerChooser(LeastConnectionServerChooser):
             for (name, mid), value in zip(probes, values):
                 if PrefixCachePrebleServerChooser._has_valid_cached_server(value, now_ts):
                     lower[name] = mid + 1
-                    best_index[name] = mid
+                    results[name] = mid
                 else:
                     upper[name] = mid
                 if lower[name] < upper[name]:
                     next_active.append(name)
             active = next_active
-
-        for name, index in best_index.items():
-            if index < 0:
-                continue
-            results[name] = prefix_data[index][1] / request_len
         return results
+
+    def _model_key(self, context: ServerSelectionContext) -> str:
+        return context.model_name or str(context.model_id or "")
+
+    def prefix_holder(self, context: ServerSelectionContext, model_name: str | None = None) -> PrefixHolder:
+        """The longest cached prefix of ``context``'s body for ``model_name``
+        (default: the selection's model) across every holder kind (issue #373).
+
+        Uses the same block lattice and binary search as the per-model ratios
+        and reads the winning block's hash once to name its holders: numeric
+        fields are servers, ``k<id>`` fields external provider keys. The
+        external policy decision follows the holder that wrote the most
+        recent entry (``PrefixHolder.latest``): the conversation's latest turn
+        ran there, so its prefix cache is there. Reuses — and caches — the
+        context's prefix work, so the chooser's own probe for an internal
+        decision does not rehash the body.
+        """
+        request_chars, prefix_data = self._prefix_work_for_context(context)
+        if not request_chars or not prefix_data or self._redis_client is None:
+            return PrefixHolder()
+        model_key = model_name or self._model_key(context)
+        now_ts = time.time()
+        best = self._best_block_indexes([model_key], prefix_data, request_chars)[model_key]
+        if best < 0:
+            return PrefixHolder()
+        value = self._redis_client.hgetall(self._cache_key(model_key, prefix_data[best][0]))
+        holder = PrefixHolder(ratio=prefix_data[best][1] / len(request_chars))
+        if not isinstance(value, dict):
+            return holder
+        for field, raw in value.items():
+            entry = self._valid_entry(raw, now_ts)
+            if entry is None:
+                continue
+            kind, holder_id = parse_holder_field(field)
+            if kind == "server":
+                holder.server_request_ids[holder_id] = entry.get("rid")
+            elif kind == "key":
+                holder.key_request_ids[holder_id] = entry.get("rid")
+        return holder
+
+    @staticmethod
+    def _valid_entry(field_value: Any, now_ts: float) -> dict | None:
+        """One parsed, unexpired cache entry (``{"exp": ..., "rid": ...}``), or
+        None for a missing, malformed or expired value."""
+        if not isinstance(field_value, (str, bytes)):
+            return None
+        try:
+            entry = json.loads(field_value)
+            if now_ts < float(entry.get("exp", 0)):
+                return entry
+        except (AttributeError, TypeError, ValueError):
+            return None
+        return None
 
     @staticmethod
     def _has_valid_cached_server(servers_data: dict[str, str], now_ts: float) -> bool:
         for field_value in servers_data.values():
-            try:
-                entry = json.loads(field_value)
-                if now_ts < float(entry.get("exp", 0)):
-                    return True
-            except (TypeError, ValueError):
-                continue
+            if PrefixCachePrebleServerChooser._valid_entry(field_value, now_ts) is not None:
+                return True
         return False

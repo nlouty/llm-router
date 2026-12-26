@@ -144,6 +144,13 @@ class Command(BaseCommand):
                 if not dry_run:
                     self._execute_schema_sql(sql)
 
+        for table, extras in drift["extra_unique_indexes"].items():
+            for name, is_constraint in extras:
+                sql = self._drop_unique_sql(table, None, name, is_constraint)
+                self.stdout.write(sql)
+                if not dry_run:
+                    self._execute_schema_sql(sql)
+
         for table, constraints in drift["missing_constraints"].items():
             model = {m._meta.db_table: m for m in models}[table]
             for constraint in constraints:
@@ -179,6 +186,7 @@ class Command(BaseCommand):
             "nullable_mismatches": {},
             "type_mismatches": {},
             "unique_mismatches": {},
+            "extra_unique_indexes": {},
             "missing_constraints": {},
             "missing_indexes": {},
             "drifted_indexes": {},
@@ -223,6 +231,10 @@ class Command(BaseCommand):
                 unique_mismatches = self._unique_mismatches(cursor, table, model, actual_columns)
                 if unique_mismatches:
                     drift["unique_mismatches"][table] = unique_mismatches
+
+                extra_unique_indexes = self._extra_unique_indexes(cursor, table, model)
+                if extra_unique_indexes:
+                    drift["extra_unique_indexes"][table] = extra_unique_indexes
 
                 missing_constraints = self._missing_constraints(cursor, table, model)
                 if missing_constraints:
@@ -572,6 +584,13 @@ class Command(BaseCommand):
                 else:
                     self.stderr.write(f"Extra unique constraint in {table}.{column}")
 
+        for table, extras in drift["extra_unique_indexes"].items():
+            for name, _is_constraint in extras:
+                self.stderr.write(
+                    f"Extra unique index in {table}: {name} "
+                    "(declared by no model; must be dropped)"
+                )
+
         for table, constraints in drift["missing_constraints"].items():
             for constraint in constraints:
                 self.stderr.write(f"Missing constraint in {table}: {constraint.name}")
@@ -586,6 +605,61 @@ class Command(BaseCommand):
                     f"Index definition drift in {table}: {item.name} "
                     "(exists with a different column list or partial-index condition; must be recreated)"
                 )
+
+    def _extra_unique_indexes(self, cursor, table, model):
+        """Unique indexes on the table that no model declares (PostgreSQL).
+
+        ``_unique_mismatches`` covers plain single-column uniques
+        (``field.unique``); this catches the rest — multi-column and partial
+        unique indexes — that no model declares: neither a ``UniqueConstraint``
+        nor a ``Meta.indexes`` entry carries their name, and their column list
+        is not one of ``Meta.unique_together`` (which the tool creates as an
+        inline table-level ``UNIQUE`` that PostgreSQL names itself). Such an
+        index is a leftover of a retired constraint: it keeps enforcing an old
+        rule under a name the models no longer know, so it must be dropped.
+        Returns ``[(index_name, is_constraint)]``; constraint-backed ones
+        (``ALTER TABLE ... ADD CONSTRAINT``) are dropped with ``DROP
+        CONSTRAINT``. Non-unique indexes are left alone: they change no insert
+        semantics and may be an administrator's tuning.
+        """
+        if connection.vendor != "postgresql":
+            return []
+        cursor.execute(
+            """
+            SELECT ic.relname,
+                   (con.oid IS NOT NULL),
+                   (i.indpred IS NOT NULL),
+                   (SELECT array_agg(a.attname ORDER BY k.ord)
+                    FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
+                    JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum)
+            FROM pg_index i
+            JOIN pg_class c ON c.oid = i.indrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            JOIN pg_class ic ON ic.oid = i.indexrelid
+            LEFT JOIN pg_constraint con ON con.conindid = i.indexrelid
+            WHERE c.relname = %s
+              AND n.nspname = current_schema()
+              AND i.indisunique = true
+              AND i.indisprimary = false
+              AND (i.indpred IS NOT NULL OR array_length(i.indkey, 1) > 1)
+              AND (con.oid IS NULL OR con.contype = 'u')
+            """,
+            [table],
+        )
+        declared = {constraint.name for constraint in model._meta.constraints}
+        declared.update(index.name for index in model._meta.indexes)
+        unique_together = {
+            tuple(model._meta.get_field(field).column for field in fields)
+            for fields in model._meta.unique_together
+        }
+        extras = []
+        for name, is_constraint, partial, columns in cursor.fetchall():
+            if name in declared:
+                continue
+            if not partial and columns is not None and tuple(columns) in unique_together:
+                continue
+            extras.append((name, bool(is_constraint)))
+        return extras
 
     def _missing_constraints(self, cursor, table, model):
         if connection.vendor != "postgresql":

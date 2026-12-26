@@ -59,6 +59,35 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "recompute_max": 3,
         "prefill_connect_timeout_seconds": 5,
     },
+    # Issue #373: how a model's external policy (external_model_mappings.mode)
+    # is applied by the router.
+    "external": {
+        # ``backup``: new conversations — best cached prefix ratio below
+        # continuation_prefix_hit — go to the provider once the model's
+        # in-flight workload exceeds overflow_ratio of its designed workload
+        # (pd-mix servers: weight; PD cluster: min(sum of prefiller weights,
+        # sum of decoder weights); servers that are down contribute nothing).
+        # Continuations stay where their prefix cache lives.
+        "overflow_ratio": 0.7,
+        "continuation_prefix_hit": 0.5,
+        # Provider 429 handling: "RPM limit exceeded" → wait
+        # rpm_retry_delay_seconds and retry the same key, at most
+        # rpm_max_retries times; "RPH limit exceeded" → bench the key for
+        # rph_key_cooldown_seconds and switch to another key.
+        "rpm_retry_delay_seconds": 3,
+        "rpm_max_retries": 2,
+        "rph_key_cooldown_seconds": 300,
+        # A successful external request records its key as the holder of the
+        # request's prefix in the prefix cache for this long, so the next
+        # turn of the conversation is sent with the same key.
+        "prefix_cache_ttl_seconds": 3600,
+        # Requests matched by any rule are sent to their model's provider
+        # whatever the workload threshold says (a ``never`` policy still
+        # wins). A rule is a dict of conditions that must all hold; keys:
+        # zone (GREEN / YELLOW), employee_no, department_id (scalar or list).
+        # Normal port only — VIP-port requests never go external.
+        "forced_rules": [],
+    },
     "opencode": {
         "enabled": True,
         "block_max_version": "1.2.26",

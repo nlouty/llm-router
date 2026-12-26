@@ -52,9 +52,11 @@ PREFILLER = dict(id=1, base_url="http://p.example", role="prefiller", context_wi
 DECODER = dict(id=2, base_url="http://d.example", role="decoder", context_window=8192, group_id="g1", model_id=3)
 DECODER2 = dict(id=4, base_url="http://d2.example", role="decoder", context_window=8192, group_id="g1", model_id=3)
 ROUTE = dict(id=5, name="prov", base_url="http://ext.example", api_key="k", csb_token=None)
+ROUTE2 = dict(id=6, name="prov", base_url="http://ext.example", api_key="k2", csb_token=None)
 MAPPING = dict(id=9, internal_model_name="m", external_model_name="prov-m")
 # An external attempt records the provider key that served it (issue #373).
 EXTERNAL_TARGET = "http://ext.example#k5"
+EXTERNAL_TARGET2 = "http://ext.example#k6"
 
 
 # --------------------------------------------------------------------------
@@ -158,10 +160,27 @@ class SeqServerLedger:
     def record_failure(self, target, *, exempt=False):
         self.seq.add("record_failure", target.key)
 
+    # External key pool (issue #373): the next key a rate-limited request
+    # switches to (set by wire()), and the benching of an exhausted key.
+    next_key = None
+
+    def other_external_key(self, target, tried_key_ids):
+        self.seq.add("other_external_key", sorted(tried_key_ids))
+        return self.next_key
+
+    def bench_external_key(self, key, seconds):
+        self.seq.add("bench_external_key", key.id)
+
 
 # --------------------------------------------------------------------------
 # wiring: one scripted attempt per path
 # --------------------------------------------------------------------------
+
+@pytest.fixture(autouse=True)
+def fast_external_waits(monkeypatch):
+    # Rate-limit waits are a no-op in the matrix; the routing tests cover them.
+    monkeypatch.setattr(External, "_wait", staticmethod(lambda attempt, seconds: False))
+
 
 @pytest.fixture
 def seq(monkeypatch) -> Sequence:
@@ -232,7 +251,7 @@ class Wired:
 
 
 def wire(path_key: str, seq: Sequence, script: dict, *, recompute_max: int | None = None,
-         decoders: tuple[dict, ...] = (DECODER,)) -> Wired:
+         decoders: tuple[dict, ...] = (DECODER,), second_key: dict | None = None) -> Wired:
     scope = DisconnectScope()
     upstream = FakeUpstream(script)
     scope.upstream_client = upstream
@@ -243,6 +262,7 @@ def wire(path_key: str, seq: Sequence, script: dict, *, recompute_max: int | Non
         return Wired(PdMix(), Attempt.begin(ctx, target, PdMix.policy, ledger), upstream)
     if path_key == EXTERNAL:
         ledger = SeqServerLedger(seq)
+        ledger.next_key = type("Route", (), second_key)() if second_key else None
         ctx = _ctx(seq, scope, ledger)
         target = Target.external(type("Route", (), ROUTE)(), type("Mapping", (), MAPPING)(), 3)
         return Wired(External(), Attempt.begin(ctx, target, External.policy, ledger), upstream)
@@ -286,6 +306,10 @@ OVERFLOW = FakeResponse(400, b'{"error":{"message":"context length is 8192 token
 RECOMPUTED = FakeResponse(200, b'{"id":"chatcmpl-recomputed","choices":[{"message":{"content":"ab"},"stop_reason":"recomputed"}],"usage":{"prompt_tokens":11,"completion_tokens":2}}')
 CONNECT_ERROR = requests.exceptions.ConnectionError("refused")
 READ_TIMEOUT = requests.exceptions.ReadTimeout("slow")
+# Provider rate limits (issue #373): the error names the budget.
+RATE_RPM = FakeResponse(429, b'{"error":{"message":"RPM limit exceeded","type":"rate_limit"}}', "Too Many Requests")
+RATE_RPH = FakeResponse(429, b'{"error":{"message":"RPH limit exceeded","type":"rate_limit"}}', "Too Many Requests")
+RATE_OTHER = FakeResponse(429, b'{"error":{"message":"quota exceeded for this month"}}', "Too Many Requests")
 
 # Issue #383: every vllm-ascend response carries an id. The prefill leg's is
 # written at prefill completion (``P: <id>``), the decode response's with the
@@ -313,6 +337,8 @@ class Expect:
     record_attempt_target: str | None = None   # the last ``target_pod_ip`` written
     prefill_vllm_id: str | None = None         # the PD prefill leg's id written at prefill completion (issue #383)
     finish_vllm_id: str | None = None          # the ``vllm_id`` the terminal write carries (None: it carries none)
+    reserves: int = 1                         # workload reservations == releases (external: one per key used)
+    sends: int = 1                            # upstream sends of an external attempt (rate-limit retries included)
 
 
 @dataclass(frozen=True)
@@ -323,6 +349,7 @@ class Scenario:
     paths: tuple[str, ...] = ALL_PATHS
     recompute_max: int | None = None
     decoders: tuple[dict, ...] = (DECODER,)      # the cluster's routable decoders
+    second_key: dict | None = None               # external: the provider's other key (RPH switch)
 
 
 SCENARIOS = [
@@ -398,6 +425,28 @@ SCENARIOS = [
             EXTERNAL: Expect(Outcome.UPSTREAM_REJECTED, finish=400),
         },
     ),
+    # -- external only: provider rate limits (issue #373) --------------------------
+    Scenario(
+        "429_rpm_wait_and_retry_same_key",
+        {"ext.example": [RATE_RPM, OK]},
+        {EXTERNAL: Expect(Outcome.SUCCEEDED, successes=1, finish=200, sends=2,
+                          record_attempt_target=EXTERNAL_TARGET, finish_vllm_id="chatcmpl-ok")},
+        paths=(EXTERNAL,),
+    ),
+    Scenario(
+        "429_rph_bench_and_switch_key",
+        {"ext.example": [RATE_RPH, OK]},
+        {EXTERNAL: Expect(Outcome.SUCCEEDED, successes=1, finish=200, sends=2, reserves=2,
+                          record_attempt_target=EXTERNAL_TARGET2, finish_vllm_id="chatcmpl-ok")},
+        paths=(EXTERNAL,),
+        second_key=ROUTE2,
+    ),
+    Scenario(
+        "429_other_surfaces_to_the_client",
+        {"ext.example": [RATE_OTHER]},
+        {EXTERNAL: Expect(Outcome.UPSTREAM_REJECTED, finish=429)},
+        paths=(EXTERNAL,),
+    ),
     # -- PD only -----------------------------------------------------------------
     Scenario(
         "pd_prefill_connect_failed_skips_decode",
@@ -465,7 +514,8 @@ def test_path_contract(name, path, seq):
     assert path in scenario.paths
     expected = scenario.expect[path]
 
-    wired = wire(path, seq, scenario.script, recompute_max=scenario.recompute_max, decoders=scenario.decoders)
+    wired = wire(path, seq, scenario.script, recompute_max=scenario.recompute_max, decoders=scenario.decoders,
+                 second_key=scenario.second_key)
     result, retry = run(wired)
 
     assert result.outcome is expected.outcome, (result.outcome, result.fail_reason)
@@ -493,8 +543,10 @@ def test_path_contract(name, path, seq):
     # ledger discipline (D4 / D13): reserve precedes every send and is balanced
     assert seq.kinds()[0] == "record_attempt"
     # The attempt's own target (a server, or the provider key of an external
-    # target — issue #373) is reserved once and released once.
-    assert seq.count("reserve") == seq.count("release") == 1
+    # target — issue #373) is reserved and released once per key used.
+    assert seq.count("reserve") == seq.count("release") == expected.reserves
+    if path == EXTERNAL:
+        assert len(wired.upstream.calls) == expected.sends, wired.upstream.calls
     assert seq.kinds().index("record_attempt") < seq.kinds().index("reserve")
     assert seq.count("reserve_decoder") == seq.count("release_decoder")
     if path == PD:

@@ -28,10 +28,10 @@ def api_test_tables(django_db_setup, django_db_blocker):
                 schema_editor.create_model(UserIP)
             # Issue #373: external_routes became the providers' key pool and
             # external_model_mappings the per-model policy. A persisted test
-            # database may still carry the per-employee layout (employee_no /
-            # is_enabled, no workload / mode): rebuild both tables in place.
+            # database may still carry the per-employee layout (is_enabled,
+            # no workload / blocked_until / mode): rebuild both tables in place.
             for model, table, retired, added in (
-                (ExternalRoute, "external_routes", ("employee_no",), ("workload", "blocked_until")),
+                (ExternalRoute, "external_routes", (), ("workload", "blocked_until")),
                 (ExternalModelMapping, "external_model_mappings", ("is_enabled",), ("mode",)),
             ):
                 if table in existing_tables and (

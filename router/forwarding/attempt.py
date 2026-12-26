@@ -28,6 +28,7 @@ from router.forwarding.contracts import (
     PathResult,
     StreamHandoff,
     SuccessPolicy,
+    TargetKind,
 )
 from router.forwarding.transport.exchange import Exchange, OpenedStream
 from router.forwarding.transport.finish import (
@@ -331,7 +332,11 @@ class Attempt:
     def _attach_chooser_hook(self, response, status_code: int) -> None:
         """Attach the chooser's ``on_response`` (Redis prefix-cache write) so it
         runs once the WSGI server has finished sending the response. The hook
-        is captured NOW: the effective chooser can change during the request."""
+        is captured NOW: the effective chooser can change during the request.
+        An external target has no server identity: the external path records
+        its key itself (``on_external_response``, issue #373)."""
+        if self.target.kind is TargetKind.EXTERNAL:
+            return
         hook = getattr(self.ctx.effective_chooser(), "on_response", None)
         if hook is None:
             return

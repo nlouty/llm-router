@@ -25,9 +25,9 @@ from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.utils import timezone
 
 from router.config import APP_CONFIG
-from router.forwarding.contexts import AdmittedRequest, Target
+from router.forwarding.contexts import AdmittedRequest
 from router.forwarding.ledger import RequestLedger
-from router.models import Ips, Model
+from router.models import ExternalModelMapping, Ips, Model
 from router.repositories.ips import IPRepository
 from router.repositories.models import ModelRepository
 from router.repositories.requests import RequestRepository
@@ -232,30 +232,33 @@ class AdmissionGate:
             is_auto = input_is_auto or ModelRepository.should_auto_select(model)
 
             # Issue #373 (ex #287) hook-1: a concrete requested name whose
-            # external policy is ``primary`` — the provider is the only
-            # service — is forwarded there with one of the provider's keys —
-            # before the unknown-model check so provider-only names work, and
-            # for every caller (no identity involved). Returning here skips
-            # the capacity checks (max_tokens / concurrency): those are
-            # internal-capacity controls, the provider enforces its own
-            # limits (decisions D6/D7). VIP-port requests never go external.
-            # Issue #357: a forced-routing session is served by the routing
-            # model whatever model it names.
+            # external policy makes the request *certain* to go to the
+            # provider — ``primary`` (the provider is the only service) or a
+            # forced rule — is marked here, before the unknown-model check so
+            # provider-only names work, and for every caller (no identity
+            # involved). The internal capacity checks are then skipped:
+            # they govern internal capacity, the provider enforces its own
+            # limits (decisions D6/D7). A ``backup`` model keeps the checks;
+            # its overflow is decided after them, at hook-2. VIP-port
+            # requests never go external. Issue #357: a forced-routing session
+            # is served by the routing model whatever model it names.
             forced_session = AutoRouteAlgorithm.is_forced_routing_session(
                 extract_session_id(dict(request.headers))
             )
-            target_override: Target | None = None
+            external_policy: ExternalModelMapping | None = None
             if (input_model_name and not input_is_auto and not vip_channel
                     and normalized_path == "chat/completions" and request.method == "POST"
                     and not forced_session):
-                external = ExternalRouteService().resolve(input_model_name)
-                if external is not None:
-                    key, policy = external
-                    mapped_model = ModelRepository.get_by_name(policy.internal_model_name)
-                    model = mapped_model
-                    target_override = Target.external(key, policy, mapped_model.id if mapped_model else None)
+                external_policy = ExternalRouteService().skips_internal_checks(
+                    input_model_name,
+                    zone=zone,
+                    employee_no=identity.employee_no,
+                    department_id=identity.department_id,
+                )
+                if external_policy is not None:
+                    model = ModelRepository.get_by_name(external_policy.internal_model_name)
 
-            if target_override is None:
+            if external_policy is None:
                 if input_model_name and not input_is_auto and model is None:
                     message = f"Model {input_model_name} is not supported."
                     RequestRepository.create_blocked(ip.id, 0, parsed.stream, user_agent, 400, message, user_ip_id=identity.user_ip_id, estimate_tokens=parsed.estimated_full_body_tokens, zone=zone)
@@ -305,7 +308,10 @@ class AdmissionGate:
                 is_auto=is_auto,
                 employee_no=identity.employee_no,
                 record=record,
-                target_override=target_override,
+                external_reason=(
+                    None if external_policy is None
+                    else (ExternalModelMapping.MODE_PRIMARY if external_policy.mode == ExternalModelMapping.MODE_PRIMARY else "forced")
+                ),
             )
         except Exception as exc:  # noqa: BLE001 — same catch-all as the former views.proxy
             self._unhandled(request, path, body, user_agent, exc, ip=ip, model=model, parsed=parsed, identity=identity)

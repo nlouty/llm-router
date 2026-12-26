@@ -153,16 +153,13 @@ class Dispatch:
     def _prepare(self, ctx: RequestContext) -> None:
         path = ctx.normalized_path
         if path == "chat/completions":
-            if ctx.target_override is not None:
-                # Hook-1 already decided (requested name mapped, issue #287):
-                # the request diverts before auto routing, exactly like the
-                # former early return in views.proxy — the body keeps the
-                # requested model (rewritten to the provider name by the path).
-                ctx.selection = self.selection_context(ctx, auto_model_selection=False)
-                return
             # resolve() always runs for chat: forced-session routing applies to
             # concrete models too (issue #357); the other rewrites are gated
             # by ``selection.auto_model_selection`` inside the algorithm.
+            # The external policy (issue #373) is applied to the *resolved*
+            # model at hook-2: a primary model, a forced rule, or a backup
+            # model's overflow diverts before any internal candidate is
+            # selected.
             auto = self.rewrite.should_auto_select(ctx)
             ctx.selection = self.selection_context(ctx, auto_model_selection=auto)
             self.rewrite.resolve(ctx)

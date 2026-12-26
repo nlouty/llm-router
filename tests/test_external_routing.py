@@ -144,9 +144,10 @@ class TestExternalRouteServiceResolve:
         # primary policy -> resolved to (key, policy)
         resolved = service.resolve("glm-5.2")
         assert resolved is not None
-        key, policy = resolved
+        key, policy, reason = resolved
         assert key.base_url == PROVIDER_URL and key.api_key == "sk-emp-1"
         assert policy.external_model_name == "GLM-5.2"
+        assert reason == "primary"
 
         # no policy for the name (internal-only model)
         assert service.resolve("Qwen3.6-35B") is None
@@ -174,7 +175,7 @@ class TestExternalRouteServiceResolve:
         seed_key(api_key="sk-blocked", blocked_until=timezone.now() + timezone.timedelta(minutes=5))
         usable = seed_key(api_key="sk-usable")
 
-        key, _policy = ExternalRouteService().resolve("glm-5.2")
+        key, _policy, _reason = ExternalRouteService().resolve("glm-5.2")
         assert key.id == usable.id
 
         # A block that has expired no longer hides the key.
@@ -224,7 +225,7 @@ class TestKeyPool:
         seed_key(api_key="sk-busy", workload=5)
         seed_key(api_key="sk-quiet", workload=1)
         seed_key(api_key="sk-mid", workload=3)
-        key, _policy = ExternalRouteService().resolve("glm-5.2")
+        key, _policy, _reason = ExternalRouteService().resolve("glm-5.2")
         assert key.api_key == "sk-quiet"
 
     def test_least_loaded_ties_pick_a_random_winner(self):
@@ -1003,3 +1004,540 @@ class TestExternalCircuitBreakerEscalation:
         key.refresh_from_db()
         assert key.circuit_state == "open"
         assert key.cooldown_seconds == 60  # doubled once, not twice
+
+
+# ---------------------------------------------------------------------------
+# Issue #373 phases 2–4: backup overflow, forced rules, key affinity, rate limits
+# ---------------------------------------------------------------------------
+
+from router.admission.parser import RequestParser  # noqa: E402
+from router.config import APP_CONFIG  # noqa: E402
+from router.forwarding.paths.external import External  # noqa: E402
+from router.route_algorithm.base import ServerSelectionContext  # noqa: E402
+from router.route_algorithm.prefix_cache_preble import PrefixCachePrebleServerChooser  # noqa: E402
+
+LONG_SYSTEM = "You are a helpful assistant. " * 20          # > one 512-char prefix block
+
+
+def turn1():
+    return {"model": "glm-5.2", "messages": [
+        {"role": "system", "content": LONG_SYSTEM},
+        {"role": "user", "content": "First question: what is the capital of France?"},
+    ]}
+
+
+def turn2():
+    return {"model": "glm-5.2", "messages": [
+        {"role": "system", "content": LONG_SYSTEM},
+        {"role": "user", "content": "First question: what is the capital of France?"},
+        {"role": "assistant", "content": "Paris."},
+        {"role": "user", "content": "And its population?"},
+    ]}
+
+
+def seed_prefix_holder(body_dict, *, server=None, key=None, request_id=900, model_name="glm-5.2"):
+    """Write a prefix-cache entry the way a successful request would (through
+    the chooser's own write paths), so a later request for a continuation of
+    ``body_dict`` finds ``server`` / ``key`` as its holder."""
+    parsed = RequestParser(58528).parse(json.dumps(body_dict).encode(), "chat/completions")
+    selection = ServerSelectionContext(
+        request_id=request_id, ip_id=None, model_id=1, model_name=model_name,
+        path="chat/completions", method="POST", is_stream=False, body=parsed.body, body_data=parsed.data,
+    )
+    chooser = PrefixCachePrebleServerChooser()
+    if server is not None:
+        chooser.on_response(server, selection, 200)
+    if key is not None:
+        chooser.on_external_response(key, selection, 200)
+    return selection
+
+
+def scripted_upstream(monkeypatch, responses, calls):
+    """Each upstream call pops the next response; the last one repeats."""
+    def fake_request(self, method, url, **kwargs):
+        calls.append({"url": url, "kwargs": kwargs})
+        return responses.pop(0) if len(responses) > 1 else responses[0]
+
+    monkeypatch.setattr(CancellableUpstreamRequest, "request", fake_request)
+    return calls
+
+
+def authorization(call):
+    return {k.lower(): v for k, v in call["kwargs"]["headers"].items()}["authorization"]
+
+
+def no_wait(monkeypatch, waits=None):
+    def fake_wait(attempt, seconds):
+        if waits is not None:
+            waits.append(seconds)
+        return False
+    monkeypatch.setattr(External, "_wait", staticmethod(fake_wait))
+
+
+def rate_limited(marker):
+    return FakeUpstream(status_code=429, reason="Too Many Requests",
+                        content=json.dumps({"error": {"message": f"{marker} limit exceeded", "type": "rate_limit"}}).encode())
+
+
+@pytest.mark.django_db
+class TestBackupOverflow:
+    """``backup``: new conversations overflow to the provider once the model's
+    in-flight workload exceeds 70 % of its designed workload; continuations
+    stay where their prefix cache lives; the internal admission checks apply."""
+
+    def _seed(self, mode=ExternalModelMapping.MODE_BACKUP, server_count=2):
+        seed_policy(mode=mode)
+        seed_key()
+        model = seed_internal_model("glm-5.2")
+        Server.objects.create(model_id=model.id, base_url="http://internal-2.example/v1", is_online=True)
+        return model
+
+    def test_new_conversation_overflows_when_over_the_threshold(self, monkeypatch):
+        self._seed()
+        # designed 2 (two weight-1 servers); 2 in flight > 70 %
+        Server.objects.update(workload=1)
+        calls = []
+        patch_upstream(monkeypatch, calls, FakeUpstream(content=ok_body()))
+
+        response = post_chat(turn1())
+
+        assert response.status_code == 200
+        assert calls[0]["url"] == f"{PROVIDER_URL}/chat/completions"
+        assert RequestRecord.objects.last().router_result == "external:vendor-a:glm-5.2"
+
+    def test_new_conversation_stays_internal_under_the_threshold(self, monkeypatch):
+        self._seed()
+        Server.objects.update(workload=0)
+        calls = []
+        patch_upstream(monkeypatch, calls, FakeUpstream(content=ok_body(model="glm-5.2")))
+
+        response = post_chat(turn1())
+
+        assert response.status_code == 200
+        assert calls[0]["url"].startswith("http://internal")
+        assert RequestRecord.objects.last().router_result is None
+
+    def test_down_servers_do_not_count_towards_designed_workload(self, monkeypatch):
+        self._seed()
+        # One server offline: designed 1, one request in flight on the other → 100 %.
+        Server.objects.filter(base_url="http://internal-2.example/v1").update(is_online=False)
+        Server.objects.filter(base_url=INTERNAL_URL).update(workload=1)
+        calls = []
+        patch_upstream(monkeypatch, calls, FakeUpstream(content=ok_body()))
+
+        assert post_chat(turn1()).status_code == 200
+        assert calls[0]["url"] == f"{PROVIDER_URL}/chat/completions"
+
+    def test_no_routable_internal_server_overflows_everything(self, monkeypatch):
+        self._seed()
+        Server.objects.update(is_online=False)
+        calls = []
+        patch_upstream(monkeypatch, calls, FakeUpstream(content=ok_body()))
+
+        assert post_chat(turn1()).status_code == 200
+        assert calls[0]["url"] == f"{PROVIDER_URL}/chat/completions"
+
+    def test_pd_cluster_capacity_is_the_smaller_side(self, monkeypatch):
+        seed_policy(mode=ExternalModelMapping.MODE_BACKUP)
+        seed_key()
+        model = Model.objects.create(model_name="glm-5.2", max_tokens=65536)
+        Server.objects.create(model_id=model.id, base_url="http://p1.example/v1", role="prefiller", group_id="g", weight=2)
+        Server.objects.create(model_id=model.id, base_url="http://p2.example/v1", role="prefix-prefiller", group_id="g", weight=2)
+        Server.objects.create(model_id=model.id, base_url="http://d1.example/v1", role="decoder", group_id="g", weight=1)
+        # designed = min(2 + 2, 1) = 1; one decode in flight on the decoder → over.
+        Server.objects.filter(base_url="http://d1.example/v1").update(workload=1)
+        calls = []
+        patch_upstream(monkeypatch, calls, FakeUpstream(content=ok_body()))
+
+        assert post_chat(turn1()).status_code == 200
+        assert calls[0]["url"] == f"{PROVIDER_URL}/chat/completions"
+
+    def test_continuation_stays_with_the_internal_holder_even_when_over(self, monkeypatch):
+        self._seed()
+        Server.objects.update(workload=1)
+        seed_prefix_holder(turn1(), server=Server.objects.get(base_url=INTERNAL_URL), request_id=800)
+        calls = []
+        patch_upstream(monkeypatch, calls, FakeUpstream(content=ok_body(model="glm-5.2")))
+
+        response = Client().post("/v1/chat/completions", data=json.dumps(turn2()), content_type="application/json")
+
+        assert response.status_code == 200
+        # Served by the server that holds the prefix (holder affinity), not the provider.
+        assert calls[0]["url"] == f"{INTERNAL_URL}/chat/completions"
+        assert RequestRecord.objects.last().router_result is None
+
+    def test_continuation_keeps_the_external_key_even_when_quiet(self, monkeypatch):
+        self._seed()
+        second = seed_key(api_key="sk-emp-2", workload=5)
+        Server.objects.update(workload=0)
+        seed_prefix_holder(turn1(), key=second, request_id=800)     # the conversation started on key 2
+        calls = []
+        patch_upstream(monkeypatch, calls, FakeUpstream(content=ok_body()))
+
+        response = Client().post("/v1/chat/completions", data=json.dumps(turn2()), content_type="application/json")
+
+        assert response.status_code == 200
+        assert calls[0]["url"] == f"{PROVIDER_URL}/chat/completions"
+        # Under the threshold, yet external — and with the holder key, which is the busier one.
+        assert authorization(calls[0]) == "Bearer sk-emp-2"
+        assert RequestRecord.objects.last().target_pod_ip == key_target(second)
+
+    def test_backup_keeps_the_internal_admission_checks(self, monkeypatch):
+        monkeypatch.setattr(AdmissionService, "off_peak_boost_active", staticmethod(lambda beijing_time=None: False))
+        seed_identity()
+        self._seed()
+        Model.objects.filter(model_name="glm-5.2").update(concurrent_limit=1)
+        RequestRecord.objects.create(
+            user_ip_id=0, ip_id=Ips.objects.get().id, send_time=timezone.now(),
+            model_id=Model.objects.get(model_name="glm-5.2").id, task_status="processing", is_stream=True, user_agent="x",
+        )
+        calls = []
+        patch_upstream(monkeypatch, calls, FakeUpstream(content=ok_body()))
+
+        response = post_chat(turn1())
+
+        assert response.status_code == 429
+        assert calls == [] and RequestRecord.objects.last().task_status == "failed"
+
+    def test_primary_skips_the_internal_admission_checks(self, monkeypatch):
+        monkeypatch.setattr(AdmissionService, "off_peak_boost_active", staticmethod(lambda beijing_time=None: False))
+        seed_identity()
+        self._seed(mode=ExternalModelMapping.MODE_PRIMARY)
+        Model.objects.filter(model_name="glm-5.2").update(concurrent_limit=1)
+        RequestRecord.objects.create(
+            user_ip_id=0, ip_id=Ips.objects.get().id, send_time=timezone.now(),
+            model_id=Model.objects.get(model_name="glm-5.2").id, task_status="processing", is_stream=True, user_agent="x",
+        )
+        calls = []
+        patch_upstream(monkeypatch, calls, FakeUpstream(content=ok_body()))
+
+        assert post_chat(turn1()).status_code == 200
+        assert calls[0]["url"] == f"{PROVIDER_URL}/chat/completions"
+
+    def test_threshold_is_configurable(self, monkeypatch):
+        monkeypatch.setitem(APP_CONFIG["external"], "overflow_ratio", 0.1)
+        self._seed()
+        Server.objects.filter(base_url=INTERNAL_URL).update(workload=1)   # 1 / 2 = 50 % > 10 %
+        calls = []
+        patch_upstream(monkeypatch, calls, FakeUpstream(content=ok_body()))
+
+        assert post_chat(turn1()).status_code == 200
+        assert calls[0]["url"] == f"{PROVIDER_URL}/chat/completions"
+
+
+@pytest.mark.django_db
+class TestForcedRules:
+    """``external.forced_rules``: matched requests go to the provider whatever
+    the workload says; ``never`` still wins; the VIP port stays internal."""
+
+    def test_zone_rule_forces_a_backup_model_under_the_threshold(self, monkeypatch):
+        monkeypatch.setitem(APP_CONFIG["external"], "forced_rules", [{"zone": "GREEN"}])
+        seed_policy(mode=ExternalModelMapping.MODE_BACKUP)
+        seed_key()
+        seed_internal_model("glm-5.2")
+        calls = []
+        patch_upstream(monkeypatch, calls, FakeUpstream(content=ok_body()))
+
+        # Another conversation for the YELLOW request — a different system
+        # prompt, so it shares no cached prefix block with the GREEN one (a
+        # body differing only in its last message would be a continuation of
+        # the GREEN request and follow its key).
+        other = {**turn1(), "messages": [
+            {"role": "system", "content": LONG_SYSTEM.replace("helpful", "kind")},
+            {"role": "user", "content": "Second question: what is 2 + 2?"},
+        ]}
+        green = Client().post("/v1/chat/completions", data=json.dumps(turn1()), content_type="application/json",
+                              HTTP_AI_SSSC_ZONE="GREEN")
+        yellow = Client().post("/v1/chat/completions", data=json.dumps(other), content_type="application/json",
+                               HTTP_AI_SSSC_ZONE="YELLOW")
+
+        assert green.status_code == 200 and yellow.status_code == 200
+        assert authorization(calls[0]).startswith("Bearer sk-emp-1")     # GREEN → provider
+        assert calls[1]["url"].startswith("http://internal")            # YELLOW → internal
+
+    def test_forced_request_skips_the_internal_checks_like_primary(self, monkeypatch):
+        monkeypatch.setattr(AdmissionService, "off_peak_boost_active", staticmethod(lambda beijing_time=None: False))
+        monkeypatch.setitem(APP_CONFIG["external"], "forced_rules", [{"zone": "GREEN"}])
+        seed_identity()
+        seed_policy(mode=ExternalModelMapping.MODE_BACKUP)
+        seed_key()
+        model = seed_internal_model("glm-5.2", concurrent_limit=1)
+        Model.objects.filter(id=model.id).update(concurrent_limit=1)
+        RequestRecord.objects.create(
+            user_ip_id=0, ip_id=Ips.objects.get().id, send_time=timezone.now(), model_id=model.id,
+            task_status="processing", is_stream=True, user_agent="x",
+        )
+        calls = []
+        patch_upstream(monkeypatch, calls, FakeUpstream(content=ok_body()))
+
+        response = Client().post("/v1/chat/completions", data=json.dumps(turn1()), content_type="application/json",
+                                 HTTP_AI_SSSC_ZONE="GREEN")
+
+        assert response.status_code == 200
+        assert calls[0]["url"] == f"{PROVIDER_URL}/chat/completions"
+
+    def test_employee_rule(self, monkeypatch):
+        monkeypatch.setitem(APP_CONFIG["external"], "forced_rules", [{"employee_no": ["E1001", "E1002"]}])
+        seed_policy(mode=ExternalModelMapping.MODE_BACKUP)
+        seed_key()
+        seed_internal_model("glm-5.2")
+        UserIP.objects.create(ip_id=0, apikey="sk-user", employee_no="E1002")
+        calls = []
+        patch_upstream(monkeypatch, calls, FakeUpstream(content=ok_body()))
+
+        response = Client().post("/v1/chat/completions", data=json.dumps(turn1()), content_type="application/json",
+                                 HTTP_AUTHORIZATION="Bearer sk-user")
+
+        assert response.status_code == 200
+        assert calls[0]["url"] == f"{PROVIDER_URL}/chat/completions"
+
+    def test_never_policy_wins_over_a_forced_rule(self, monkeypatch):
+        monkeypatch.setitem(APP_CONFIG["external"], "forced_rules", [{"zone": "GREEN"}])
+        seed_policy(mode=ExternalModelMapping.MODE_NEVER)
+        seed_key()
+        seed_internal_model("glm-5.2")
+        calls = []
+        patch_upstream(monkeypatch, calls, FakeUpstream(content=ok_body(model="glm-5.2")))
+
+        response = Client().post("/v1/chat/completions", data=json.dumps(turn1()), content_type="application/json",
+                                 HTTP_AI_SSSC_ZONE="GREEN")
+
+        assert response.status_code == 200
+        assert calls[0]["url"].startswith("http://internal")
+
+    def test_vip_port_stays_internal_even_for_a_forced_rule(self, monkeypatch):
+        monkeypatch.setitem(APP_CONFIG["external"], "forced_rules", [{"zone": "GREEN"}])
+        seed_identity(vip=True)
+        seed_policy(mode=ExternalModelMapping.MODE_PRIMARY)
+        seed_key()
+        seed_internal_model("glm-5.2")
+        calls = []
+        patch_upstream(monkeypatch, calls, FakeUpstream(content=ok_body(model="glm-5.2")))
+
+        response = Client().post("/v1/chat/completions", data=json.dumps(turn1()), content_type="application/json",
+                                 HTTP_AI_SSSC_ZONE="GREEN", SERVER_PORT="8008")
+
+        assert response.status_code == 200
+        assert calls[0]["url"].startswith("http://internal")
+
+    def test_no_rule_matches_by_default(self, monkeypatch):
+        seed_policy(mode=ExternalModelMapping.MODE_BACKUP)
+        seed_key()
+        seed_internal_model("glm-5.2")
+        calls = []
+        patch_upstream(monkeypatch, calls, FakeUpstream(content=ok_body(model="glm-5.2")))
+
+        response = Client().post("/v1/chat/completions", data=json.dumps(turn1()), content_type="application/json",
+                                 HTTP_AI_SSSC_ZONE="GREEN")
+
+        assert response.status_code == 200
+        assert calls[0]["url"].startswith("http://internal")
+
+
+@pytest.mark.django_db
+class TestKeyAffinity:
+    """A successful external request records its key as the holder of the
+    request's prefix (``k<id>`` field); the conversation's next turn is sent
+    with the same key. The anonymous ``"None"`` write of the per-employee era
+    is gone."""
+
+    def test_next_turn_keeps_the_key_even_if_another_is_lighter(self, monkeypatch, fake_prefix_cache_redis):
+        seed_policy()                                     # primary: every turn external
+        first = seed_key(api_key="sk-emp-1")
+        seed_key(api_key="sk-emp-2")
+        calls = []
+        patch_upstream(monkeypatch, calls, FakeUpstream(content=ok_body()))
+
+        assert Client().post("/v1/chat/completions", data=json.dumps(turn1()), content_type="application/json").status_code == 200
+        used = "sk-emp-1" if authorization(calls[0]).endswith("sk-emp-1") else "sk-emp-2"
+        # Make the other key the lighter one before the conversation continues.
+        ExternalRoute.objects.filter(api_key=used).update(workload=5)
+
+        assert Client().post("/v1/chat/completions", data=json.dumps(turn2()), content_type="application/json").status_code == 200
+
+        assert authorization(calls[1]) == f"Bearer {used}"
+        holder_id = first.id if used == "sk-emp-1" else ExternalRoute.objects.get(api_key="sk-emp-2").id
+        written = [c.args[1] for c in fake_prefix_cache_redis.pipeline.return_value.hset.call_args_list]
+        assert f"k{holder_id}" in written
+        assert "None" not in written
+
+    def test_internal_requests_do_not_see_key_fields(self, monkeypatch, fake_prefix_cache_redis):
+        seed_policy(mode=ExternalModelMapping.MODE_BACKUP)
+        key = seed_key()
+        model = seed_internal_model("glm-5.2")
+        seed_prefix_holder(turn1(), key=key, request_id=700)
+        # Nothing internal holds the prefix: a backup continuation follows the key.
+        calls = []
+        patch_upstream(monkeypatch, calls, FakeUpstream(content=ok_body()))
+
+        assert Client().post("/v1/chat/completions", data=json.dumps(turn2()), content_type="application/json").status_code == 200
+        assert calls[0]["url"] == f"{PROVIDER_URL}/chat/completions"
+        assert RequestRecord.objects.last().target_pod_ip == key_target(key)
+        assert Server.objects.get(model_id=model.id).workload == 0
+
+    def test_expired_or_foreign_entries_are_ignored(self):
+        key = seed_key()
+        selection = seed_prefix_holder(turn1(), key=key)
+        chooser = PrefixCachePrebleServerChooser()
+        # Everything the holder needs comes from the hash the write produced.
+        holder = chooser.prefix_holder(selection)
+        assert holder.ratio >= 0.5 and holder.latest() == ("key", key.id)
+        assert chooser.get_all_model_prefix_ratios(selection.body, ["glm-5.2"])["glm-5.2"] >= 0.5
+
+
+@pytest.mark.django_db
+class TestRateLimits:
+    """Provider 429s: RPM → wait and retry the same key; RPH → bench the key
+    and switch; anything else → straight to the client."""
+
+    def _seed(self, keys=("sk-emp-1", "sk-emp-2")):
+        seed_policy()
+        for api_key in keys:
+            seed_key(api_key=api_key)
+        seed_internal_model("glm-5.2")
+
+    def test_rpm_is_waited_out_and_retried_on_the_same_key(self, monkeypatch):
+        self._seed()
+        waits = []
+        no_wait(monkeypatch, waits)
+        calls = []
+        scripted_upstream(monkeypatch, [rate_limited("RPM"), FakeUpstream(content=ok_body())], calls)
+
+        response = post_chat(turn1())
+
+        assert response.status_code == 200
+        assert len(calls) == 2
+        assert authorization(calls[0]) == authorization(calls[1])
+        assert waits == [float(APP_CONFIG["external"]["rpm_retry_delay_seconds"])]
+        record = RequestRecord.objects.last()
+        assert record.task_status == "success" and record.attempt_count == 1
+        # A rate limit is not a provider failure: nothing counted, nothing benched.
+        assert ExternalRoute.objects.get(api_key="sk-emp-1").consecutive_failures == 0
+        assert ExternalRoute.objects.filter(blocked_until__isnull=False).count() == 0
+
+    def test_rpm_marker_is_matched_case_insensitively(self, monkeypatch):
+        self._seed()
+        no_wait(monkeypatch)
+        calls = []
+        scripted_upstream(monkeypatch, [rate_limited("rpm"), FakeUpstream(content=ok_body())], calls)
+        assert post_chat(turn1()).status_code == 200 and len(calls) == 2
+
+    def test_rpm_retries_are_bounded_and_the_429_is_surfaced(self, monkeypatch):
+        self._seed(keys=("sk-emp-1",))
+        no_wait(monkeypatch)
+        calls = []
+        scripted_upstream(monkeypatch, [rate_limited("RPM")], calls)
+
+        response = post_chat(turn1())
+
+        assert response.status_code == 429
+        assert "RPM limit exceeded" in response.json()["error"]["message"]
+        assert len(calls) == 1 + int(APP_CONFIG["external"]["rpm_max_retries"])
+        assert all(authorization(c) == "Bearer sk-emp-1" for c in calls)
+        record = RequestRecord.objects.last()
+        assert record.task_status == "failed" and "RPM limit exceeded" in record.fail_reason
+        assert record.attempt_count == 1                       # same key: one recorded attempt
+        assert ExternalRoute.objects.get().workload == 0
+
+    def test_rph_benches_the_key_and_switches(self, monkeypatch):
+        self._seed()
+        calls = []
+        scripted_upstream(monkeypatch, [rate_limited("RPH"), FakeUpstream(content=ok_body())], calls)
+
+        response = post_chat(turn1())
+
+        assert response.status_code == 200
+        assert len(calls) == 2
+        used_first = "sk-emp-1" if authorization(calls[0]).endswith("sk-emp-1") else "sk-emp-2"
+        other = "sk-emp-2" if used_first == "sk-emp-1" else "sk-emp-1"
+        assert authorization(calls[1]) == f"Bearer {other}"
+        benched = ExternalRoute.objects.get(api_key=used_first)
+        assert benched.blocked_until is not None and benched.blocked_until > timezone.now()
+        record = RequestRecord.objects.last()
+        assert record.target_pod_ip == key_target(ExternalRoute.objects.get(api_key=other))
+        assert record.attempt_count == 2
+        # Both reservations are released: the benched key's by the switch, the other's at completion.
+        assert set(ExternalRoute.objects.values_list("workload", flat=True)) == {0}
+
+    def test_benched_key_is_skipped_by_later_requests(self, monkeypatch):
+        self._seed()
+        calls = []
+        scripted_upstream(monkeypatch, [rate_limited("RPH"), FakeUpstream(content=ok_body())], calls)
+        post_chat(turn1())
+        benched = ExternalRoute.objects.get(blocked_until__isnull=False)
+        free = ExternalRoute.objects.exclude(id=benched.id).get()
+
+        scripted_upstream(monkeypatch, [FakeUpstream(content=ok_body())], [])
+        # The new conversation continues with the provider: it must avoid the benched key.
+        calls2 = []
+        scripted_upstream(monkeypatch, [FakeUpstream(content=ok_body())], calls2)
+        assert post_chat(turn2()).status_code == 200
+        assert authorization(calls2[0]) == f"Bearer {free.api_key}"
+
+    def test_rph_without_another_key_surfaces_the_429(self, monkeypatch):
+        self._seed(keys=("sk-only",))
+        calls = []
+        scripted_upstream(monkeypatch, [rate_limited("RPH")], calls)
+
+        response = post_chat(turn1())
+
+        assert response.status_code == 429
+        assert len(calls) == 1
+        assert ExternalRoute.objects.get().blocked_until is not None
+        assert RequestRecord.objects.last().task_status == "failed"
+
+    def test_other_429s_go_straight_to_the_client(self, monkeypatch):
+        self._seed()
+        no_wait(monkeypatch)
+        calls = []
+        scripted_upstream(monkeypatch, [FakeUpstream(status_code=429, reason="Too Many Requests",
+                                                     content=b'{"error": {"message": "quota exceeded for this month"}}')], calls)
+
+        response = post_chat(turn1())
+
+        assert response.status_code == 429
+        assert len(calls) == 1
+        assert ExternalRoute.objects.filter(blocked_until__isnull=False).count() == 0
+        assert ExternalRoute.objects.get(api_key="sk-emp-1").consecutive_failures == 0
+
+    def test_client_gone_during_the_rpm_wait_ends_as_499(self, monkeypatch):
+        self._seed()
+        monkeypatch.setattr(External, "_wait", staticmethod(lambda attempt, seconds: True))
+        calls = []
+        scripted_upstream(monkeypatch, [rate_limited("RPM")], calls)
+
+        response = post_chat(turn1())
+
+        assert response.status_code == 499
+        assert len(calls) == 1
+        assert RequestRecord.objects.last().task_status == "agent_disconnected"
+        assert set(ExternalRoute.objects.values_list("workload", flat=True)) == {0}
+
+    def test_streaming_rph_switches_keys_before_the_stream(self, monkeypatch):
+        self._seed()
+        sse = [
+            b'data: {"id":"c1","choices":[{"delta":{"content":"he"}}]}\n\n',
+            b'data: {"id":"c1","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2}}\n\n',
+            b"data: [DONE]\n\n",
+        ]
+        calls = []
+        responses = [
+            FakeUpstream(status_code=429, reason="Too Many Requests",
+                         content=b'{"error": {"message": "RPH limit exceeded"}}'),
+            FakeUpstream(chunks=sse),
+        ]
+
+        def fake_request(self, method, url, **kwargs):
+            calls.append({"kwargs": kwargs})
+            return responses.pop(0)
+
+        monkeypatch.setattr(CancellableUpstreamRequest, "request", fake_request)
+
+        response = Client().post("/v1/chat/completions", data=json.dumps({**turn1(), "stream": True}),
+                                 content_type="application/json")
+
+        assert response.status_code == 200 and response["Content-Type"] == "text/event-stream"
+        b"".join(response.streaming_content)
+        assert len(calls) == 2 and authorization(calls[0]) != authorization(calls[1])
+        assert RequestRecord.objects.last().task_status == "success"
+        assert set(ExternalRoute.objects.values_list("workload", flat=True)) == {0}

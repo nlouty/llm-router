@@ -60,7 +60,7 @@ router/
 │   ├── parser.py                    RequestParser：变更型准入（stream_options.include_usage、默认 max_tokens、快速 token 估算）
 │   ├── opencode.py                  OpencodeVersionService（版本拦截 / 失败延迟判定）
 │   ├── catalog.py                   GET /v1/models 能力载荷
-│   ├── external_routes.py           ExternalRouteService：模型策略 → 供应商密钥（最少负载）
+│   ├── external_routes.py           ExternalRouteService：策略 → （供应商密钥, 原因）；强制规则；hook-1 确定性判定
 │   └── cmdb.py                      CMDBService：身份供给源（ips / user_ips 行）
 │
 ├── forwarding/                      转发内核
@@ -155,13 +155,13 @@ views.proxy(request, path)
 | 8 | `GET /v1/models` 由 `catalog.py` 本地应答 | — |
 | 9 | 解析请求体（`parser.py`）：注入 `stream_options.include_usage`、补默认生成长度、快速 token 估算 | — |
 | 10 | 解析请求模型；`auto` 判定；强制会话判定 | — |
-| 11 | **external hook-1**：具体请求名的外部策略为 `primary` → 用供应商的一把密钥构造 `Target.external` 覆盖（跳过容量检查与弃用检查） | — |
+| 11 | **external hook-1**：具体请求名*确定*走外部——策略 `primary` 或命中强制规则——打上标记（`external_reason`），跳过内部容量检查与弃用检查 | — |
 | 12 | 未知模型 / 已弃用模型 / `max_tokens` / 并发（仅普通端口） | 400 / 400 / 400 / 429 |
 | 13 | 创建 `requests` 行（`processing`）→ `AdmittedRequest` | — |
 
 ### 4.2 目标解析（`Dispatch._prepare`）
 
-- **chat/completions**：hook-1 覆盖直接结束解析。否则 `Rewrite.resolve()` 在适用时运行 auto 路由链（§4.8），然后 **external hook-2**（*解析后*模型的策略为 `primary` → 覆盖），再选候选：VIP 池（请求在 VIP 端口、或带 VIP 身份且模型 VIP 可用时）或该模型的 PD 感知可路由服务器（`list_pd_holders`）。`served_as_vip` 决定持久化到行上。
+- **chat/completions**：hook-1 覆盖直接结束解析。否则 `Rewrite.resolve()` 在适用时运行 auto 路由链（§4.8），然后 **external hook-2**（*解析后*模型的外部策略——`primary`、强制规则，或 `backup` 模型的溢出/持有者——→ `Target.external` 覆盖），再选候选：VIP 池（请求在 VIP 端口、或带 VIP 身份且模型 VIP 可用时）或该模型的 PD 感知可路由服务器（`list_pd_holders`）。`served_as_vip` 决定持久化到行上。
 - **embeddings**：最少连接选择，不走 auto 路由，请求体原样转发。
 - **其他路径**（如非 GET 的 `/v1/models`）：只选候选。
 
@@ -225,10 +225,13 @@ prefill 探针使用 `(prefill_connect_timeout_seconds, None)`——没有读超
 
 ### 4.7 外部供应商（`paths/external.py`）
 
-- 当模型的 `external_model_mappings` 策略为 `primary`（issue #373：供应商是唯一的服务，对所有调用者一致）时由 hook-1（请求名）或 hook-2（解析名）选中；VIP 端口永不外部；强制会话压过 hook-1。密钥是 `ExternalRouteService` 从供应商处于活跃、未被封锁的密钥中按最少负载选出的 `external_routes` 行（并列时随机）。
-- 单次尝试（`RetryPolicy.NEVER`），无前缀缓存、无 PD。请求体的 `model` 改写为供应商名；密钥的 `api_key` 替换客户端凭证。密钥的 `workload` 与服务器一样经账本预留/释放；目标串记下密钥（`<base_url>#k<id>`）。
-- 供应商熔断：5xx 与传输错误计入，4xx 不计。`router_result = external:<provider>:<internal>` 在发送前持久化（准入分桶与统计依赖该前缀）。传输失败记录 `external provider unreachable: …`。
-- 不做容量检查（`max_tokens`、并发）：供应商执行自己的限制。
+- 在 hook-2（`Rewrite.external_override`）按*解析后*模型的 `external_model_mappings` 策略选中（issue #373）：`primary` 始终外部；强制规则（`external.forced_rules`）无视负载直接外部；`backup` 对新会话（最佳缓存前缀命中率低于 `external.continuation_prefix_hit`）在模型在途负载超过设计负载的 `external.overflow_ratio` 时外部（`load.designed_workload`：pd-mix 取 `weight`，PD 集群取 `min(Σ prefiller, Σ decoder)`，宕机服务器不计），对延续会话跟随其前缀持有者；`never` 永不外部。决策表是纯函数（`route_algorithm/external_policy.py`）。VIP 端口永不外部；强制会话压过 hook-1。hook-1 只为确定走外部的请求打标记，让准入跳过内部检查。
+- 密钥选择：决策跟随的前缀持有者是密钥时用该密钥，否则从供应商处于活跃、未封锁、熔断可路由的密钥中按最少负载（并列随机）选 `external_routes` 行。
+- 单次尝试（`RetryPolicy.NEVER`），无 PD。请求体的 `model` 改写为供应商名；密钥的 `api_key` 替换客户端凭证。密钥的 `workload` 与服务器一样经账本预留/释放；目标串记下密钥（`<base_url>#k<id>`）。
+- 供应商限流在尝试内消化：429 指明 *RPM* 预算 → 等待 `external.rpm_retry_delay_seconds`（最多 `rpm_max_retries` 次，客户端断连 → 499）后用同一密钥重试；429 指明 *RPH* 预算 → 封锁该密钥（`blocked_until`），尝试改用另一把密钥——预留经账本移交，请求行以新密钥的目标串重新记录。其他 429 直接透出。限流从不计入熔断。
+- 密钥亲和：外部请求成功后把其密钥记为该前缀的持有者（`on_external_response`，与服务器 id 并列的 `k<id>` 字段，保留 `external.prefix_cache_ttl_seconds`）；下一轮由 `prefix_holder` 读回。内部服务器选择从不读这些字段。
+- 供应商熔断：5xx 与传输错误计入，4xx 不计。`router_result = external:<provider>:<internal>` 在发送前持久化（准入分桶与统计依赖该前缀）；`external_route` 事件带上决策 `reason`。传输失败记录 `external provider unreachable: …`。
+- `primary` 与强制请求不做容量检查（`max_tokens`、并发）：供应商执行自己的限制。`backup` 请求先过内部检查再决定是否溢出。
 
 ### 4.8 Auto 路由（`route_algorithm/auto.py`，经 `Rewrite`）
 
@@ -393,7 +396,7 @@ ProxyService().ask(ctx, routing_model, payload, timeout=None) -> ProbeResponse  
 
 ### 6.5 `external_routes` / `external_model_mappings`
 
-`external_routes` 行是供应商的 API 密钥（issue #373）：供应商即共享同一 `base_url` / `model_mapping_policy` 的行，熔断列按整个组更新，所有密钥看到同一个熔断状态；每把密钥带有自己的 `workload`（在途请求数，最少负载的依据）与 `blocked_until`。`external_model_mappings` 是逐模型的策略——供应商（`policy_id`）、供应商侧模型名与 `mode`（`primary` / `backup` / `never`）。
+`external_routes` 行是供应商的 API 密钥（issue #373）：供应商即共享同一 `base_url` / `model_mapping_policy` 的行，熔断列按整个组更新，所有密钥看到同一个熔断状态；每把密钥带有自己的 `workload`（在途请求数，最少负载的依据）、`blocked_until`（RPH 429 后封锁）以及仅作记录的 `employee_no`。`external_model_mappings` 是逐模型的策略——供应商（`policy_id`）、供应商侧模型名与 `mode`（`primary` / `backup` / `never`）。
 
 ---
 
@@ -422,7 +425,7 @@ ProxyService().ask(ctx, routing_model, payload, timeout=None) -> ProbeResponse  
 | 生命周期 | `request_received` · `route_start` · `server_chosen` · `no_server_available` · `no_candidates` · `multi_server_route` · `timeout_budget_exceeded` · `context_overflow_output_reduction` · `server_attempt` · `fake_success` · `failure_response` · `request_context` · `upstream_error` · `chooser_response_hook_error` · `harness_retry_new_server` |
 | 前缀缓存 | `prefix_cache_match` · `prefix_server_chosen` |
 | PD | `pd_holders_list` · `pd_prefill_start` · `pd_prefill_success` · `pd_prefill_error` · `pd_prefill_cancelled` · `pd_decoder_pick` · `pd_decoder_chosen` · `pd_decode_response` · `pd_decode_error` · `pd_decode_success` · `pd_recompute` · `pd_recompute_limit_exceeded` · `pd_no_decoder` |
-| 外部 | `external_route` · `external_upstream_error` · `external_read_timeout` · `external_upstream_exception` |
+| 外部 | `external_route`（含决策 `reason`）· `external_rate_limited` · `external_key_switch` · `external_upstream_error` · `external_read_timeout` · `external_upstream_exception` · `prefix_holder_error` |
 | 其他 | `tokenizer_count` · `user_request`（仅 verbose 模式，`LLM_ROUTER_VERBOSE_REQUEST_LOG=1`） |
 
 `request_context` 与 `user_request` 经脱敏：丢弃 `Authorization` / `csb-token` 头，移除请求体的 `messages`，保留 tools 与其他选项。
@@ -462,7 +465,7 @@ ProxyService().ask(ctx, routing_model, payload, timeout=None) -> ProbeResponse  
 | 路径契约 | `test_pd_retry_policy.py`、`test_pd_disconnect.py`、`test_pd_repository.py`、`test_fake_success.py`、`test_context_overflow.py`、`test_pd_context_overflow.py` | 经 `tests/pd_helpers.py`（`make_pd_attempt`、`RecordingLedger`、`plan_for`）驱动：每条腿的重试策略、recompute 记账、decoder 释放、前缀上下文、4xx 响应体日志 |
 | facade 接缝 | `test_proxy.py`、`test_proxy_unhandled_exception.py`、`test_timeout_504_policy.py`、`test_ttft_dispatch_latency.py`、`test_llm_choosing_timeout.py` | 经 `ProxyService.forward` 端到端，用 `_perform_request` / `_route_with_retry` fake：每请求一行终态、504 策略、TTFT 锚点、探针预算 |
 | 路由 | `test_server_chooser.py`、`test_prefix_split.py`、`test_session_sticky.py`、`test_forced_session_routing.py`、`test_auto_availability_fallback.py` | chooser 与 auto 路由决策 |
-| 外部 | `test_external_routing.py` | 逐模型策略解析（`primary`/`backup`/`never`）、密钥池（最少负载选择、封锁与停用的密钥、workload 预留/释放、stale 清理释放、`#k<id>` 目标串）、schema 约束、hook-1/hook-2、供应商熔断、不重试、`router_result`、VIP 门禁 |
+| 外部 | `test_external_routing.py`、`test_external_policy.py` | 策略解析（`primary`/`backup`/`never`）、纯决策表、设计负载/溢出算术、强制规则、密钥池（最少负载、封锁与停用的密钥、workload 记账、stale 清理释放、`#k<id>` 目标串）、经前缀缓存的密钥亲和（`k<id>` 持有者、不再写匿名条目）、供应商 429 处理（RPM 等待重试、RPH 封锁切换、其他 429、等待中断连、流式）、schema 约束、hook-1/hook-2、供应商熔断、VIP 门禁 |
 | 数据 | `test_server_target.py`、`test_workload*.py`、`test_circuit_breaker*.py`、`test_requests_repository.py` | 目标串协议、workload/active_tokens 记账、熔断迁移 |
 | 可观测性 | `test_request_logger.py`、`test_request_context_logging.py` | 文件布局、缓冲、脱敏 |
 

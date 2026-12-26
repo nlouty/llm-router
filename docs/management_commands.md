@@ -12,7 +12,7 @@ python manage.py test init_db
 
 ## `check_db_schema`
 
-Diffs the live PostgreSQL schema against every model in `router/models.py`: missing tables/columns, extra columns, extra defaults, missing auto-increment identity on auto primary keys, NULL/NOT NULL mismatches, type mismatches, single-column unique-constraint mismatches, missing model-declared indexes, and definition drift of declared indexes and partial unique constraints (same name, different column list or `WHERE` condition — reported as "Index definition drift" and recreated by `--fix`, instead of silently staying in place under a name the models still declare).
+Diffs the live PostgreSQL schema against every model in `router/models.py`: missing tables/columns, extra columns, extra defaults, missing auto-increment identity on auto primary keys, NULL/NOT NULL mismatches, type mismatches, single-column unique-constraint mismatches, unique indexes no model declares (leftovers of retired constraints), missing model-declared indexes, and definition drift of declared indexes and partial unique constraints (same name, different column list or `WHERE` condition — reported as "Index definition drift" and recreated by `--fix`, instead of silently staying in place under a name the models still declare).
 
 ```bash
 python manage.py test check_db_schema --dry-run

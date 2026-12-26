@@ -14,6 +14,7 @@ from typing import Any
 from router.forwarding.contexts import RequestContext, Target
 from router.admission.external_routes import ExternalRouteService
 from router.admission.parser import ParsedRequest
+from router.models import ExternalModelMapping
 from router.observability.request_log import append_request_log
 from router.utils.token_count import count_tokens_with_latency
 
@@ -65,14 +66,52 @@ class Rewrite:
         append_request_log(record.id, json.dumps(tokenizer_event, ensure_ascii=False))
 
     def external_override(self, ctx: RequestContext) -> bool:
-        """Issue #373 (ex #287) hook-2: after auto routing ran, a resolved
-        model whose external policy is ``primary`` diverts the request to
-        its provider. VIP-port requests never go external."""
-        if ctx.is_vip_channel or ctx.model is None:
+        """Issue #373 hook-2 (after auto routing): apply the resolved model's
+        external policy — ``primary`` always diverts, ``backup`` diverts a new
+        conversation when the internal deployment is over its threshold and
+        keeps a continuation with the holder of its prefix (a provider key, or
+        the internal server), a forced rule diverts regardless, ``never``
+        never does. VIP-port requests never go external."""
+        if ctx.is_vip_channel:
             return False
-        external = ExternalRouteService().resolve(ctx.model.model_name)
-        if external is None:
+        model_name = ctx.model.model_name if ctx.model is not None else ctx.parsed.model_name
+        if not model_name:
             return False
-        key, policy = external
+        service = ExternalRouteService()
+        policy = service.policy(model_name)
+        if policy is None or policy.mode == ExternalModelMapping.MODE_NEVER:
+            return False
+        identity = ctx.identity
+        resolved = service.resolve(
+            model_name,
+            holder=self._prefix_holder(ctx, model_name),
+            model_id=ctx.model_id,
+            zone=getattr(ctx.record, "zone", None),
+            employee_no=ctx.employee_no,
+            department_id=getattr(identity, "department_id", None) if identity is not None else None,
+        )
+        if resolved is None:
+            return False
+        key, policy, reason = resolved
         ctx.target_override = Target.external(key, policy, ctx.model_id)
+        ctx.external_reason = reason
         return True
+
+    @staticmethod
+    def _prefix_holder(ctx: RequestContext, model_name: str):
+        """The prefix cache's view of the request for ``model_name`` (issue
+        #373): which internal server or provider key holds its longest cached
+        prefix. None without a prefix-cache chooser or on a cache failure —
+        the decision then treats the request as a new conversation."""
+        hook = getattr(ctx.effective_chooser(), "prefix_holder", None)
+        if hook is None or ctx.selection is None:
+            return None
+        try:
+            return hook(ctx.selection, model_name=model_name)
+        except Exception as exc:  # noqa: BLE001 — the cache is an optimisation
+            append_request_log(ctx.request_id, json.dumps({
+                "event": "prefix_holder_error",
+                "model": model_name,
+                "error": str(exc)[:200],
+            }, ensure_ascii=False))
+            return None

@@ -151,6 +151,22 @@ def restore_mappings_unique():
             schema_editor.execute(str(constraint.create_sql(ExternalModelMapping, schema_editor)))
 
 
+RETIRED_ROUTES_UNIQUE = "uniq_external_routes_active"
+
+
+def create_retired_routes_unique():
+    """The issue #287 per-employee unique on external_routes: partial, single
+    column, and declared by no model any more (issue #373 keeps employee_no
+    as a record only). It is beyond the plain single-column check and must
+    be reported as an undeclared unique index."""
+    with connection.schema_editor() as schema_editor:
+        schema_editor.execute(f'DROP INDEX IF EXISTS "{RETIRED_ROUTES_UNIQUE}";')
+        schema_editor.execute(
+            f'CREATE UNIQUE INDEX "{RETIRED_ROUTES_UNIQUE}" ON external_routes (employee_no) '
+            "WHERE is_active AND deleted_at IS NULL;"
+        )
+
+
 def has_column(table, column):
     with connection.cursor() as cursor:
         description = connection.introspection.get_table_description(cursor, table)
@@ -528,3 +544,48 @@ def test_check_db_schema_fix_recreates_drifted_unique_constraint(capsys):
 
     call_command("check_db_schema")
     assert "Database schema matches Django model definitions" in capsys.readouterr().out
+
+
+@postgres_only
+def test_check_db_schema_reports_undeclared_unique_index(capsys):
+    create_retired_routes_unique()
+    try:
+        with pytest.raises(SystemExit):
+            call_command("check_db_schema", "--dry-run")
+
+        output = capsys.readouterr()
+        assert f"Extra unique index in external_routes: {RETIRED_ROUTES_UNIQUE}" in output.err
+        assert f'DROP INDEX CONCURRENTLY IF EXISTS "{RETIRED_ROUTES_UNIQUE}"' in output.out
+        # Preview only: the leftover index is untouched.
+        assert has_index(RETIRED_ROUTES_UNIQUE)
+    finally:
+        drop_index(RETIRED_ROUTES_UNIQUE)
+
+
+@postgres_only
+def test_check_db_schema_fix_drops_undeclared_unique_index(capsys):
+    create_retired_routes_unique()
+
+    call_command("check_db_schema", "--fix")
+
+    assert f"Extra unique index in external_routes: {RETIRED_ROUTES_UNIQUE}" in capsys.readouterr().err
+    assert not has_index(RETIRED_ROUTES_UNIQUE)
+    # employee_no itself stays: it is a record column the model still declares.
+    assert has_column("external_routes", "employee_no")
+
+    call_command("check_db_schema")
+    assert "Database schema matches Django model definitions" in capsys.readouterr().out
+
+
+@postgres_only
+def test_check_db_schema_keeps_unique_together_constraint(capsys):
+    # Meta.unique_together is declared too, just not through Meta.constraints:
+    # its Django-generated name must not be mistaken for a retired unique.
+    together = "departments_dept1_dept2_dept3_dept4_key"
+    assert has_index(together)
+
+    call_command("check_db_schema")
+
+    output = capsys.readouterr()
+    assert "Extra unique index in departments" not in output.err
+    assert has_index(together)

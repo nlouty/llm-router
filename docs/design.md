@@ -60,7 +60,7 @@ router/
 │   ├── parser.py                    RequestParser: mutating admission (stream_options.include_usage, default max_tokens, fast token estimate)
 │   ├── opencode.py                  OpencodeVersionService (version block / failure delay predicate)
 │   ├── catalog.py                   GET /v1/models capability payload
-│   ├── external_routes.py           ExternalRouteService: model policy → provider key (least loaded)
+│   ├── external_routes.py           ExternalRouteService: policy → (provider key, reason); forced rules; hook-1 certainty
 │   └── cmdb.py                      CMDBService: identity provisioning source (ips / user_ips rows)
 │
 ├── forwarding/                      the forwarding kernel
@@ -90,6 +90,7 @@ router/
 ├── route_algorithm/                 server/model selection algorithms (consumed by Dispatch and Rewrite)
 │   ├── base.py                      ServerChooser Protocol · ServerSelectionContext
 │   ├── least_connection.py · prefix_cache_preble.py · auto.py
+│   ├── external_policy.py           decide_external: the per-model external policy table (primary / backup / never, forced rules)
 │   └── probe.py                     RoutingProbe Protocol · ProbeResponse
 │
 ├── governance/                      server-pool runtime state: health.py (health probe) · vip.py (VIP pool) · breaker.py (circuit-breaker policy)
@@ -155,13 +156,13 @@ views.proxy(request, path)
 | 8 | `GET /v1/models` answered locally from `catalog.py` | — |
 | 9 | Parse body (`parser.py`): inject `stream_options.include_usage`, default the generation limit, fast token estimate | — |
 | 10 | Resolve requested model; `auto` detection; forced-session detection | — |
-| 11 | **External hook-1**: a concrete requested name whose external policy is `primary` → `Target.external` override with one of the provider's keys (skips capacity checks and deprecation) | — |
+| 11 | **External hook-1**: a concrete requested name that is *certain* to go external — policy `primary`, or a forced rule — is marked (`external_reason`); the internal capacity checks and deprecation are skipped for it | — |
 | 12 | Unknown model / deprecated model / `max_tokens` / concurrency (normal port only) | 400 / 400 / 400 / 429 |
 | 13 | Create the `requests` row (`processing`) → `AdmittedRequest` | — |
 
 ### 4.2 Target resolution (`Dispatch._prepare`)
 
-- **chat/completions**: a hook-1 override ends resolution immediately. Otherwise `Rewrite.resolve()` runs the auto-routing chain (§4.8) when applicable, then **external hook-2** (the *resolved* model's policy is `primary` → override), then candidates are selected: the VIP pool (when the request is on the VIP port or carries a VIP identity and the model is VIP-eligible) or the PD-aware routable servers for the model (`list_pd_holders`). A `served_as_vip` decision is persisted on the row.
+- **chat/completions**: a hook-1 override ends resolution immediately. Otherwise `Rewrite.resolve()` runs the auto-routing chain (§4.8) when applicable, then **external hook-2** (the *resolved* model's external policy — `primary`, a forced rule, or a `backup` model's overflow / holder — → `Target.external` override), then candidates are selected: the VIP pool (when the request is on the VIP port or carries a VIP identity and the model is VIP-eligible) or the PD-aware routable servers for the model (`list_pd_holders`). A `served_as_vip` decision is persisted on the row.
 - **embeddings**: least-connection selection, no auto routing, body forwarded unchanged.
 - **other paths** (e.g. non-GET `/v1/models`): candidates only.
 
@@ -225,10 +226,13 @@ The prefill probe uses `(prefill_connect_timeout_seconds, None)` — no read tim
 
 ### 4.7 External provider (`paths/external.py`)
 
-- Chosen by hook-1 (requested name) or hook-2 (resolved name) when the model's `external_model_mappings` policy is `primary` (issue #373): the provider is the only service, for every caller. Never on the VIP port; forced sessions win over hook-1. The key is the `external_routes` row picked least-loaded by `ExternalRouteService` (random among ties, among the provider's active, non-blocked keys).
-- One attempt (`RetryPolicy.NEVER`), no prefix cache, no PD. The body's `model` is rewritten to the provider name; the key's `api_key` replaces the client credential. The key's `workload` is reserved and released through the ledger like a server's; the target string names the key (`<base_url>#k<id>`).
-- Provider breaker: 5xx and transport errors count; 4xx does not. `router_result = external:<provider>:<internal>` is persisted before the send (admission buckets and statistics rely on the prefix). Transport failures record `external provider unreachable: …`.
-- Capacity checks (`max_tokens`, concurrency) are not applied: the provider enforces its own limits.
+- Chosen at hook-2 (`Rewrite.external_override`) from the *resolved* model's `external_model_mappings` policy (issue #373): `primary` always diverts; a forced rule (`external.forced_rules`) diverts whatever the workload says; `backup` diverts a new conversation (best cached prefix ratio below `external.continuation_prefix_hit`) when the model's in-flight workload exceeds `external.overflow_ratio` of its designed workload (`load.designed_workload`: pd-mix `weight`, PD cluster `min(Σ prefillers, Σ decoders)`, down servers count for nothing) and keeps a continuation with the holder of its prefix; `never` never diverts. The decision table is pure (`route_algorithm/external_policy.py`). Never on the VIP port; forced sessions win over hook-1. Hook-1 only marks a request that is certain to go external so admission may skip the internal checks.
+- Key choice: the holder's key when the decision follows a prefix holder that is a key, else the `external_routes` row picked least-loaded (random among ties, among the provider's active, non-blocked keys, provider circuit routable).
+- One attempt (`RetryPolicy.NEVER`), no PD. The body's `model` is rewritten to the provider name; the key's `api_key` replaces the client credential. The key's `workload` is reserved and released through the ledger like a server's; the target string names the key (`<base_url>#k<id>`).
+- Provider rate limits are absorbed inside the attempt: a 429 naming the *RPM* budget is waited out (`external.rpm_retry_delay_seconds`, at most `rpm_max_retries` times, client disconnect → 499) and retried on the same key; a 429 naming the *RPH* budget benches the key (`blocked_until`) and the attempt continues with another key — reservation handed over through the ledger, request row re-recorded with the new key's target. Other 429s surface. Rate limits never count toward the breaker.
+- Key affinity: a successful external request records its key as the holder of its prefix in the prefix cache (`on_external_response`, `k<id>` field next to the server ids, kept for `external.prefix_cache_ttl_seconds`); `prefix_holder` reads it back at the next turn. Internal server selection never reads these fields.
+- Provider breaker: 5xx and transport errors count; 4xx does not. `router_result = external:<provider>:<internal>` is persisted before the send (admission buckets and statistics rely on the prefix); the `external_route` event carries the decision `reason`. Transport failures record `external provider unreachable: …`.
+- Capacity checks (`max_tokens`, concurrency) are not applied to `primary` and forced requests: the provider enforces its own limits. `backup` requests take the internal checks before the overflow decision.
 
 ### 4.8 Auto routing (`route_algorithm/auto.py` via `Rewrite`)
 
@@ -393,7 +397,7 @@ Requests are linked to servers by string, not by foreign key. Formats, all produ
 
 ### 6.5 `external_routes` / `external_model_mappings`
 
-`external_routes` rows are a provider's API keys (issue #373): a provider is the rows sharing one `base_url` / `model_mapping_policy`, its breaker columns are updated for the whole group so every key sees one circuit, and each key carries its own `workload` (in-flight requests, the least-loaded signal) and `blocked_until`. `external_model_mappings` is the per-model policy — provider (`policy_id`), the provider's model name, and the `mode` (`primary` / `backup` / `never`).
+`external_routes` rows are a provider's API keys (issue #373): a provider is the rows sharing one `base_url` / `model_mapping_policy`, its breaker columns are updated for the whole group so every key sees one circuit, and each key carries its own `workload` (in-flight requests, the least-loaded signal), `blocked_until` (benched after an RPH 429) and a record-only `employee_no`. `external_model_mappings` is the per-model policy — provider (`policy_id`), the provider's model name, and the `mode` (`primary` / `backup` / `never`).
 
 ---
 
@@ -422,7 +426,7 @@ Requests are linked to servers by string, not by foreign key. Formats, all produ
 | lifecycle | `request_received` · `route_start` · `server_chosen` · `no_server_available` · `no_candidates` · `multi_server_route` · `timeout_budget_exceeded` · `context_overflow_output_reduction` · `server_attempt` · `fake_success` · `failure_response` · `request_context` · `upstream_error` · `chooser_response_hook_error` · `harness_retry_new_server` |
 | prefix cache | `prefix_cache_match` · `prefix_server_chosen` |
 | PD | `pd_holders_list` · `pd_prefill_start` · `pd_prefill_success` · `pd_prefill_error` · `pd_prefill_cancelled` · `pd_decoder_pick` · `pd_decoder_chosen` · `pd_decode_response` · `pd_decode_error` · `pd_decode_success` · `pd_recompute` · `pd_recompute_limit_exceeded` · `pd_no_decoder` |
-| external | `external_route` · `external_upstream_error` · `external_read_timeout` · `external_upstream_exception` |
+| external | `external_route` (with the decision `reason`) · `external_rate_limited` · `external_key_switch` · `external_upstream_error` · `external_read_timeout` · `external_upstream_exception` · `prefix_holder_error` |
 | other | `tokenizer_count` · `user_request` (verbose mode only, `LLM_ROUTER_VERBOSE_REQUEST_LOG=1`) |
 
 `request_context` and `user_request` are redacted: `Authorization` / `csb-token` headers are dropped and the body's `messages` are removed while tools and options are kept.
@@ -444,6 +448,8 @@ Requests are linked to servers by string, not by foreign key. Formats, all produ
 | `load_balancer.circuit_breaker.*` | breaker thresholds and cooldowns |
 | `prefix_cache.*` | prefix-cache chooser thresholds and Redis |
 | `pd.recompute_max`, `pd.prefill_connect_timeout_seconds` | PD recompute budget and prefill connect timeout |
+| `external.overflow_ratio`, `external.continuation_prefix_hit`, `external.forced_rules` | external policy: `backup` overflow threshold, continuation threshold, forced rules |
+| `external.rpm_*`, `external.rph_key_cooldown_seconds`, `external.prefix_cache_ttl_seconds` | provider 429 handling and the key-affinity entry lifetime |
 | `vip.*`, `server.vip_port` | VIP pool behaviour |
 | `router.forced_routing_sessions`, `router.auto_concurrent_limit` | auto-routing policy |
 | `admission.*`, `opencode.*` | admission policy |
@@ -462,7 +468,7 @@ Tests run on SQLite (`USE_SQLITE_FOR_TESTS=1`) and are fast (full suite ≈ 20 s
 | Path contracts | `test_pd_retry_policy.py`, `test_pd_disconnect.py`, `test_pd_repository.py`, `test_fake_success.py`, `test_context_overflow.py`, `test_pd_context_overflow.py` | driven through `tests/pd_helpers.py` (`make_pd_attempt`, `RecordingLedger`, `plan_for`): per-leg retry policy, recompute accounting, decoder release, prefix context, 4xx body logging |
 | Facade seams | `test_proxy.py`, `test_proxy_unhandled_exception.py`, `test_timeout_504_policy.py`, `test_ttft_dispatch_latency.py`, `test_llm_choosing_timeout.py` | end-to-end through `ProxyService.forward` with `_perform_request` / `_route_with_retry` fakes: one terminal row per request, 504 policy, TTFT anchoring, probe budget |
 | Routing | `test_server_chooser.py`, `test_prefix_split.py`, `test_session_sticky.py`, `test_forced_session_routing.py`, `test_auto_availability_fallback.py` | chooser and auto-routing decisions |
-| External | `test_external_routing.py` | per-model policy resolution (`primary`/`backup`/`never`), key pool (least-loaded pick, blocked and inactive keys, workload reserve/release, stale-cleanup release, `#k<id>` targets), schema constraints, hook-1/hook-2, provider breaker, no retry, `router_result`, VIP gating |
+| External | `test_external_routing.py`, `test_external_policy.py` | policy resolution (`primary`/`backup`/`never`), the pure decision table, designed workload / overflow arithmetic, forced rules, key pool (least-loaded, blocked and inactive keys, workload accounting, stale-cleanup release, `#k<id>` targets), key affinity through the prefix cache (`k<id>` holders, no anonymous write), provider 429 handling (RPM wait/retry, RPH bench/switch, other 429s, disconnect during the wait, streaming), schema constraints, hook-1/hook-2, provider breaker, VIP gating |
 | Data | `test_server_target.py`, `test_workload*.py`, `test_circuit_breaker*.py`, `test_requests_repository.py` | target string protocol, workload/active_tokens accounting, breaker transitions |
 | Observability | `test_request_logger.py`, `test_request_context_logging.py` | file layout, buffering, redaction |
 
