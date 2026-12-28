@@ -288,7 +288,10 @@ def request_stats(request):
         return parsed
     start, end = parsed
     zone = _zone_param(request)
-    return JsonResponse({"code": 200, "total_count": RequestRepository.count_distinct_ips(start, end, zone=zone)})
+    provider = _provider_param(request)
+    return JsonResponse(
+        {"code": 200, "total_count": RequestRepository.count_distinct_ips(start, end, zone=zone, provider=provider)}
+    )
 
 
 @require_http_methods(["GET"])
@@ -298,7 +301,10 @@ def total_request_count(request):
         return parsed
     start, end = parsed
     zone = _zone_param(request)
-    return JsonResponse({"code": 200, "total_count": RequestRepository.count_success_requests(start, end, zone=zone)})
+    provider = _provider_param(request)
+    return JsonResponse(
+        {"code": 200, "total_count": RequestRepository.count_success_requests(start, end, zone=zone, provider=provider)}
+    )
 
 
 @require_http_methods(["GET"])
@@ -328,7 +334,8 @@ def input_token(request):
     # Return bucketed data based on granularity
     labels = bucket_labels(start, end, granularity)
     rows = RequestRepository.sum_input_tokens_by_bucket(
-        start, end, bucket_expression("send_time", granularity), model_id, zone=_zone_param(request)
+        start, end, bucket_expression("send_time", granularity), model_id, zone=_zone_param(request),
+        provider=_provider_param(request),
     )
     stats = []
     for label in labels:
@@ -380,7 +387,8 @@ def output_token(request):
     # Return bucketed data based on granularity
     labels = bucket_labels(start, end, granularity)
     values = RequestRepository.sum_output_tokens_by_bucket(
-        start, end, bucket_expression("send_time", granularity), model_id, zone=_zone_param(request)
+        start, end, bucket_expression("send_time", granularity), model_id, zone=_zone_param(request),
+        provider=_provider_param(request),
     )
     response = {"code": 200, "stats": fill_series(labels, values, "total_output_tokens", 0)}
     
@@ -432,12 +440,13 @@ def token_summary(request):
 
     # Determine granularity based on time range
     granularity = choose_granularity(start, end)
+    provider = _provider_param(request)
 
     # If granularity is "hour" (date range <= 2 days), return single aggregate
     if granularity == "hour":
         # Get token statistics
-        input_stats = RequestRepository.sum_input_tokens(start, end, model_id, zone=_zone_param(request))
-        output_tokens = RequestRepository.sum_output_tokens(start, end, model_id, zone=_zone_param(request))
+        input_stats = RequestRepository.sum_input_tokens(start, end, model_id, zone=_zone_param(request), provider=provider)
+        output_tokens = RequestRepository.sum_output_tokens(start, end, model_id, zone=_zone_param(request), provider=provider)
 
         # Calculate hit rate
         total_input = input_stats["total_input"]
@@ -463,12 +472,12 @@ def token_summary(request):
 
     # Get input token stats by bucket
     input_rows = RequestRepository.sum_input_tokens_by_bucket(
-        start, end, bucket_expression("send_time", granularity), model_id, zone=_zone_param(request)
+        start, end, bucket_expression("send_time", granularity), model_id, zone=_zone_param(request), provider=provider
     )
 
     # Get output token stats by bucket
     output_rows = RequestRepository.sum_output_tokens_by_bucket(
-        start, end, bucket_expression("send_time", granularity), model_id, zone=_zone_param(request)
+        start, end, bucket_expression("send_time", granularity), model_id, zone=_zone_param(request), provider=provider
     )
 
     # Merge data and calculate hit rates
@@ -512,7 +521,7 @@ def model_request_stats(request):
             "code": 200,
             "model_id": model.id,
             "total_count": RequestRepository.count_success_requests_by_model(
-                start, end, model.id, zone=_zone_param(request)
+                start, end, model.id, zone=_zone_param(request), provider=_provider_param(request)
             ),
         }
     )
@@ -535,7 +544,7 @@ def all_model_request_stats(request):
     else:
         models = ModelRepository.list_all()
     counts = RequestRepository.count_success_requests_grouped_by_model(
-        start, end, [model.id for model in models], zone=_zone_param(request)
+        start, end, [model.id for model in models], zone=_zone_param(request), provider=_provider_param(request)
     )
     return JsonResponse(
         {
@@ -657,7 +666,8 @@ def model_ip_count_by_period(request):
     granularity = choose_granularity(start, end)
     labels = bucket_labels(start, end, granularity)
     rows = RequestRepository.count_distinct_ips_by_bucket(
-        start, end, model_id, bucket_expression("send_time", granularity), zone=_zone_param(request)
+        start, end, model_id, bucket_expression("send_time", granularity), zone=_zone_param(request),
+        provider=_provider_param(request),
     )
     values = {format_bucket(bucket, granularity): count for bucket, count in rows.items()}
     response = {"code": 200, "stats": fill_series(labels, values, "count", 0)}
@@ -690,7 +700,7 @@ def user_agent_stats(request):
     employee = employee.strip() if employee and employee.strip() else None
 
     counts = RequestRepository.count_success_by_user_agent(
-        start, end, employee, zone=_zone_param(request)
+        start, end, employee, zone=_zone_param(request), provider=_provider_param(request)
     )
 
     return JsonResponse(
@@ -721,7 +731,9 @@ def user_agent_usage_stats(request):
         return parsed
     start, end = parsed
 
-    stats = RequestRepository.summarize_success_by_user_agent(start, end, zone=_zone_param(request))
+    stats = RequestRepository.summarize_success_by_user_agent(
+        start, end, zone=_zone_param(request), provider=_provider_param(request)
+    )
 
     return JsonResponse(
         {
@@ -754,7 +766,7 @@ def user_token_stats(request):
     user_agent = user_agent.strip() if user_agent and user_agent.strip() else None
 
     stats = RequestRepository.summarize_success_tokens_by_user(
-        start, end, user_agent, zone=_zone_param(request)
+        start, end, user_agent, zone=_zone_param(request), provider=_provider_param(request)
     )
 
     return JsonResponse(
@@ -785,7 +797,9 @@ def non_ok_requests(request):
         return parsed
     start, end = parsed
 
-    rows = RequestRepository.list_non_ok_requests(start, end, zone=_zone_param(request))
+    rows = RequestRepository.list_non_ok_requests(
+        start, end, zone=_zone_param(request), provider=_provider_param(request)
+    )
     data = []
     for row in rows:
         item = dict(row)
@@ -924,6 +938,14 @@ def _time_range_or_error(request):
 def _zone_param(request) -> str | None:
     zone = request.GET.get("zone")
     return zone.strip() if zone and zone.strip() else None
+
+
+def _provider_param(request) -> str | None:
+    """Optional ``provider`` filter (issue #371): ``internal`` (served by the
+    ``servers`` table) or an ``external_routes.name`` label such as ``Turing``;
+    the matching lives in ``repositories.requests.filter_by_provider``."""
+    provider = request.GET.get("provider")
+    return provider.strip() if provider and provider.strip() else None
 
 
 def _model_or_error(model_name: str | None):
@@ -2038,7 +2060,8 @@ def access_stats_by_department(request):
 
     # 查询数据
     results = RequestRepository.summarize_success_by_employee_and_ip(
-        start, end, dept1, dept2, dept3, dept4, employee_no, user_name, ip, zone=_zone_param(request)
+        start, end, dept1, dept2, dept3, dept4, employee_no, user_name, ip, zone=_zone_param(request),
+        provider=_provider_param(request),
     )
 
     return JsonResponse({
@@ -2112,7 +2135,8 @@ def export_access_stats_csv(request):
 
     # 查询数据
     results = RequestRepository.summarize_success_by_employee_and_ip(
-        start, end, dept1, dept2, dept3, dept4, employee_no, user_name, ip, zone=_zone_param(request)
+        start, end, dept1, dept2, dept3, dept4, employee_no, user_name, ip, zone=_zone_param(request),
+        provider=_provider_param(request),
     )
 
     # 创建CSV响应

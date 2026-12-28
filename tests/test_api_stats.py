@@ -581,6 +581,109 @@ def test_zone_filter_case_insensitive_exact_match_across_all_stats_endpoints():
     assert "E1" in export_green and "E3" in export_green and "E2" not in export_green
 
 
+def test_provider_filter_splits_self_hosted_and_turing_rows_across_stats_endpoints():
+    client = Client()
+    model = Model.objects.create(model_name="model-a", concurrent_limit=3)
+    ip1 = Ips.objects.create(ip="10.0.0.1")
+    ip2 = Ips.objects.create(ip="10.0.0.2")
+    ip3 = Ips.objects.create(ip="10.0.0.3")
+    UserIP.objects.create(ip_id=ip1.id, apikey="", employee_no="E1", user_name="张三")
+    UserIP.objects.create(ip_id=ip2.id, apikey="", employee_no="E2", user_name="李四")
+    UserIP.objects.create(ip_id=ip3.id, apikey="", employee_no="E3", user_name="王五")
+
+    # 固态自有: served by ``servers`` rows - no external prefix on router_result.
+    _request(
+        model, "2026-01-01 00:10:00", ip_id=ip1.id, user_ip_id=0, router_result=None,
+        input_token_cnt=10, output_token_cnt=5, final_prefix_cache=2,
+        user_agent="opencode/1.2.3", status="200 OK", zone="GREEN",
+    )
+    _request(
+        model, "2026-01-01 00:15:00", ip_id=ip1.id, user_ip_id=0, router_result="auto:complexity:5",
+        input_token_cnt=20, output_token_cnt=10, final_prefix_cache=4,
+        user_agent="opencode/1.2.3", status="200 OK", zone="YELLOW",
+    )
+    # 图灵资源: the ``Turing`` provider's rows (``external_routes.name``).
+    _request(
+        model, "2026-01-01 00:20:00", ip_id=ip2.id, user_ip_id=0, router_result="external:Turing:model-a",
+        input_token_cnt=30, output_token_cnt=15, final_prefix_cache=6,
+        user_agent="opencode/1.2.3", status="200 OK", zone="GREEN",
+    )
+    _request(
+        model, "2026-01-01 00:30:00", ip_id=ip2.id, user_ip_id=0, task_status="failed",
+        router_result="external:Turing:model-a", status="500 Internal Server Error", zone="GREEN",
+    )
+    # Another provider is neither of the two.
+    _request(
+        model, "2026-01-01 00:25:00", ip_id=ip3.id, user_ip_id=0, router_result="external:other-prov:model-a",
+        input_token_cnt=40, output_token_cnt=20, final_prefix_cache=8,
+        user_agent="opencode/1.2.3", status="200 OK", zone="YELLOW",
+    )
+
+    base = {"start_time": "2026-01-01 00:00:00", "end_time": "2026-01-01 01:00:00"}
+
+    def get(path, **params):
+        response = client.get(path, {**base, **params})
+        assert response.status_code == 200, (path, response.content)
+        return response
+
+    # ``internal`` = the ``servers``-served rows; a label is matched case- and
+    # whitespace-insensitively; providers are never lumped into ``internal``.
+    assert get("/api/request_stats", provider="internal").json()["total_count"] == 1
+    assert get("/api/request_stats", provider="turing").json()["total_count"] == 1
+    assert get("/api/request_stats", provider=" Turing ").json()["total_count"] == 1
+    assert get("/api/request_stats", provider="other-prov").json()["total_count"] == 1
+    assert get("/api/request_stats", provider="unknown").json()["total_count"] == 0
+    assert get("/api/request_stats", provider="").json()["total_count"] == 3
+    assert get("/api/total_request_count", provider="internal").json()["total_count"] == 2
+    assert get("/api/total_request_count", provider="Turing").json()["total_count"] == 1
+
+    assert get("/api/input_token", provider="internal").json()["stats"][0]["total_input_tokens"] == 30
+    assert get("/api/input_token", provider="Turing").json()["stats"][0]["total_input_tokens"] == 30
+    assert get("/api/input_token").json()["stats"][0]["total_input_tokens"] == 100
+    assert get("/api/output_token", provider="internal").json()["stats"][0]["total_output_tokens"] == 15
+    assert get("/api/output_token", provider="Turing").json()["stats"][0]["total_output_tokens"] == 15
+
+    summary = get("/api/token_summary", provider="internal").json()
+    assert summary["input_token"] == 30 and summary["output_token"] == 15
+    assert get("/api/token_summary", provider="Turing").json()["input_token"] == 30
+
+    assert get("/api/model_request_stats", model_name="model-a", provider="Turing").json()["total_count"] == 1
+    assert get("/api/all_model_request_stats", provider="internal").json()["data"][0]["total_count"] == 2
+
+    assert get("/api/model_ip_count_by_period", provider="Turing").json()["stats"][0]["count"] == 1
+    assert get("/api/model_ip_count_by_period", provider="internal").json()["stats"][0]["count"] == 1
+
+    assert get("/api/user_agent_stats", provider="Turing").json()["stats"] == {"opencode/1.2.3": 1}
+    usage = get("/api/user_agent_usage_stats", provider="internal").json()["stats"]["opencode/1.2.3"]
+    assert usage == {
+        "input_token_cnt": 30,
+        "output_token_cnt": 15,
+        "final_prefix_cache": 6,
+        "user_count": 1,
+        "request_count": 2,
+    }
+    assert get("/api/user_token_stats", provider="Turing").json()["stats"] == {
+        "E2": {"input_token_cnt": 30, "output_token_cnt": 15, "final_prefix_cache": 6},
+    }
+    assert get("/api/user_token_stats", provider="internal").json()["stats"] == {
+        "E1": {"input_token_cnt": 30, "output_token_cnt": 15, "final_prefix_cache": 6},
+    }
+
+    non_ok = get("/api/non_ok_requests", provider="Turing").json()
+    assert non_ok["total"] == 1 and non_ok["data"][0]["status"] == "500 Internal Server Error"
+    assert get("/api/non_ok_requests", provider="internal").json()["total"] == 0
+
+    # Composes with zone (AND): the Turing row is GREEN, other-prov is YELLOW.
+    assert get("/api/total_request_count", provider="Turing", zone="green").json()["total_count"] == 1
+    assert get("/api/total_request_count", provider="Turing", zone="yellow").json()["total_count"] == 0
+    assert get("/api/total_request_count", provider="other-prov", zone="yellow").json()["total_count"] == 1
+
+    assert get("/api/access_stats_by_department", provider="Turing").json()["total"] == 1
+    assert get("/api/access_stats_by_department", provider="internal").json()["total"] == 1
+    export_turing = get("/api/access_stats_by_department/export", provider="Turing").content.decode("utf-8-sig")
+    assert "E2" in export_turing and "E1" not in export_turing
+
+
 def test_validation_errors():
     client = Client()
 

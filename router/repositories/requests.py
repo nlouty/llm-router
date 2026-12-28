@@ -30,6 +30,24 @@ def internal_only_q() -> models.Q:
     )
 
 
+def filter_by_provider(qs: models.QuerySet, provider: str | None) -> models.QuerySet:
+    """Optional ``provider`` statistics filter (issue #371).
+
+    ``internal`` keeps the rows served by the ``servers`` table (self-hosted,
+    固态自有 - the ``internal_only_q`` set); any other value is an
+    ``external_routes.name`` label (e.g. ``Turing``, 图灵资源), matched
+    case-insensitively as the ``external:<provider>:`` prefix of
+    ``router_result``. A row counts for the resource that actually served it
+    (backup overflow and forced rules included), whatever its ``zone``.
+    ``None`` or blank leaves ``qs`` untouched.
+    """
+    if not provider:
+        return qs
+    if provider.lower() == "internal":
+        return qs.filter(internal_only_q())
+    return qs.filter(router_result__istartswith=f"external:{provider}:")
+
+
 def employee_scope_q(employee_no: str) -> models.Q | None:
     """Request filter for one employee's footprint, or ``None`` when unknown.
 
@@ -495,7 +513,9 @@ class RequestRepository:
         ).filter(is_processing_q()).count()
 
     @staticmethod
-    def count_distinct_ips(start: datetime, end: datetime, zone: str | None = None) -> int:
+    def count_distinct_ips(
+        start: datetime, end: datetime, zone: str | None = None, provider: str | None = None
+    ) -> int:
         qs = RequestRepository.external_requests().filter(
             send_time__gte=start,
             send_time__lte=end,
@@ -504,10 +524,13 @@ class RequestRepository:
         )
         if zone:
             qs = qs.filter(zone__iexact=zone)
+        qs = filter_by_provider(qs, provider)
         return qs.values("ip_id").distinct().count()
 
     @staticmethod
-    def count_success_requests(start: datetime, end: datetime, zone: str | None = None) -> int:
+    def count_success_requests(
+        start: datetime, end: datetime, zone: str | None = None, provider: str | None = None
+    ) -> int:
         qs = RequestRepository.external_requests().filter(
             send_time__gte=start,
             send_time__lte=end,
@@ -515,11 +538,16 @@ class RequestRepository:
         )
         if zone:
             qs = qs.filter(zone__iexact=zone)
+        qs = filter_by_provider(qs, provider)
         return qs.count()
 
     @staticmethod
     def count_success_requests_by_model(
-        start: datetime, end: datetime, model_id: int, zone: str | None = None
+        start: datetime,
+        end: datetime,
+        model_id: int,
+        zone: str | None = None,
+        provider: str | None = None,
     ) -> int:
         qs = RequestRepository.external_requests().filter(
             send_time__gte=start,
@@ -529,11 +557,16 @@ class RequestRepository:
         )
         if zone:
             qs = qs.filter(zone__iexact=zone)
+        qs = filter_by_provider(qs, provider)
         return qs.count()
 
     @staticmethod
     def count_success_requests_grouped_by_model(
-        start: datetime, end: datetime, model_ids: list[int], zone: str | None = None
+        start: datetime,
+        end: datetime,
+        model_ids: list[int],
+        zone: str | None = None,
+        provider: str | None = None,
     ) -> dict[int, int]:
         if not model_ids:
             return {}
@@ -545,6 +578,7 @@ class RequestRepository:
         )
         if zone:
             qs = qs.filter(zone__iexact=zone)
+        qs = filter_by_provider(qs, provider)
         return {
             row["model_id"]: row["count"]
             for row in qs.values("model_id").annotate(count=models.Count("id"))
@@ -556,6 +590,7 @@ class RequestRepository:
         end: datetime,
         employee_no: str | None = None,
         zone: str | None = None,
+        provider: str | None = None,
     ) -> dict[str, int]:
         """Successful requests grouped by raw ``user_agent`` (agent type).
 
@@ -578,6 +613,7 @@ class RequestRepository:
             qs = qs.filter(scope)
         if zone:
             qs = qs.filter(zone__iexact=zone)
+        qs = filter_by_provider(qs, provider)
 
         counts: dict[str, int] = {}
         for row in (
@@ -591,7 +627,7 @@ class RequestRepository:
 
     @staticmethod
     def summarize_success_by_user_agent(
-        start: datetime, end: datetime, zone: str | None = None
+        start: datetime, end: datetime, zone: str | None = None, provider: str | None = None
     ) -> dict[str, dict]:
         """Per-user_agent usage summary for successful external requests.
 
@@ -609,6 +645,7 @@ class RequestRepository:
         )
         if zone:
             qs = qs.filter(zone__iexact=zone)
+        qs = filter_by_provider(qs, provider)
         groups = list(
             qs.values("user_agent", "user_ip_id", "ip_id").annotate(
                 request_count=models.Count("id"),
@@ -650,6 +687,7 @@ class RequestRepository:
         end: datetime,
         user_agent: str | None = None,
         zone: str | None = None,
+        provider: str | None = None,
     ) -> dict[str, dict]:
         """Per-user token sums for successful external requests.
 
@@ -668,6 +706,7 @@ class RequestRepository:
             qs = qs.filter(user_agent__icontains=user_agent)
         if zone:
             qs = qs.filter(zone__iexact=zone)
+        qs = filter_by_provider(qs, provider)
 
         groups = list(
             qs.values("user_ip_id", "ip_id").annotate(
@@ -696,7 +735,7 @@ class RequestRepository:
 
     @staticmethod
     def list_non_ok_requests(
-        start: datetime, end: datetime, zone: str | None = None
+        start: datetime, end: datetime, zone: str | None = None, provider: str | None = None
     ) -> list[dict]:
         """External requests in ``[start, end]`` whose status is not "200 OK".
 
@@ -713,6 +752,7 @@ class RequestRepository:
         )
         if zone:
             qs = qs.filter(zone__iexact=zone)
+        qs = filter_by_provider(qs, provider)
         rows = list(
             qs.exclude(status="200 OK")
             .values()
@@ -821,6 +861,7 @@ class RequestRepository:
         model_id: int | None,
         bucket_expr,
         zone: str | None = None,
+        provider: str | None = None,
     ) -> dict:
         qs = RequestRepository.external_requests().filter(
             send_time__gte=start,
@@ -832,7 +873,8 @@ class RequestRepository:
             qs = qs.filter(model_id=model_id)
         if zone:
             qs = qs.filter(zone__iexact=zone)
-        
+        qs = filter_by_provider(qs, provider)
+
         return {
             row["bucket"]: row["count"]
             for row in qs.annotate(bucket=bucket_expr)
@@ -867,7 +909,11 @@ class RequestRepository:
 
     @staticmethod
     def sum_input_tokens(
-        start: datetime, end: datetime, model_id: int | None = None, zone: str | None = None
+        start: datetime,
+        end: datetime,
+        model_id: int | None = None,
+        zone: str | None = None,
+        provider: str | None = None,
     ) -> dict:
         """Calculate the sum of input_token_cnt and final_prefix_cache for the given time range.
 
@@ -891,6 +937,7 @@ class RequestRepository:
             qs = qs.filter(model_id=model_id)
         if zone:
             qs = qs.filter(zone__iexact=zone)
+        qs = filter_by_provider(qs, provider)
         result = qs.aggregate(
             total_input=models.Sum("input_token_cnt"),
             cache_hit=models.Sum("final_prefix_cache")
@@ -906,7 +953,11 @@ class RequestRepository:
 
     @staticmethod
     def sum_output_tokens(
-        start: datetime, end: datetime, model_id: int | None = None, zone: str | None = None
+        start: datetime,
+        end: datetime,
+        model_id: int | None = None,
+        zone: str | None = None,
+        provider: str | None = None,
     ) -> int:
         """Calculate the sum of output_token_cnt for the given time range.
 
@@ -924,6 +975,7 @@ class RequestRepository:
             qs = qs.filter(model_id=model_id)
         if zone:
             qs = qs.filter(zone__iexact=zone)
+        qs = filter_by_provider(qs, provider)
         result = qs.aggregate(
             total_output=models.Sum("output_token_cnt")
         )
@@ -936,6 +988,7 @@ class RequestRepository:
         bucket_expr,
         model_id: int | None = None,
         zone: str | None = None,
+        provider: str | None = None,
     ) -> dict:
         """Aggregate input_token_cnt and final_prefix_cache by time bucket.
 
@@ -965,6 +1018,7 @@ class RequestRepository:
         
         if zone:
             qs = qs.filter(zone__iexact=zone)
+        qs = filter_by_provider(qs, provider)
 
         rows = qs.annotate(bucket=bucket_expr).values("bucket").annotate(
             total_input=models.Sum("input_token_cnt"),
@@ -992,6 +1046,7 @@ class RequestRepository:
         bucket_expr,
         model_id: int | None = None,
         zone: str | None = None,
+        provider: str | None = None,
     ) -> dict:
         """Calculate the sum of output_token_cnt grouped by time bucket.
 
@@ -1021,6 +1076,7 @@ class RequestRepository:
 
         if zone:
             qs = qs.filter(zone__iexact=zone)
+        qs = filter_by_provider(qs, provider)
 
         return {
             format_bucket(row["bucket"], granularity): row["total_output"]
@@ -1042,6 +1098,7 @@ class RequestRepository:
         user_name: list[str] | None = None,
         ip: list[str] | None = None,
         zone: str | None = None,
+        provider: str | None = None,
     ) -> list[dict]:
         """
         聚合成功请求的token用量，按 <employee_no, ip> 作为分组键（issue #295）。
@@ -1098,6 +1155,7 @@ class RequestRepository:
 
         if zone:
             qs = qs.filter(zone__iexact=zone)
+        qs = filter_by_provider(qs, provider)
 
         groups = list(qs)
         if not groups:
