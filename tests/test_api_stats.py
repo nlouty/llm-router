@@ -4,7 +4,7 @@ from zoneinfo import ZoneInfo
 from django.test import Client
 from django.utils import timezone
 
-from router.models import Ips, Model, RequestRecord, UserIP
+from router.models import Ips, Model, RequestRecord, Server, UserIP
 
 
 def _dt(value):
@@ -232,21 +232,64 @@ def test_latency_stats_returns_percentile_map_without_bucketing_or_trim():
     }
 
 
-def test_latency_stats_keeps_over_890s_and_excludes_external_rows():
+def test_latency_stats_keep_over_890s_and_split_by_provider():
+    # Provider-served rows are latency data too (issue #373): a primary model
+    # has no other rows. ``provider=internal`` is the servers-only view the
+    # latency charts had under issue #308.
     client = Client()
     model = Model.objects.create(model_name="model-a", concurrent_limit=3)
     _request(model, "2026-01-01 00:10:00", latency=100)
     _request(model, "2026-01-01 00:20:00", latency=900001)
     _request(model, "2026-01-01 00:30:00", latency=5000, router_result="external:prov-a:model-a")
+    params = {"start_time": "2026-01-01 00:00:00", "end_time": "2026-01-01 01:00:00", "model_names": "model-a"}
 
-    response = client.get(
-        "/api/model_latency_stats",
-        {"start_time": "2026-01-01 00:00:00", "end_time": "2026-01-01 01:00:00", "model_names": "model-a"},
-    )
+    everything = client.get("/api/model_latency_stats", params).json()["latency_data"]["model-a"]
+    assert everything["100%"] == 900001.0
+    assert everything["50%"] == 5000.0
+    assert everything["0%"] == 100.0
 
-    stats = response.json()["latency_data"]["model-a"]
-    assert stats["100%"] == 900001.0
-    assert stats["0%"] == 100.0
+    internal = client.get("/api/model_latency_stats", {**params, "provider": "internal"}).json()["latency_data"]["model-a"]
+    assert internal["100%"] == 900001.0
+    assert internal["0%"] == 100.0
+
+    provider = client.get("/api/model_latency_stats", {**params, "provider": "prov-a"}).json()["latency_data"]["model-a"]
+    assert provider["100%"] == 5000.0 and provider["0%"] == 5000.0
+
+
+def test_primary_external_model_without_servers_stays_visible_to_stats():
+    # Issue #373 field report: a model switched to ``primary`` whose servers
+    # were removed vanished from the dashboard (its model list came from the
+    # servers table) and had empty latency / period stats (external rows were
+    # excluded unconditionally).
+    from router.models import ExternalModelMapping, ExternalRoute
+
+    client = Client()
+    model = Model.objects.create(model_name="glm-x", concurrent_limit=3)
+    ExternalRoute.objects.create(name="vendor-a", base_url="http://ext.example/v1", api_key="sk-1", model_mapping_policy=1)
+    ExternalModelMapping.objects.create(policy_id=1, internal_model_name="glm-x", external_model_name="GLM-X",
+                                        mode=ExternalModelMapping.MODE_PRIMARY)
+    for minutes, latency in ((10, 1200), (20, 1800)):
+        _request(model, f"2026-01-01 00:{minutes:02d}:00", latency=latency, router_result="external:vendor-a:glm-x")
+    assert not Server.objects.filter(model_id=model.id).exists()
+
+    assert "glm-x" in client.get("/api/model_online_list").json()["data"]
+
+    period = {"start_time": "2026-01-01 00:00:00", "end_time": "2026-01-01 01:00:00"}
+    time_stats = client.get("/api/model_request_time_stats", {**period, "model_name": "glm-x"}).json()["stats"]
+    assert [point["avg_duration_ms"] for point in time_stats if point["avg_duration_ms"] is not None] == [1500.0]
+    counts = client.get("/api/model_request_count_by_period", {**period, "model_name": "glm-x"}).json()["stats"]
+    assert [point["count"] for point in counts if point["count"]] == [2]
+    latency = client.get("/api/model_latency_stats", {**period, "model_names": "glm-x"}).json()["latency_data"]["glm-x"]
+    assert latency["100%"] == 1800.0 and latency["0%"] == 1200.0
+    # Two samples: the boxplot's top-1 % trim keeps the lower one.
+    boxplot = client.get("/api/model_latency_boxplot", {**period, "model_names": "glm-x"}).json()["model_data"]["glm-x"]
+    assert boxplot["time_labels"] == ["00:00"] and boxplot["boxplot_data"] == [[1200.0] * 5]
+
+    # The servers-only view stays available through the provider filter.
+    internal = client.get("/api/model_request_time_stats", {**period, "model_name": "glm-x", "provider": "internal"})
+    assert all(point["avg_duration_ms"] is None for point in internal.json()["stats"])
+    provider = client.get("/api/model_request_count_by_period", {**period, "model_name": "glm-x", "provider": "vendor-a"})
+    assert [point["count"] for point in provider.json()["stats"] if point["count"]] == [2]
 
 
 def test_user_agent_stats_groups_success_by_raw_user_agent():
@@ -735,48 +778,55 @@ def test_granularity_thresholds():
     assert monthly.json()["stats"][1]["time"] == "2026-02"
 
 
-def test_latency_and_period_count_stats_exclude_external_provider_rows():
+def test_latency_and_period_count_stats_split_internal_and_provider_rows():
+    # Issue #308 kept provider-diverted rows (same model_id, provider
+    # latency) out of the latency charts and the period count; since issue
+    # #373 a primary model has nothing but such rows, so the split is now the
+    # ``provider`` filter: the default counts every row a model served,
+    # ``provider=internal`` is the servers-only view.
     client = Client()
     model = Model.objects.create(model_name="model-a", concurrent_limit=3)
     for latency in [100, 200, 300, 400]:
         _request(model, "2026-01-01 00:10:00", latency=latency)
-    # Issue #308: a provider-diverted row shares model_id and carries a wild
-    # latency; it must stay out of the latency charts and the period count.
-    # (Below the boxplot's 890s drop threshold, so the exclusion itself is
-    # what keeps it out, not the over-limit filter.)
+    # Far below the boxplot's 890s drop line, so the provider filter — not
+    # the over-limit rule — is what keeps it in or out.
     _request(
         model,
         "2026-01-01 00:20:00",
         latency=5000,
         router_result="external:prov-a:model-a",
     )
+    period = {"start_time": "2026-01-01 00:00:00", "end_time": "2026-01-01 01:00:00"}
 
-    time_response = client.get(
-        "/api/request_time_stats",
-        {"start_time": "2026-01-01 00:00:00", "end_time": "2026-01-01 01:00:00"},
-    )
-    model_time_response = client.get(
-        "/api/model_request_time_stats",
-        {"start_time": "2026-01-01 00:00:00", "end_time": "2026-01-01 01:00:00", "model_name": "model-a"},
-    )
-    boxplot_response = client.get(
-        "/api/model_latency_boxplot",
-        {"start_time": "2026-01-01 00:00:00", "end_time": "2026-01-01 01:00:00", "model_names": "model-a"},
-    )
-    count_response = client.get(
-        "/api/model_request_count_by_period",
-        {"start_time": "2026-01-01 00:00:00", "end_time": "2026-01-01 01:00:00", "model_name": "model-a"},
-    )
+    def get(path, **extra):
+        return client.get(path, {**period, **extra}).json()
 
-    assert time_response.json()["stats"][0]["avg_duration_ms"] == 250.0
-    assert model_time_response.json()["stats"][0]["avg_duration_ms"] == 250.0
-    assert boxplot_response.json()["model_data"]["model-a"] == {
+    # Default: the model's served latency, provider row included.
+    assert get("/api/request_time_stats")["stats"][0]["avg_duration_ms"] == 1200.0
+    assert get("/api/model_request_time_stats", model_name="model-a")["stats"][0]["avg_duration_ms"] == 1200.0
+    assert get("/api/model_request_count_by_period", model_name="model-a")["stats"][0]["count"] == 5
+    # The boxplot trims the top 1 % (one sample here: the 5000 row), so the
+    # quartiles are interpolated over the four remaining samples.
+    boxplot = get("/api/model_latency_boxplot", model_names="model-a")["model_data"]["model-a"]
+    assert boxplot["boxplot_data"] == [[100.0, 175.0, 250.0, 325.0, 400.0]]
+    assert boxplot["over_threshold_count"] == [0] and boxplot["over_threshold_ratio"] == [0.0]
+
+    # provider=internal: the servers-only view of issue #308 (the boxplot's
+    # top-1 % trim then removes the 400 row instead).
+    assert get("/api/request_time_stats", provider="internal")["stats"][0]["avg_duration_ms"] == 250.0
+    assert get("/api/model_request_time_stats", model_name="model-a", provider="internal")["stats"][0]["avg_duration_ms"] == 250.0
+    assert get("/api/model_request_count_by_period", model_name="model-a", provider="internal")["stats"][0]["count"] == 4
+    internal_boxplot = get("/api/model_latency_boxplot", model_names="model-a", provider="internal")["model_data"]["model-a"]
+    assert internal_boxplot == {
         "time_labels": ["00:00"],
         "boxplot_data": [[100.0, 150.0, 200.0, 250.0, 300.0]],
         "over_threshold_count": [0],
         "over_threshold_ratio": [0.0],
     }
-    assert count_response.json()["stats"][0]["count"] == 4
+
+    # A provider label keeps only that provider's rows.
+    assert get("/api/model_request_time_stats", model_name="model-a", provider="prov-a")["stats"][0]["avg_duration_ms"] == 5000.0
+    assert get("/api/model_request_count_by_period", model_name="model-a", provider="prov-a")["stats"][0]["count"] == 1
 
 
 def test_other_stats_keep_external_provider_rows():

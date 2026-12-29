@@ -569,10 +569,12 @@ def models(request):
 
 @require_http_methods(["GET"])
 def model_online_list(request):
+    # The dashboard's model list: everything the router can serve, including
+    # a primary external model that has no servers at all (issue #373).
     return JsonResponse(
         {
             "code": 200,
-            "data": [model.model_name for model in ModelRepository.list_online()],
+            "data": [model.model_name for model in ModelRepository.list_served()],
         }
     )
 
@@ -596,7 +598,9 @@ def request_time_stats(request):
     if isinstance(parsed, JsonResponse):
         return parsed
     start, end = parsed
-    return JsonResponse({"code": 200, "stats": _average_latency_stats(start, end, zone=_zone_param(request))})
+    return JsonResponse(
+        {"code": 200, "stats": _average_latency_stats(start, end, zone=_zone_param(request), provider=_provider_param(request))}
+    )
 
 
 @require_http_methods(["GET"])
@@ -609,7 +613,9 @@ def model_request_time_stats(request):
         return model
     start, end = parsed
     return JsonResponse(
-        {"code": 200, "stats": _average_latency_stats(start, end, model.id, zone=_zone_param(request))}
+        {"code": 200, "stats": _average_latency_stats(
+            start, end, model.id, zone=_zone_param(request), provider=_provider_param(request)
+        )}
     )
 
 
@@ -634,7 +640,8 @@ def model_request_count_by_period(request):
     granularity = choose_granularity(start, end)
     labels = bucket_labels(start, end, granularity)
     rows = RequestRepository.count_success_by_bucket(
-        start, end, model_id, bucket_expression("send_time", granularity), zone=_zone_param(request)
+        start, end, model_id, bucket_expression("send_time", granularity), zone=_zone_param(request),
+        provider=_provider_param(request),
     )
     values = {format_bucket(bucket, granularity): count for bucket, count in rows.items()}
     response = {"code": 200, "stats": fill_series(labels, values, "count", 0)}
@@ -836,7 +843,7 @@ def model_latency_boxplot(request):
     grouped = defaultdict(list)
 
     for row in RequestRepository.latency_rows_for_boxplot(
-        start, end, list(model_by_id.keys()), zone=_zone_param(request)
+        start, end, list(model_by_id.keys()), zone=_zone_param(request), provider=_provider_param(request)
     ):
         model = model_by_id.get(row["model_id"])
         if model is None:
@@ -894,7 +901,7 @@ def model_latency_stats(request):
     grouped = defaultdict(list)
 
     for row in RequestRepository.latency_rows_for_boxplot(
-        start, end, list(model_by_id.keys()), zone=_zone_param(request)
+        start, end, list(model_by_id.keys()), zone=_zone_param(request), provider=_provider_param(request)
     ):
         model = model_by_id.get(row["model_id"])
         if model is None:
@@ -976,11 +983,11 @@ def _short_label(label: str, granularity: str) -> str:
     return label
 
 
-def _average_latency_stats(start, end, model_id: int | None = None, zone: str | None = None):
+def _average_latency_stats(start, end, model_id: int | None = None, zone: str | None = None, provider: str | None = None):
     granularity = choose_granularity(start, end)
     labels = bucket_labels(start, end, granularity)
     rows = RequestRepository.average_latency_by_bucket(
-        start, end, bucket_expression("send_time", granularity), model_id, zone=zone
+        start, end, bucket_expression("send_time", granularity), model_id, zone=zone, provider=provider
     )
     values = {format_bucket(bucket, granularity): round(value, 2) if value is not None else None for bucket, value in rows.items()}
     return fill_series(labels, values, "avg_duration_ms", None)

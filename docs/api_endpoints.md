@@ -115,7 +115,7 @@ The range is inclusive. Bucketed endpoints choose granularity automatically: hou
 
 All statistics endpoints below also accept an optional `zone` parameter (case-insensitive exact match against `requests.zone`, e.g. `zone=green` matches `GREEN`; valid values are `GREEN` / `YELLOW`). The same filter applies to `GET /api/access_stats_by_department/export`.
 
-The statistics endpoints that keep provider rows also accept an optional `provider` parameter (issue #371): `provider=internal` keeps only requests served by the `servers` table (self-hosted, 固态自有); any other value is an `external_routes.name` label — e.g. `provider=Turing` for 图灵资源 — matched case-insensitively (surrounding whitespace ignored) as the `external:<provider>:` prefix of `requests.router_result`. A row counts for the resource that actually served it (backup overflow and forced rules included), whatever its `zone`; an unknown label yields empty results. It combines with `zone`. The internal-only endpoints (`request_time_stats`, `model_request_time_stats`, `model_request_count_by_period`, `model_latency_boxplot`, `model_latency_stats`) do not take it.
+Every statistics endpoint accepts an optional `provider` parameter (issue #371): `provider=internal` keeps only requests served by the `servers` table (self-hosted, 固态自有); any other value is an `external_routes.name` label — e.g. `provider=Turing` for 图灵资源 — matched case-insensitively (surrounding whitespace ignored) as the `external:<provider>:` prefix of `requests.router_result`. A row counts for the resource that actually served it (backup overflow and forced rules included), whatever its `zone`; an unknown label yields empty results. It combines with `zone`. The latency and period-count endpoints (`request_time_stats`, `model_request_time_stats`, `model_request_count_by_period`, `model_latency_boxplot`, `model_latency_stats`) took it since issue #373: a model served only by a provider has nothing but provider rows, so they no longer exclude provider rows unconditionally (the issue #308 rule) — without the parameter they count every row a model served, `provider=internal` is the former servers-only view.
 
 | Endpoint | Method | Required params | Optional params | Description |
 |----------|--------|-----------------|-----------------|-------------|
@@ -126,12 +126,12 @@ The statistics endpoints that keep provider rows also accept an optional `provid
 | `/api/token_summary` | GET | `start_time`, `end_time` | `model_name`; use `total` or omit for all models; `zone`, `provider` | Token summary (aggregate for ranges ≤ 2 days, bucketed otherwise). |
 | `/api/model_request_stats` | GET | `start_time`, `end_time`, `model_name` | `zone`, `provider` | Successful request count for one model. |
 | `/api/all_model_request_stats` | GET | `start_time`, `end_time` | `model_name`; `zone`, `provider` | Successful request counts grouped by model, or one model when provided. |
-| `/api/request_time_stats` | GET | `start_time`, `end_time` | `zone` | Average latency series for all models. |
-| `/api/model_request_time_stats` | GET | `start_time`, `end_time`, `model_name` | `zone` | Average latency series for one model. |
-| `/api/model_request_count_by_period` | GET | `start_time`, `end_time` | `model_name`; omit for all models; `zone` | Bucketed successful request count, optionally filtered by model. |
+| `/api/request_time_stats` | GET | `start_time`, `end_time` | `zone`, `provider` | Average latency series for all models. |
+| `/api/model_request_time_stats` | GET | `start_time`, `end_time`, `model_name` | `zone`, `provider` | Average latency series for one model. |
+| `/api/model_request_count_by_period` | GET | `start_time`, `end_time` | `model_name`; omit for all models; `zone`, `provider` | Bucketed successful request count, optionally filtered by model. |
 | `/api/model_ip_count_by_period` | GET | `start_time`, `end_time` | `model_name`; omit for all models; `zone`, `provider` | Bucketed distinct IP count, optionally filtered by model. |
-| `/api/model_latency_boxplot` | GET | `start_time`, `end_time` | `model_names` comma list; `zone` | Per-model latency boxplot data. Drops latencies above 890 seconds from quartiles and reports their ratio. |
-| `/api/model_latency_stats` | GET | `start_time`, `end_time` | `model_names` comma list; `zone` | Per-model latency percentile map (`100%`/`99%`/`95%`/`90%`/`75%`/`50%`/`25%`/`0%`) aggregated over the whole range. No bucketing, no 890s drop, no top-1% trim. |
+| `/api/model_latency_boxplot` | GET | `start_time`, `end_time` | `model_names` comma list; `zone`, `provider` | Per-model latency boxplot data. Drops latencies above 890 seconds from quartiles and reports their ratio. |
+| `/api/model_latency_stats` | GET | `start_time`, `end_time` | `model_names` comma list; `zone`, `provider` | Per-model latency percentile map (`100%`/`99%`/`95%`/`90%`/`75%`/`50%`/`25%`/`0%`) aggregated over the whole range. No bucketing, no 890s drop, no top-1% trim. |
 | `/api/user_agent_stats` | GET | `start_time`, `end_time` | `employee` (optional, employee number); `zone`, `provider` | Successful request counts grouped by raw `user_agent`, as `{user_agent: count}`, descending. Excludes internal routing rows (`ip_id = 0`). The time range is required: `requests` has no index on `user_agent`, so an unbounded aggregate would sequential-scan the whole table. |
 | `/api/user_agent_usage_stats` | GET | `start_time`, `end_time` | `zone`, `provider` | Per-`user_agent` token sums (`input_token_cnt`, `output_token_cnt`, `final_prefix_cache`), distinct user count and request count. Users deduplicated by resolved employee number; excludes internal routing rows (`ip_id = 0`). |
 | `/api/user_token_stats` | GET | `start_time`, `end_time` | `user_agent` (optional, case-insensitive substring match); `zone`, `provider` | Per-user (resolved employee number) token sums: `input_token_cnt`, `output_token_cnt`, `final_prefix_cache`. Excludes internal routing rows (`ip_id = 0`). |
@@ -398,7 +398,7 @@ GET /api/model_info?model_name=<name>
 
 `/api/models` returns all model rows with `id`, `model_name`, and `concurrent_limit`.
 
-`/api/model_online_list` returns model names whose `deprecation` is `NULL`.
+`/api/model_online_list` returns the models the router can serve right now: models backed by at least one online server, plus models with an external policy (`external_model_mappings.mode` not `never`) whose provider has at least one active key (issue #373 — a `primary` model has no servers at all and must stay selectable on the dashboard). A model with only offline or deleted servers, or whose provider keys are all deactivated, is not listed; `deprecation` is not considered.
 
 `/api/model_info` returns `model_name` and `concurrent_limit` for a single model, or `404` when it is not found.
 

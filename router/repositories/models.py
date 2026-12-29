@@ -4,7 +4,7 @@ from collections.abc import Iterable
 
 from django.db.models import F
 
-from router.models import Model, Server
+from router.models import ExternalModelMapping, ExternalRoute, Model, Server
 
 
 class ModelRepository:
@@ -76,12 +76,13 @@ class ModelRepository:
 
     @staticmethod
     def list_online() -> list[Model]:
-        """Models shown in the dashboard: models backed by at least one online server.
+        """Models backed by at least one online server (the ``servers`` table).
 
         Based on the servers table rather than ``deprecation`` so that a model
         whose ``deprecation`` is set as an access-control word (blocking normal
         users by name, while still serving VIP / auto requests) is not hidden
-        from the dashboard as long as it has live servers behind it.
+        as long as it has live servers behind it. Used for the internal
+        entries of ``GET /v1/models``; the dashboard list is ``list_served``.
         """
         online_model_ids = (
             Server.objects.filter(deleted_at__isnull=True, is_online=True)
@@ -90,3 +91,30 @@ class ModelRepository:
             .distinct()
         )
         return list(Model.objects.filter(id__in=online_model_ids).order_by("id"))
+
+    @staticmethod
+    def list_served() -> list[Model]:
+        """Models the router can serve right now (the dashboard's list).
+
+        ``list_online`` plus the models an external provider serves (issue
+        #373): a model with an ``external_model_mappings`` policy whose mode is
+        not ``never`` and whose provider has at least one active key. A
+        ``primary`` model has no servers at all — it must still be selectable
+        on the dashboard — and a ``backup`` model stays listed while its
+        servers are down (the provider takes everything meanwhile). A policy
+        whose provider has every key deactivated is switched off, like a
+        model whose servers are all offline.
+        """
+        served = {model.id: model for model in ModelRepository.list_online()}
+        external_names = [
+            policy.internal_model_name
+            for policy in ExternalModelMapping.objects.filter(
+                deleted_at__isnull=True,
+            ).exclude(mode=ExternalModelMapping.MODE_NEVER)
+            if ExternalRoute.objects.filter(
+                model_mapping_policy=policy.policy_id, is_active=True, deleted_at__isnull=True
+            ).exists()
+        ]
+        for model in Model.objects.filter(model_name__in=external_names).order_by("id"):
+            served.setdefault(model.id, model)
+        return sorted(served.values(), key=lambda model: model.id)
