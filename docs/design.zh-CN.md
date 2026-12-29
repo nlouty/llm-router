@@ -2,20 +2,20 @@
 
 **语言：** [English](design.md) | 简体中文
 
-本文描述 llm-router 的设计：它做什么、代码如何组织、模块之间的契约、一个请求如何流经系统、状态如何持久化、如何观测、如何测试。这是对系统设计的描述，不是变更记录。
+本文描述 llm-router 的设计：它做什么、代码如何组织、模块之间的契约、一个请求如何流经系统、状态如何持久化、如何观测、如何测试。本文描述的是系统本身；各领域的功能级行为由 [README](../README.md#documentation) 链接的专题页面覆盖。
 
 ---
 
 ## 1. 它做什么
 
-llm-router 是一个反向代理 / API 网关，位于 OpenAI 兼容的 LLM 推理服务器（vLLM / SGLang）之前。对每个 `/v1/*` 请求，它：
+llm-router 是一个反向代理 / API 网关，位于 OpenAI 兼容的 LLM 推理服务器（vLLM / SGLang）与外部供应商之前。对每个 `/v1/*` 请求，它：
 
 1. **准入** —— 路径允许列表、身份（Bearer api key 或客户端 IP）、部门/白名单权限、VIP 端口门禁、客户端版本拦截、请求体解析、容量限制（`max_tokens`、并发），并记录请求。
 2. **选择目标** —— 解析模型（通过路由 LLM 的 auto 路由、强制会话、多模态检测、小请求路由、外部供应商策略），然后由前缀缓存感知的 chooser 挑选服务器。
 3. **转发** —— 经由三条对称路径之一：单节点（pd-mix）、PD 分离（prefill → decode）、外部供应商；带重试、熔断、上下文溢出处理、绝对时限、客户端断连取消。
 4. **记账** —— 每个请求对应一行 `requests` 记录，包含完整生命周期（状态、token、时延、前缀缓存命中率、路由决策），外加一份按请求落盘的 JSON 事件日志。
 
-它同时提供管理/统计 API（`/api/*`）和若干管理命令；本文只在与内核相关处提及它们。
+它同时提供管理/统计 API（`/api/*`）和一组管理命令；本文只在与内核相关处提及它们。
 
 ```
                  ┌──────────────────────────── llm-router（Django + gunicorn，双端口）─────────────────────────────┐
@@ -36,11 +36,11 @@ gunicorn 绑定两个端口：**普通端口**（默认 8001）与 **VIP 端口*
 | 组件 | 角色 |
 |---|---|
 | Django 4.2 + gunicorn（gthread） | HTTP 服务器、请求/响应对象、通过 ORM 访问 PostgreSQL |
-| PostgreSQL | 唯一事实来源：`requests`、`servers`、`models`、`user_ips`、`ips`、`departments`、`whitelist`、`external_routes`、`external_model_mappings`。Django 模型为 `managed=False`；线上表结构由 `check_db_schema` 校验 |
+| PostgreSQL | 唯一事实来源：`requests`、`servers`、`models`、`user_ips`、`ips`、`departments`、`whitelist`、`external_routes`、`external_model_mappings` 及报表表。Django 模型为 `managed=False`；线上表结构由 `check_db_schema` 校验 |
 | Redis | 前缀缓存：按模型存放"请求文本前缀哈希 → 持有该前缀的服务器"（chooser 的输入） |
 | 上游服务器 | OpenAI 兼容的 `/v1/chat/completions`、`/v1/models`、`/v1/embeddings`；PD 集群暴露 `prefiller` / `prefix-prefiller` / `decoder` 角色 |
 | 请求日志文件 | `log_path/YYYY/MM/DD/HH/MM/<request_id>.log`，每行一个 JSON 事件 |
-| Python logging | 主日志（gunicorn）：ERROR 级别的一行摘要；按请求的诊断只进请求文件 |
+| Python logging | 主日志（gunicorn）：ERROR 级别的一行摘要；按请求的诊断只进请求文件；`/api/*` 调用由 `APITimingMiddleware` 计时 |
 
 ---
 
@@ -90,11 +90,12 @@ router/
 ├── route_algorithm/                 服务器/模型选择算法（被 Dispatch 与 Rewrite 消费）
 │   ├── base.py                      ServerChooser Protocol · ServerSelectionContext
 │   ├── least_connection.py · prefix_cache_preble.py · auto.py
+│   ├── external_policy.py           decide_external：逐模型的外部策略表（primary / backup / never，强制规则）
 │   └── probe.py                     RoutingProbe Protocol · ProbeResponse
 │
 ├── governance/                      服务器池运行时状态：health.py（健康探测）· vip.py（VIP 池伸缩）· breaker.py（熔断策略）
 ├── observability/                   request_id contextvar · 按请求日志文件 · 日志 handler · events.py（事件日志辅助）· redact.py（日志脱敏）
-├── load.py                          effective_weight（容量归一化）
+├── load.py                          effective_weight（容量归一化）· designed_workload（模型在外部溢出决策中的容量）
 ├── repositories/                    纯持久化（servers、requests、external、models、user_ips、ips、whitelist、departments、…）
 ├── utils/                           纯辅助（headers、目标串编解码、token 估算、session id、加密）
 ├── api/ · management/               管理与统计 API、管理命令
@@ -108,15 +109,15 @@ router/
 | 层 | 可以 import | 不能 import |
 |---|---|---|
 | `views.py` | `admission`、`forwarding.facade` | ORM、内核内部 |
-| `admission/` | `repositories`、`observability`、`utils`、`config`、`models`、`forwarding.contracts`、`forwarding.ledger`（建记录）、`forwarding.contexts`（`AdmittedRequest`、`Target`）、`route_algorithm.auto`（强制会话判定） | `api`、`services`（已退役，不得回归）、转发内核（`dispatch` / `proxy` / `attempt` / `paths` / `facade`） |
+| `admission/` | `repositories`、`observability`、`utils`、`config`、`models`、`forwarding.contracts`、`forwarding.ledger`（建记录）、`forwarding.contexts`（`AdmittedRequest`、`Target`）、`route_algorithm.auto`（强制会话判定） | `api`、转发内核（`dispatch` / `proxy` / `attempt` / `paths` / `facade`） |
 | `forwarding/domain/` | `forwarding.contracts`、同层模块 | `router` 内其他任何模块、Django |
-| `forwarding/transport/` | `contracts`、`domain`、`config`、`utils` | `repositories`、`ledger`、内核模块、`services`、`admission` |
-| `forwarding/ledger.py` | `contracts`、`domain`、`repositories`、`governance.breaker`、`models` | `transport`、内核模块、`services` |
+| `forwarding/transport/` | `contracts`、`domain`、`config`、`utils` | `repositories`、`ledger`、内核模块、`admission` |
+| `forwarding/ledger.py` | `contracts`、`domain`、`repositories`、`governance.breaker`、`models` | `transport`、内核模块 |
 | 内核（`contexts`、`dispatch`、`proxy`、`attempt`、`rewrite`、`paths`） | 以上全部 | `repositories`（只能经 `ledger`）、`api` |
 | `route_algorithm/`（对 forwarding） | `forwarding.contracts`、`forwarding.domain` | `transport`、`ledger`、内核 |
-| `repositories/`、`observability/`、`utils/`、`load.py` | — | `services`、`api`、`admission`、`governance`、forwarding |
-| `governance/` | `config`、`models`、`repositories`、`observability`、`route_algorithm`、`utils` | `services`、`api`、`admission`、forwarding（`contracts` 除外） |
-| `api/` | `admission.checks` / `admission.cmdb`、`repositories`、`models`、`governance`、`reporting`、`utils`、`observability`、`config`（`api/urls.py` 另可引用 `views`） | forwarding、`route_algorithm`、`services` |
+| `repositories/`、`observability/`、`utils/`、`load.py` | — | `api`、`admission`、`governance`、forwarding |
+| `governance/` | `config`、`models`、`repositories`、`observability`、`route_algorithm`、`utils` | `api`、`admission`、forwarding（`contracts` 除外） |
+| `api/` | `admission.checks` / `admission.cmdb`、`repositories`、`models`、`governance`、`reporting`、`utils`、`observability`、`config`（`api/urls.py` 另可引用 `views`） | forwarding、`route_algorithm` |
 
 这些规则由 `tests/test_architecture.py` 断言。
 
@@ -225,7 +226,7 @@ prefill 探针使用 `(prefill_connect_timeout_seconds, None)`——没有读超
 
 ### 4.7 外部供应商（`paths/external.py`）
 
-- 在 hook-2（`Rewrite.external_override`）按*解析后*模型的 `external_model_mappings` 策略选中（issue #373）：`primary` 始终外部；强制规则（`external.forced_rules`）无视负载直接外部；`backup` 对新会话（最佳缓存前缀命中率低于 `external.continuation_prefix_hit`）在模型在途负载超过设计负载的 `external.overflow_ratio` 时外部（`load.designed_workload`：pd-mix 取 `weight`，PD 集群取 `min(Σ prefiller, Σ decoder)`，宕机服务器不计），对延续会话跟随其前缀持有者；`never` 永不外部。决策表是纯函数（`route_algorithm/external_policy.py`）。VIP 端口永不外部；强制会话压过 hook-1。hook-1 只为确定走外部的请求打标记，让准入跳过内部检查。
+- 在 hook-2（`Rewrite.external_override`）按*解析后*模型的 `external_model_mappings` 策略选中：`primary` 始终外部；强制规则（`external.forced_rules`）无视负载直接外部；`backup` 对新会话（最佳缓存前缀命中率低于 `external.continuation_prefix_hit`）在模型在途负载超过设计负载的 `external.overflow_ratio` 时外部（`load.designed_workload`：pd-mix 取 `weight`，PD 集群取 `min(Σ prefiller, Σ decoder)`，宕机服务器不计），对延续会话跟随其前缀持有者；`never` 永不外部。决策表是纯函数（`route_algorithm/external_policy.py`）。VIP 端口永不外部；强制会话压过 hook-1。hook-1 只为确定走外部的请求打标记，让准入跳过内部检查。
 - 密钥选择：决策跟随的前缀持有者是密钥时用该密钥，否则从供应商处于活跃、未封锁、熔断可路由的密钥中按最少负载（并列随机）选 `external_routes` 行。
 - 单次尝试（`RetryPolicy.NEVER`），无 PD。请求体的 `model` 改写为供应商名；密钥的 `api_key` 替换客户端凭证。密钥的 `workload` 与服务器一样经账本预留/释放；目标串记下密钥（`<base_url>#k<id>`）。
 - 供应商限流在尝试内消化：429 指明 *RPM* 预算 → 等待 `external.rpm_retry_delay_seconds`（最多 `rpm_max_retries` 次，客户端断连 → 499）后用同一密钥重试；429 指明 *RPH* 预算 → 封锁该密钥（`blocked_until`），尝试改用另一把密钥——预留经账本移交，请求行以新密钥的目标串重新记录。其他 429 直接透出。限流从不计入熔断。
@@ -327,7 +328,7 @@ class ServerLedger(Protocol):                 # 服务器侧状态；由仓储�
     reserve(target) · release(target) · reserve_decoder(decoder, prompt_tokens) · release_decoder(...)
     pick_decoder(group_id, attempted_ids) · record_success(node) · record_failure(node, *, exempt=False)
     RepositoryServerLedger(...)              # 基于 ServerRepository 与熔断器
-    RequestServerLedger(inner, probe=...)    # ctx.server_ledger：请求自己的视图——路由探针的失败不计入熔断（D11）
+    RequestServerLedger(inner, probe=...)    # ctx.server_ledger：请求自己的视图——路由探针的失败不计入熔断
 class Breaker(Protocol):                      success() · failure(exempt=False)
     ServerBreaker(server) · ProviderBreaker(route)
 class RequestLedger:                          # 对 requests 行的每一次写入
@@ -348,13 +349,13 @@ class RoutingProbe(Protocol):
 ### 5.9 ProxyService——公开 facade（`forwarding/facade.py`）
 
 ```python
-ProxyService().forward(django_request, path, parsed, ip_id, model, user_agent, ...)   # 历史入口：建记录，然后 forward_admitted
+ProxyService().forward(django_request, path, parsed, ip_id, model, user_agent, ...)   # 建记录，然后 forward_admitted
 ProxyService().forward_admitted(admitted, policy=None) -> HttpResponse               # 打开日志，构造上下文，运行 Dispatch
-ProxyService().forward_internal(body, model) -> HttpResponse                          # 为调用方保留的路由 LLM 入口
+ProxyService().forward_internal(body, model) -> HttpResponse                          # 路由 LLM 入口（在进程内重入管线）
 ProxyService().ask(ctx, routing_model, payload, timeout=None) -> ProbeResponse      # RoutingProbe 实现
 ```
 
-它还拥有内核读取的配置属性（`timeouts`、`opencode_failure_delay`、`llm_choosing_timeout`；`max_attempts_per_request` 与 `context_overflow_output_fallbacks` 存放在 Dispatch 上、`tokenizer_enabled` 存放在 Rewrite 上，facade 以属性转发出它们），以及单节点路径使用的 `_perform_request` 发送接缝（它接收该腿显式的 `timeout`——上下文已将其夹到路由探针的 deadline）。候选池 / VIP 池选择、无候选处理与 VIP 缩容（`after_finish`）归 Dispatch；按模型选择后的 tokenizer 计数归 Rewrite。auto 路由器只注入两个依赖——`probe`（facade 的 `ask`）与 `holders_for_model`（Dispatch 的按请求候选 memo）——不再持有任何 proxy 对象。
+它还拥有内核读取的配置属性（`timeouts`、`opencode_failure_delay`、`llm_choosing_timeout`；`max_attempts_per_request` 与 `context_overflow_output_fallbacks` 存放在 Dispatch 上、`tokenizer_enabled` 存放在 Rewrite 上，facade 以属性转发出它们），以及单节点路径使用的 `_perform_request` 发送接缝（它接收该腿显式的 `timeout`——上下文已将其夹到路由探针的 deadline）。候选池 / VIP 池选择、无候选处理与 VIP 缩容（`after_finish`）归 Dispatch；按模型选择后的 tokenizer 计数归 Rewrite。auto 路由器只注入两个依赖——`probe`（facade 的 `ask`）与 `holders_for_model`（Dispatch 的按请求候选 memo）——不持有任何 proxy 对象。
 
 ---
 
@@ -364,7 +365,7 @@ ProxyService().ask(ctx, routing_model, payload, timeout=None) -> ProbeResponse  
 
 | 列组 | 列 | 写入者 |
 |---|---|---|
-| 入口 | `user_ip_id, ip_id, vip, send_time, model_id, is_stream, user_agent, estimate_tokens, session` | 准入（创建） |
+| 入口 | `user_ip_id, ip_id, vip, send_time, model_id, is_stream, user_agent, estimate_tokens, session, zone` | 准入（创建） |
 | 路由决策 | `model_id`（解析后）、`router_result` | Rewrite / `Attempt.begin`（external） |
 | 尝试进度 | `attempt_count, target_pod_ip, prefix_cache, last_match, model_choosing_latency, task_status` | `Attempt.begin`、路径 |
 | 阶段 | `ttft, prefill_latency, decode_latency, input_token_cnt, final_prefix_cache`、`vllm_id`（PD：`P: <prefill id>`） | 路径（知道时写） |
@@ -386,9 +387,9 @@ ProxyService().ask(ctx, routing_model, payload, timeout=None) -> ProbeResponse  
 | `<base_url>#s<id>` | 同上，当多行活跃记录共享同一 `base_url` 时 |
 | `P: <prefiller target>` | 处于 prefill 阶段的 PD 请求 |
 | `P: <prefiller target> -- D: <decoder target>[ -- KV_TRANS_FAIL]` | 处于 decode 阶段的 PD 请求（后缀：KV 传输失败后重新派发） |
-| `<base_url>#k<external_routes.id>` | 用该供应商密钥发送的外部请求（issue #373；此前的行只存裸 `base_url`） |
+| `<base_url>#k<external_routes.id>` | 用该供应商密钥发送的外部请求 |
 
-`requests.vllm_id`（issue #383）——上游响应的 `id`，用于在 vllm-ascend 侧追踪请求——沿用上面两种 PD 格式，只是把目标换成 id：单节点与 external 请求存裸 `<id>`，prefill 探针应答后存 `P: <prefill id>`，decoder 应答后存 `P: <prefill id> -- D: <decode id>`（`pd_vllm_id`）。
+`requests.vllm_id`——上游响应的 `id`，用于在 vllm-ascend 侧追踪请求——沿用上面两种 PD 格式，只是把目标换成 id：单节点与 external 请求存裸 `<id>`，prefill 探针应答后存 `P: <prefill id>`，decoder 应答后存 `P: <prefill id> -- D: <decode id>`（`pd_vllm_id`）。
 
 ### 6.4 `router_result` 语法
 
@@ -396,7 +397,7 @@ ProxyService().ask(ctx, routing_model, payload, timeout=None) -> ProbeResponse  
 
 ### 6.5 `external_routes` / `external_model_mappings`
 
-`external_routes` 行是供应商的 API 密钥（issue #373）：供应商即共享同一 `base_url` / `model_mapping_policy` 的行，熔断列按整个组更新，所有密钥看到同一个熔断状态；每把密钥带有自己的 `workload`（在途请求数，最少负载的依据）、`blocked_until`（RPH 429 后封锁）以及仅作记录的 `employee_no`。`external_model_mappings` 是逐模型的策略——供应商（`policy_id`）、供应商侧模型名与 `mode`（`primary` / `backup` / `never`）。
+`external_routes` 行是供应商的 API 密钥：供应商即共享同一 `base_url` / `model_mapping_policy` 的行，熔断列按整个组更新，所有密钥看到同一个熔断状态；每把密钥带有自己的 `workload`（在途请求数，最少负载的依据）、`blocked_until`（RPH 429 后封锁）以及仅作记录的 `employee_no`。`external_model_mappings` 是逐模型的策略——供应商（`policy_id`）、供应商侧模型名与 `mode`（`primary` / `backup` / `never`）。
 
 ---
 
@@ -407,16 +408,16 @@ ProxyService().ask(ctx, routing_model, payload, timeout=None) -> ProbeResponse  
 | 通道 | 内容 | 位置 |
 |---|---|---|
 | 请求事件日志 | 每行一个 JSON 对象，`[YYYY-MM-DD HH:MM:SS.mmm]` 前缀（项目时区），按请求缓冲 0.25 秒、请求结束时 flush | `log_path/YYYY/MM/DD/HH/MM/<request_id>.log` |
-| Python logging | ERROR 及以上的一行摘要（`proxy unhandled … request_id=…`） | 主日志；请求作用域的日志器另外把 INFO 及以下写入请求文件 |
+| Python logging | ERROR 及以上的一行摘要（`proxy unhandled … request_id=…`）；`/api/*` 调用的 INFO 计时（`APITimingMiddleware`） | 主日志；请求作用域的日志器另外把 INFO 及以下写入请求文件 |
 | 数据库 | `requests` 行（§6.1） | PostgreSQL |
 
 ### 7.2 请求身份
 
-`observability/context.py` 持有一个 contextvar：`request_id`（把日志记录与事件路由到正确文件）。facade 在请求前后设置/清除它；`Dispatch.ask()` 在探针结束后恢复外层 id。路由探针的 deadline 随 `DispatchPolicy.deadline` 携带（`ctx.effective_deadline()`），其熔断豁免则是请求自己的 `ServerLedger` 视图（`RequestServerLedger`，`policy.kind is ROUTING_PROBE`）的属性——不再有第二个 contextvar。
+`observability/context.py` 持有一个 contextvar：`request_id`（把日志记录与事件路由到正确文件）。facade 在请求前后设置/清除它；`Dispatch.ask()` 在探针结束后恢复外层 id。路由探针的 deadline 随 `DispatchPolicy.deadline` 携带（`ctx.effective_deadline()`），其熔断豁免则是请求自己的 `ServerLedger` 视图（`RequestServerLedger`，`policy.kind is ROUTING_PROBE`）的属性。
 
 ### 7.3 Handler
 
-`apps.ready()` 调用 `install_request_log_handlers()`，把请求文件 handler（按"上下文中有 request id"过滤）和 ERROR 控制台 handler 挂到发出请求作用域诊断的日志器上（`admission.gate`、`forwarding.paths.pd_disaggregation`、`route_algorithm.prefix_cache_preble`、`forwarding.facade`）。import 模块从不修改日志层级。
+`apps.ready()` 调用 `install_request_log_handlers()`，把请求文件 handler（按"上下文中有 request id"过滤）和 ERROR 控制台 handler 挂到发出请求作用域诊断的日志器上（`admission.gate`、`forwarding.paths.pd_disaggregation`、`route_algorithm.prefix_cache_preble`、`forwarding.facade`）。import 模块从不修改日志层级。`apps.ready()` 同时校验 `stale_processing_minutes` 不变量，违反时拒绝启动。
 
 ### 7.4 事件词表
 
@@ -447,26 +448,30 @@ ProxyService().ask(ctx, routing_model, payload, timeout=None) -> ProbeResponse  
 | `load_balancer.circuit_breaker.*` | 熔断阈值与冷却 |
 | `prefix_cache.*` | 前缀缓存 chooser 阈值与 Redis |
 | `pd.recompute_max`、`pd.prefill_connect_timeout_seconds` | PD recompute 预算与 prefill 连接超时 |
+| `external.overflow_ratio`、`external.continuation_prefix_hit`、`external.forced_rules` | 外部策略：`backup` 溢出阈值、延续阈值、强制规则 |
+| `external.rpm_*`、`external.rph_key_cooldown_seconds`、`external.prefix_cache_ttl_seconds` | 供应商 429 处理与密钥亲和条目寿命 |
 | `vip.*`、`server.vip_port` | VIP 池行为 |
-| `router.forced_routing_sessions`、`router.auto_concurrent_limit` | auto 路由策略 |
+| `router.forced_routing_sessions`、`router.auto_concurrent_limit`、`router.availability_probe_enabled`、`router.system_prompt_path` | auto 路由策略 |
 | `admission.*`、`opencode.*` | 准入策略 |
+
+完整的参考（默认值与环境变量覆盖）见 [配置](configuration.md)。
 
 ---
 
 ## 9. 测试设计
 
-测试在 SQLite 上运行（`USE_SQLITE_FOR_TESTS=1`），速度快（全量约 20 秒）。
+测试在 SQLite 上运行（`USE_SQLITE_FOR_TESTS=1`），速度快（全量约 20 秒）。逐文件的说明见 [测试](tests.md)。
 
 | 层 | 文件 | 固定的行为 |
 |---|---|---|
 | 架构 | `test_architecture.py` | §3.2 的每一条依赖规则；`views.proxy` 只做 admit + forward |
 | 契约 | `test_contracts_frozen.py` | 契约数据类冻结；`PathResult` 只携带事实、不带重试决策 |
 | 传输 / 领域 | `test_forwarding_shared.py` | 中继结局与回调顺序、`Exchange` 分类、`plan_eager`、URL/deadline 辅助、tap 中止 |
-| 路径契约 | `test_pd_retry_policy.py`、`test_pd_disconnect.py`、`test_pd_repository.py`、`test_fake_success.py`、`test_context_overflow.py`、`test_pd_context_overflow.py` | 经 `tests/pd_helpers.py`（`make_pd_attempt`、`RecordingLedger`、`plan_for`）驱动：每条腿的重试策略、recompute 记账、decoder 释放、前缀上下文、4xx 响应体日志 |
+| 路径契约 | `test_path_contract_matrix.py`、`test_pd_retry_policy.py`、`test_pd_disconnect.py`、`test_pd_repository.py`、`test_fake_success.py`、`test_context_overflow.py`、`test_pd_context_overflow.py` | 同样的场景跑过每条路径：每条腿的重试策略、recompute 记账、decoder 释放、前缀上下文、4xx 响应体日志 |
 | facade 接缝 | `test_proxy.py`、`test_proxy_unhandled_exception.py`、`test_timeout_504_policy.py`、`test_ttft_dispatch_latency.py`、`test_llm_choosing_timeout.py` | 经 `ProxyService.forward` 端到端，用 `_perform_request` / `_route_with_retry` fake：每请求一行终态、504 策略、TTFT 锚点、探针预算 |
-| 路由 | `test_server_chooser.py`、`test_prefix_split.py`、`test_session_sticky.py`、`test_forced_session_routing.py`、`test_auto_availability_fallback.py` | chooser 与 auto 路由决策 |
-| 外部 | `test_external_routing.py`、`test_external_policy.py` | 策略解析（`primary`/`backup`/`never`）、纯决策表、设计负载/溢出算术、强制规则、密钥池（最少负载、封锁与停用的密钥、workload 记账、stale 清理释放、`#k<id>` 目标串）、经前缀缓存的密钥亲和（`k<id>` 持有者、不再写匿名条目）、供应商 429 处理（RPM 等待重试、RPH 封锁切换、其他 429、等待中断连、流式）、schema 约束、hook-1/hook-2、供应商熔断、VIP 门禁 |
+| 路由 | `test_server_chooser.py`、`test_prefix_split.py`、`test_pd_chooser.py`、`test_session_sticky.py`、`test_forced_session_routing.py`、`test_auto_availability_fallback.py` | chooser 与 auto 路由决策 |
+| 外部 | `test_external_routing.py`、`test_external_policy.py` | 策略解析（`primary`/`backup`/`never`）、纯决策表、设计负载/溢出算术、强制规则、密钥池、密钥亲和、供应商 429 处理、schema 约束、hook-1/hook-2、供应商熔断、VIP 门禁 |
 | 数据 | `test_server_target.py`、`test_workload*.py`、`test_circuit_breaker*.py`、`test_requests_repository.py` | 目标串协议、workload/active_tokens 记账、熔断迁移 |
-| 可观测性 | `test_request_logger.py`、`test_request_context_logging.py` | 文件布局、缓冲、脱敏、流式异常事件与 `fail_reason`（#191） |
+| 可观测性 | `test_request_logger.py`、`test_request_context_logging.py` | 文件布局、缓冲、脱敏、流式异常事件与 `fail_reason` |
 
 新增一条转发路径：实现 `Path` 协议，在 `ProxyService` 的路径表注册，并加入路径契约矩阵（同样的场景、同样的 `PathResult` 形状与账本调用序列）。
