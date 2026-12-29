@@ -14,7 +14,7 @@ Tests use SQLite when `USE_SQLITE_FOR_TESTS=1` (see `tests/conftest.py`).
 |------|----------|
 | `test_admission_view.py` | Deprecated model, max-token, unknown-model, and unknown-small-request admission failures |
 | `test_api_download.py` | `/api/download/ai_assistant` success and 404 paths |
-| `test_api_stats.py` | Stats endpoints, hour/day/month bucketing, boxplot edge cases, external-provider row exclusion (latency + period counts) vs retention elsewhere |
+| `test_api_stats.py` | Stats endpoints, hour/day/month bucketing, boxplot edge cases, the `provider` filter across endpoints (internal / provider label / default), the latency and period-count stats following the same filter (a primary external model without servers stays visible; `provider=internal` is the former servers-only view) |
 | `test_apikey_api.py` | API-key registration, lookup (plain + Fernet-encrypted `encrypted_employee_no`, issue #335), invalidation, whitelist/CMDB interactions, tombstone revival, credential constraints |
 | `test_architecture.py` | Dependency rules asserted from the AST (design §3.2): kernel / paths never import repositories or the facade, `route_algorithm` touches only the forwarding domain, lower layers never import `services` / `api` / `admission` / `governance`, `observability/` stays a leaf, `governance/` never imports the kernel, Dispatch reaches back to the facade only for the probe re-entry (the embeddings workload chooser is injected at construction), the admin API stays out of the forwarding kernel, `views.proxy` is a thin shell, and the retired `router/services/` package stays gone |
 | `test_cancellable_upstream.py` | `CancellableUpstreamRequest.cancel()` shuts down in-flight HTTP via socket close |
@@ -39,7 +39,7 @@ Tests use SQLite when `USE_SQLITE_FOR_TESTS=1` (see `tests/conftest.py`).
 | `test_llm_choosing_timeout.py` | llm-choosing budget: attempt socket timeouts clamped to the remaining budget (single-node + PD), deadline exhaustion skips the upstream and the request is routed as the fallback complexity (1), choosing-request timeouts do not accumulate `consecutive_failures` |
 | `test_manage.py` | `manage.py prod`/`test` argument parsing and DB port selection |
 | `test_management_api.py` | Whitelist upsert messages and `refresh_user_info` thread launch |
-| `test_model_online_list.py` | Online model catalog excludes deprecated models |
+| `test_model_online_list.py` | Dashboard model list: models with online servers (offline/deleted servers excluded, deprecated-but-served models kept) plus models served by an external provider — a `primary` policy without any server, a `backup` policy while its servers are down — and not a policy whose keys are all deactivated |
 | `test_model_capability.py` | `/v1/models` per-user, per-port capability payload: port/identity differentiation, deprecation filtering, concurrency multiplier + boost window, no request record |
 | `test_mr_live_review.py` | MR live review create, update, skip, and validation |
 | `test_mr_live_review_list.py` | MR review list filters, pagination, and validation |

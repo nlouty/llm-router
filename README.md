@@ -83,7 +83,7 @@ A Django + Gunicorn based reverse-proxy / API gateway that sits in front of one 
   - `non_ok_requests`: all request columns for rows whose `status` is not `"200 OK"` in a required time range, plus ip/model/employee/name
   - All statistics endpoints accept an optional `zone` filter (case-insensitive exact match, e.g. `zone=green` for `GREEN`/`YELLOW`)
   - Statistics endpoints that keep provider rows also accept an optional `provider` filter (issue #371): `provider=internal` for requests served by the `servers` table, or an `external_routes.name` label such as `provider=Turing`, matched case-insensitively as the `external:<provider>:` prefix of `router_result`
-  - Latency stats and `model_request_count_by_period` exclude external-provider requests (rows with `router_result` `external:…`, issue #308); every other stats query keeps them
+  - Every stats endpoint takes `provider` (issue #371): `internal` keeps the `servers`-served rows, a provider label keeps that provider's rows, no parameter keeps everything; the latency and period-count stats follow the same rule since issue #373 (a primary model has no internal rows); `GET /api/model_online_list` lists models with online servers or an external policy with an active key
   - `models`, `model_online_list`, `model_info` model catalog endpoints; automatic hour/day/month granularity selection in Asia/Shanghai
   - MR live review and CodeHub review ingestion/list/statistics endpoints
 

@@ -812,17 +812,22 @@ class RequestRepository:
         bucket_expr,
         model_id: int | None = None,
         zone: str | None = None,
+        provider: str | None = None,
     ) -> dict:
+        # Provider-served rows are latency data too (issue #373: a primary
+        # model has no other rows); ``provider=internal`` restores the
+        # servers-only view the latency charts had under issue #308.
         qs = RequestRepository.external_requests().filter(
             send_time__gte=start,
             send_time__lte=end,
             task_status="success",
             latency__isnull=False,
-        ).filter(internal_only_q())
+        )
         if model_id is not None:
             qs = qs.filter(model_id=model_id)
         if zone:
             qs = qs.filter(zone__iexact=zone)
+        qs = filter_by_provider(qs, provider)
         return {
             row["bucket"]: row["avg_latency"]
             for row in qs.annotate(bucket=bucket_expr).values("bucket").annotate(avg_latency=models.Avg("latency")).order_by("bucket")
@@ -835,16 +840,18 @@ class RequestRepository:
         model_id: int | None,
         bucket_expr,
         zone: str | None = None,
+        provider: str | None = None,
     ) -> dict:
         qs = RequestRepository.external_requests().filter(
             send_time__gte=start,
             send_time__lte=end,
             task_status="success",
-        ).filter(internal_only_q())
+        )
         if model_id is not None:
             qs = qs.filter(model_id=model_id)
         if zone:
             qs = qs.filter(zone__iexact=zone)
+        qs = filter_by_provider(qs, provider)
         
         return {
             row["bucket"]: row["count"]
@@ -889,6 +896,7 @@ class RequestRepository:
         end: datetime,
         model_ids: list[int],
         zone: str | None = None,
+        provider: str | None = None,
     ) -> list[dict]:
         if not model_ids:
             return []
@@ -901,10 +909,10 @@ class RequestRepository:
                 latency__isnull=False,
                 model_id__in=model_ids,
             )
-            .filter(internal_only_q())
         )
         if zone:
             qs = qs.filter(zone__iexact=zone)
+        qs = filter_by_provider(qs, provider)
         return list(qs.values("model_id", "send_time", "latency"))
 
     @staticmethod
