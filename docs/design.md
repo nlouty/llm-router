@@ -2,20 +2,20 @@
 
 **Language:** English | [简体中文](design.zh-CN.md)
 
-This document describes the design of llm-router: what it does, how the code is organised, the contracts between modules, how a request flows through the system, how state is persisted, how it is observed, and how it is tested. It is a description of the system as designed — not a change log.
+This document describes the design of llm-router: what it does, how the code is organised, the contracts between modules, how a request flows through the system, how state is persisted, how it is observed, and how it is tested. It describes the system as it is; the feature-level behaviour of each area is covered by the dedicated pages linked from the [README](../README.md#documentation).
 
 ---
 
 ## 1. What it does
 
-llm-router is a reverse proxy and API gateway that sits in front of OpenAI-compatible LLM inference servers (vLLM / SGLang). For every `/v1/*` request it:
+llm-router is a reverse proxy and API gateway that sits in front of OpenAI-compatible LLM inference servers (vLLM / SGLang) and external providers. For every `/v1/*` request it:
 
 1. **Admits** it — path allow-list, identity (Bearer api key or client IP), department/whitelist permission, VIP-port gate, client-version block, body parsing, capacity limits (`max_tokens`, concurrency), and records the request.
 2. **Selects a target** — resolves the model (auto routing via a routing LLM, forced sessions, multimodal detection, small-request routing, external provider policy), then picks a server with a prefix-cache-aware chooser.
 3. **Forwards** it through one of three symmetric paths — single node (pd-mix), PD disaggregation (prefill → decode), or an external provider — with retries, circuit breaking, context-overflow handling, absolute deadlines, and client-disconnect cancellation.
 4. **Accounts for it** — every request gets one `requests` row with its full lifecycle (status, tokens, latencies, prefix-cache ratio, routing decision), plus a per-request JSON event log.
 
-It also serves a management/statistics API (`/api/*`) and a handful of management commands; those are described only where they touch the kernel.
+It also serves a management/statistics API (`/api/*`) and a set of management commands; those are described only where they touch the kernel.
 
 ```
                  ┌──────────────────────────── llm-router (Django + gunicorn, two ports) ───────────────────────────┐
@@ -36,11 +36,11 @@ Two gunicorn bind ports: the **normal port** (default 8001) and the **VIP port**
 | Component | Role |
 |---|---|
 | Django 4.2 + gunicorn (gthread) | HTTP server, request/response objects, ORM access to PostgreSQL |
-| PostgreSQL | Source of truth: `requests`, `servers`, `models`, `user_ips`, `ips`, `departments`, `whitelist`, `external_routes`, `external_model_mappings`. Django models are `managed=False`; the live schema is validated by `check_db_schema` |
+| PostgreSQL | Source of truth: `requests`, `servers`, `models`, `user_ips`, `ips`, `departments`, `whitelist`, `external_routes`, `external_model_mappings`, reporting tables. Django models are `managed=False`; the live schema is validated by `check_db_schema` |
 | Redis | Prefix cache: per-model hashes of request-text prefixes → which server holds them (chooser input) |
 | Upstream servers | OpenAI-compatible `/v1/chat/completions`, `/v1/models`, `/v1/embeddings`; PD clusters expose `prefiller` / `prefix-prefiller` / `decoder` roles |
 | Request log files | `log_path/YYYY/MM/DD/HH/MM/<request_id>.log`, one JSON event per line |
-| Python logging | Main log (gunicorn): one-line summaries at ERROR; per-request diagnostics go to the request file only |
+| Python logging | Main log (gunicorn): one-line summaries at ERROR; per-request diagnostics go to the request file only; `/api/*` calls are timed by `APITimingMiddleware` |
 
 ---
 
@@ -95,7 +95,7 @@ router/
 │
 ├── governance/                      server-pool runtime state: health.py (health probe) · vip.py (VIP pool) · breaker.py (circuit-breaker policy)
 ├── observability/                   request-id contextvars · per-request log files · logging handlers · events.py (event-log helpers) · redact.py (log redaction)
-├── load.py                          effective_weight (capacity normalisation)
+├── load.py                          effective_weight (capacity normalisation) · designed_workload (a model's capacity for the external overflow decision)
 ├── repositories/                    persistence only (servers, requests, external, models, user_ips, ips, whitelist, departments, …)
 ├── utils/                           pure helpers (headers, target-string codec, token estimate, session id, encryption)
 ├── api/ · management/               management & statistics API, management commands
@@ -109,15 +109,15 @@ Dependencies point downwards; a module never imports from a layer above it.
 | Layer | May import | Never imports |
 |---|---|---|
 | `views.py` | `admission`, `forwarding.facade` | ORM, kernel internals |
-| `admission/` | `repositories`, `observability`, `utils`, `config`, `models`, `forwarding.contracts`, `forwarding.ledger` (record creation), `forwarding.contexts` (`AdmittedRequest`, `Target`), `route_algorithm.auto` (forced-session predicate) | `api`, `services` (retired; must not come back), forwarding kernel (`dispatch` / `proxy` / `attempt` / `paths` / `facade`) |
+| `admission/` | `repositories`, `observability`, `utils`, `config`, `models`, `forwarding.contracts`, `forwarding.ledger` (record creation), `forwarding.contexts` (`AdmittedRequest`, `Target`), `route_algorithm.auto` (forced-session predicate) | `api`, forwarding kernel (`dispatch` / `proxy` / `attempt` / `paths` / `facade`) |
 | `forwarding/domain/` | `forwarding.contracts`, its own modules | anything else in `router`, Django |
-| `forwarding/transport/` | `contracts`, `domain`, `config`, `utils` | `repositories`, `ledger`, kernel modules, `services`, `admission` |
-| `forwarding/ledger.py` | `contracts`, `domain`, `repositories`, `governance.breaker`, `models` | `transport`, kernel modules, `services` |
+| `forwarding/transport/` | `contracts`, `domain`, `config`, `utils` | `repositories`, `ledger`, kernel modules, `admission` |
+| `forwarding/ledger.py` | `contracts`, `domain`, `repositories`, `governance.breaker`, `models` | `transport`, kernel modules |
 | kernel (`contexts`, `dispatch`, `proxy`, `attempt`, `rewrite`, `paths`) | everything above | `repositories` (only through `ledger`), `api` |
 | `route_algorithm/` (for forwarding) | `forwarding.contracts`, `forwarding.domain` | `transport`, `ledger`, kernel |
-| `repositories/`, `observability/`, `utils/`, `load.py` | — | `services`, `api`, `admission`, `governance`, forwarding |
-| `governance/` | `config`, `models`, `repositories`, `observability`, `route_algorithm`, `utils` | `services`, `api`, `admission`, forwarding (except `contracts`) |
-| `api/` | `admission.checks` / `admission.cmdb`, `repositories`, `models`, `governance`, `reporting`, `utils`, `observability`, `config` (`api/urls.py` may also reference `views`) | forwarding, `route_algorithm`, `services` |
+| `repositories/`, `observability/`, `utils/`, `load.py` | — | `api`, `admission`, `governance`, forwarding |
+| `governance/` | `config`, `models`, `repositories`, `observability`, `route_algorithm`, `utils` | `api`, `admission`, forwarding (except `contracts`) |
+| `api/` | `admission.checks` / `admission.cmdb`, `repositories`, `models`, `governance`, `reporting`, `utils`, `observability`, `config` (`api/urls.py` may also reference `views`) | forwarding, `route_algorithm` |
 
 These rules are asserted by `tests/test_architecture.py`.
 
@@ -226,7 +226,7 @@ The prefill probe uses `(prefill_connect_timeout_seconds, None)` — no read tim
 
 ### 4.7 External provider (`paths/external.py`)
 
-- Chosen at hook-2 (`Rewrite.external_override`) from the *resolved* model's `external_model_mappings` policy (issue #373): `primary` always diverts; a forced rule (`external.forced_rules`) diverts whatever the workload says; `backup` diverts a new conversation (best cached prefix ratio below `external.continuation_prefix_hit`) when the model's in-flight workload exceeds `external.overflow_ratio` of its designed workload (`load.designed_workload`: pd-mix `weight`, PD cluster `min(Σ prefillers, Σ decoders)`, down servers count for nothing) and keeps a continuation with the holder of its prefix; `never` never diverts. The decision table is pure (`route_algorithm/external_policy.py`). Never on the VIP port; forced sessions win over hook-1. Hook-1 only marks a request that is certain to go external so admission may skip the internal checks.
+- Chosen at hook-2 (`Rewrite.external_override`) from the *resolved* model's `external_model_mappings` policy: `primary` always diverts; a forced rule (`external.forced_rules`) diverts whatever the workload says; `backup` diverts a new conversation (best cached prefix ratio below `external.continuation_prefix_hit`) when the model's in-flight workload exceeds `external.overflow_ratio` of its designed workload (`load.designed_workload`: pd-mix `weight`, PD cluster `min(Σ prefillers, Σ decoders)`, down servers count for nothing) and keeps a continuation with the holder of its prefix; `never` never diverts. The decision table is pure (`route_algorithm/external_policy.py`). Never on the VIP port; forced sessions win over hook-1. Hook-1 only marks a request that is certain to go external so admission may skip the internal checks.
 - Key choice: the holder's key when the decision follows a prefix holder that is a key, else the `external_routes` row picked least-loaded (random among ties, among the provider's active, non-blocked keys, provider circuit routable).
 - One attempt (`RetryPolicy.NEVER`), no PD. The body's `model` is rewritten to the provider name; the key's `api_key` replaces the client credential. The key's `workload` is reserved and released through the ledger like a server's; the target string names the key (`<base_url>#k<id>`).
 - Provider rate limits are absorbed inside the attempt: a 429 naming the *RPM* budget is waited out (`external.rpm_retry_delay_seconds`, at most `rpm_max_retries` times, client disconnect → 499) and retried on the same key; a 429 naming the *RPH* budget benches the key (`blocked_until`) and the attempt continues with another key — reservation handed over through the ledger, request row re-recorded with the new key's target. Other 429s surface. Rate limits never count toward the breaker.
@@ -328,7 +328,7 @@ class ServerLedger(Protocol):                 # server-side state; implemented o
     reserve(target) · release(target) · reserve_decoder(decoder, prompt_tokens) · release_decoder(...)
     pick_decoder(group_id, attempted_ids) · record_success(node) · record_failure(node, *, exempt=False)
     RepositoryServerLedger(...)              # over ServerRepository / the breakers
-    RequestServerLedger(inner, probe=...)    # ctx.server_ledger: the request's view — a routing probe's failures are exempt (D11)
+    RequestServerLedger(inner, probe=...)    # ctx.server_ledger: the request's view — a routing probe's failures are exempt
 class Breaker(Protocol):                      success() · failure(exempt=False)
     ServerBreaker(server) · ProviderBreaker(route)
 class RequestLedger:                          # every write to the requests row
@@ -349,9 +349,9 @@ class RoutingProbe(Protocol):
 ### 5.9 ProxyService — the public facade (`forwarding/facade.py`)
 
 ```python
-ProxyService().forward(django_request, path, parsed, ip_id, model, user_agent, ...)   # historical entry: creates the record, then forward_admitted
+ProxyService().forward(django_request, path, parsed, ip_id, model, user_agent, ...)   # creates the record, then forward_admitted
 ProxyService().forward_admitted(admitted, policy=None) -> HttpResponse               # opens the log, builds the context, runs Dispatch
-ProxyService().forward_internal(body, model) -> HttpResponse                          # routing-LLM entry kept for callers
+ProxyService().forward_internal(body, model) -> HttpResponse                          # the routing-LLM entry (re-enters the pipeline in-process)
 ProxyService().ask(ctx, routing_model, payload, timeout=None) -> ProbeResponse      # RoutingProbe implementation
 ```
 
@@ -365,7 +365,7 @@ It also owns the configuration attributes the kernel reads (`timeouts`, `opencod
 
 | Column group | Columns | Written by |
 |---|---|---|
-| entry | `user_ip_id, ip_id, vip, send_time, model_id, is_stream, user_agent, estimate_tokens, session` | admission (create) |
+| entry | `user_ip_id, ip_id, vip, send_time, model_id, is_stream, user_agent, estimate_tokens, session, zone` | admission (create) |
 | routing decision | `model_id` (resolved), `router_result` | Rewrite / `Attempt.begin` (external) |
 | attempt progress | `attempt_count, target_pod_ip, prefix_cache, last_match, model_choosing_latency, task_status` | `Attempt.begin`, paths |
 | phase | `ttft, prefill_latency, decode_latency, input_token_cnt, final_prefix_cache`, `vllm_id` (PD: `P: <prefill id>`) | paths (when known) |
@@ -387,9 +387,9 @@ Requests are linked to servers by string, not by foreign key. Formats, all produ
 | `<base_url>#s<id>` | same, when several active rows share a `base_url` |
 | `P: <prefiller target>` | PD request in its prefill phase |
 | `P: <prefiller target> -- D: <decoder target>[ -- KV_TRANS_FAIL]` | PD request in its decode phase (suffix: re-dispatched after a KV-transfer failure) |
-| `<base_url>#k<external_routes.id>` | external request, sent with that provider key (issue #373; rows before it carry the bare provider `base_url`) |
+| `<base_url>#k<external_routes.id>` | external request, sent with that provider key |
 
-`requests.vllm_id` (issue #383) — the upstream response `id`s, for tracing on the vllm-ascend side — reuses the two PD forms for the ids instead of the targets: a bare `<id>` for single-node and external requests, `P: <prefill id>` once the prefill probe answered, `P: <prefill id> -- D: <decode id>` once the decoder answered (`pd_vllm_id`).
+`requests.vllm_id` — the upstream response `id`s, for tracing on the vllm-ascend side — reuses the two PD forms for the ids instead of the targets: a bare `<id>` for single-node and external requests, `P: <prefill id>` once the prefill probe answered, `P: <prefill id> -- D: <decode id>` once the decoder answered (`pd_vllm_id`).
 
 ### 6.4 `router_result` grammar
 
@@ -397,7 +397,7 @@ Requests are linked to servers by string, not by foreign key. Formats, all produ
 
 ### 6.5 `external_routes` / `external_model_mappings`
 
-`external_routes` rows are a provider's API keys (issue #373): a provider is the rows sharing one `base_url` / `model_mapping_policy`, its breaker columns are updated for the whole group so every key sees one circuit, and each key carries its own `workload` (in-flight requests, the least-loaded signal), `blocked_until` (benched after an RPH 429) and a record-only `employee_no`. `external_model_mappings` is the per-model policy — provider (`policy_id`), the provider's model name, and the `mode` (`primary` / `backup` / `never`).
+`external_routes` rows are a provider's API keys: a provider is the rows sharing one `base_url` / `model_mapping_policy`, its breaker columns are updated for the whole group so every key sees one circuit, and each key carries its own `workload` (in-flight requests, the least-loaded signal), `blocked_until` (benched after an RPH 429) and a record-only `employee_no`. `external_model_mappings` is the per-model policy — provider (`policy_id`), the provider's model name, and the `mode` (`primary` / `backup` / `never`).
 
 ---
 
@@ -408,16 +408,16 @@ Requests are linked to servers by string, not by foreign key. Formats, all produ
 | Channel | What | Where |
 |---|---|---|
 | Request event log | one JSON object per line, `[YYYY-MM-DD HH:MM:SS.mmm]` prefix (project time zone), buffered per request for 0.25 s and flushed at request end | `log_path/YYYY/MM/DD/HH/MM/<request_id>.log` |
-| Python logging | ERROR+ one-line summaries (`proxy unhandled … request_id=…`) | main log; request-scoped loggers additionally write INFO-and-below to the request file only |
+| Python logging | ERROR+ one-line summaries (`proxy unhandled … request_id=…`); INFO timings for `/api/*` calls (`APITimingMiddleware`) | main log; request-scoped loggers additionally write INFO-and-below to the request file only |
 | Database | the `requests` row (§6.1) | PostgreSQL |
 
 ### 7.2 Request identity
 
-`observability/context.py` holds one contextvar: `request_id` (routes log records and events to the right file). The facade sets/clears it around a request; `Dispatch.ask()` restores the outer id after a probe. The routing probe's deadline travels on `DispatchPolicy.deadline` (`ctx.effective_deadline()`), and its breaker exemption is a property of the request's `ServerLedger` view (`RequestServerLedger`, `policy.kind is ROUTING_PROBE`) — no second contextvar.
+`observability/context.py` holds one contextvar: `request_id` (routes log records and events to the right file). The facade sets/clears it around a request; `Dispatch.ask()` restores the outer id after a probe. The routing probe's deadline travels on `DispatchPolicy.deadline` (`ctx.effective_deadline()`), and its breaker exemption is a property of the request's `ServerLedger` view (`RequestServerLedger`, `policy.kind is ROUTING_PROBE`).
 
 ### 7.3 Handlers
 
-`apps.ready()` calls `install_request_log_handlers()`, which attaches the request-file handler (filtered on "a request id is in context") and an ERROR console handler to the loggers that emit request-scoped diagnostics (`admission.gate`, `forwarding.paths.pd_disaggregation`, `route_algorithm.prefix_cache_preble`, `forwarding.facade`). Importing a module never mutates the logging hierarchy.
+`apps.ready()` calls `install_request_log_handlers()`, which attaches the request-file handler (filtered on "a request id is in context") and an ERROR console handler to the loggers that emit request-scoped diagnostics (`admission.gate`, `forwarding.paths.pd_disaggregation`, `route_algorithm.prefix_cache_preble`, `forwarding.facade`). Importing a module never mutates the logging hierarchy. `apps.ready()` also validates the `stale_processing_minutes` invariant and refuses to boot on a violation.
 
 ### 7.4 Event vocabulary
 
@@ -451,25 +451,27 @@ Requests are linked to servers by string, not by foreign key. Formats, all produ
 | `external.overflow_ratio`, `external.continuation_prefix_hit`, `external.forced_rules` | external policy: `backup` overflow threshold, continuation threshold, forced rules |
 | `external.rpm_*`, `external.rph_key_cooldown_seconds`, `external.prefix_cache_ttl_seconds` | provider 429 handling and the key-affinity entry lifetime |
 | `vip.*`, `server.vip_port` | VIP pool behaviour |
-| `router.forced_routing_sessions`, `router.auto_concurrent_limit` | auto-routing policy |
+| `router.forced_routing_sessions`, `router.auto_concurrent_limit`, `router.availability_probe_enabled`, `router.system_prompt_path` | auto-routing policy |
 | `admission.*`, `opencode.*` | admission policy |
+
+The full reference, with defaults and environment overrides, is in [Configuration](configuration.md).
 
 ---
 
 ## 9. Test design
 
-Tests run on SQLite (`USE_SQLITE_FOR_TESTS=1`) and are fast (full suite ≈ 20 s).
+Tests run on SQLite (`USE_SQLITE_FOR_TESTS=1`) and are fast (full suite ≈ 20 s). The file-by-file map is in [Tests](tests.md).
 
 | Layer | Files | What they pin |
 |---|---|---|
 | Architecture | `test_architecture.py` | every dependency rule in §3.2; `views.proxy` is admit + forward only |
 | Contracts | `test_contracts_frozen.py` | contract dataclasses are frozen; `PathResult` carries facts, never a retry decision |
 | Transport / domain | `test_forwarding_shared.py` | relay outcomes and callback ordering, `Exchange` classification, `plan_eager`, URL/deadline helpers, tap abort |
-| Path contracts | `test_pd_retry_policy.py`, `test_pd_disconnect.py`, `test_pd_repository.py`, `test_fake_success.py`, `test_context_overflow.py`, `test_pd_context_overflow.py` | driven through `tests/pd_helpers.py` (`make_pd_attempt`, `RecordingLedger`, `plan_for`): per-leg retry policy, recompute accounting, decoder release, prefix context, 4xx body logging |
+| Path contracts | `test_path_contract_matrix.py`, `test_pd_retry_policy.py`, `test_pd_disconnect.py`, `test_pd_repository.py`, `test_fake_success.py`, `test_context_overflow.py`, `test_pd_context_overflow.py` | the same scenarios through every path: per-leg retry policy, recompute accounting, decoder release, prefix context, 4xx body logging |
 | Facade seams | `test_proxy.py`, `test_proxy_unhandled_exception.py`, `test_timeout_504_policy.py`, `test_ttft_dispatch_latency.py`, `test_llm_choosing_timeout.py` | end-to-end through `ProxyService.forward` with `_perform_request` / `_route_with_retry` fakes: one terminal row per request, 504 policy, TTFT anchoring, probe budget |
-| Routing | `test_server_chooser.py`, `test_prefix_split.py`, `test_session_sticky.py`, `test_forced_session_routing.py`, `test_auto_availability_fallback.py` | chooser and auto-routing decisions |
-| External | `test_external_routing.py`, `test_external_policy.py` | policy resolution (`primary`/`backup`/`never`), the pure decision table, designed workload / overflow arithmetic, forced rules, key pool (least-loaded, blocked and inactive keys, workload accounting, stale-cleanup release, `#k<id>` targets), key affinity through the prefix cache (`k<id>` holders, no anonymous write), provider 429 handling (RPM wait/retry, RPH bench/switch, other 429s, disconnect during the wait, streaming), schema constraints, hook-1/hook-2, provider breaker, VIP gating |
+| Routing | `test_server_chooser.py`, `test_prefix_split.py`, `test_pd_chooser.py`, `test_session_sticky.py`, `test_forced_session_routing.py`, `test_auto_availability_fallback.py` | chooser and auto-routing decisions |
+| External | `test_external_routing.py`, `test_external_policy.py` | policy resolution (`primary`/`backup`/`never`), the pure decision table, designed workload / overflow arithmetic, forced rules, key pool, key affinity, provider 429 handling, schema constraints, hook-1/hook-2, provider breaker, VIP gating |
 | Data | `test_server_target.py`, `test_workload*.py`, `test_circuit_breaker*.py`, `test_requests_repository.py` | target string protocol, workload/active_tokens accounting, breaker transitions |
-| Observability | `test_request_logger.py`, `test_request_context_logging.py` | file layout, buffering, redaction, the stream-exception events and `fail_reason` (#191) |
+| Observability | `test_request_logger.py`, `test_request_context_logging.py` | file layout, buffering, redaction, the stream-exception events and `fail_reason` |
 
 To add a forwarding path: implement the `Path` protocol, register it in `ProxyService`'s path map, and add it to the path-contract matrix (same scenarios, same `PathResult` shape and ledger call sequence as the existing paths).

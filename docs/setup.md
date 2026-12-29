@@ -3,15 +3,13 @@
 ## Requirements
 
 - Python 3.11+
-- PostgreSQL with the existing schema already created (see [Database Schema](database_schema.md))
-- Redis server for prefix-cache storage
-- Upstream OpenAI-compatible LLM service
+- PostgreSQL with the schema already created (see [Database Schema](database_schema.md)); the router does not run migrations
+- Redis for the prefix cache
+- One or more OpenAI-compatible upstream services (`/v1/chat/completions`, `/v1/models`, `/v1/embeddings`)
 
-Python packages are listed in `requirements.txt`.
+Python packages are listed in `requirements.txt`; gunicorn is included.
 
-## Local Setup
-
-Create a virtual environment and install dependencies:
+## Install
 
 ```bash
 python -m venv .venv
@@ -19,66 +17,40 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-Validate that Django can load:
+## Configure
+
+Copy the sample configuration and edit the database, Redis and port sections (the local copy is git-ignored):
 
 ```bash
-python manage.py test check
+cp config.yaml config.local.yaml
+export LLM_ROUTER_CONFIG=$PWD/config.local.yaml
 ```
 
-Validate database connectivity and required tables:
+Every key and its default is listed in [Configuration](configuration.md). The most common overrides are also available as environment variables (`DB_HOST`, `DB_PORT`, `REDIS_PORT`, `HTTP_PORT`, `VIP_PORT`, …).
+
+## Prepare the database
+
+`manage.py` takes the environment name (`prod` or `test`) as its first argument; it selects the default database port (`5431` / `5432`) and is required for every command.
 
 ```bash
-python manage.py test init_db
+python manage.py test init_db                      # connectivity and the core tables
+python manage.py test check_db_schema --dry-run    # full diff against router/models.py
+python manage.py test check_db_schema --fix        # apply the DDL (run the dry-run first)
 ```
 
-Check schema presence without changing anything:
+`check_db_schema` creates missing tables, columns, constraints and indexes, drops extras the models do not declare, and recreates drifted index definitions. Indexes are created `CONCURRENTLY` on PostgreSQL.
+
+Seed the routing and serving models as described in [Auto Routing](auto_routing.md#database-setup) and register servers with `POST /api/add_server` or directly in `servers`.
+
+## Run the test suite
 
 ```bash
-python manage.py test check_db_schema --dry-run
+USE_SQLITE_FOR_TESTS=1 python -m pytest tests
 ```
 
-## Configure Auto Routing
+See [Tests](tests.md).
 
-Auto routing needs at least one routing model server and at least one target model.
-
-Minimal text setup:
-
-```sql
-INSERT INTO models (model_name, is_routing_model)
-VALUES ('router-model', TRUE);
-
-INSERT INTO models (model_name, complexity_min, complexity_max)
-VALUES
-  ('fast-model', 1, 3),
-  ('balanced-model', 4, 7),
-  ('reasoning-model', 8, 10);
-
-INSERT INTO servers (model_id, base_url, is_online)
-VALUES
-  ((SELECT id FROM models WHERE model_name = 'router-model'), 'http://router.example/v1', TRUE),
-  ((SELECT id FROM models WHERE model_name = 'fast-model'), 'http://fast.example/v1', TRUE),
-  ((SELECT id FROM models WHERE model_name = 'balanced-model'), 'http://balanced.example/v1', TRUE),
-  ((SELECT id FROM models WHERE model_name = 'reasoning-model'), 'http://reasoning.example/v1', TRUE);
-```
-
-Optional multimodal target:
-
-```sql
-INSERT INTO models (model_name, multimodal)
-VALUES ('vision-model', TRUE);
-```
-
-Optional config:
-
-```yaml
-router:
-  system_prompt_path: router/assets/router_system_prompt.md
-  auto_concurrent_limit: 8
-```
-
-See [Auto Routing](auto_routing.md) for the full model-selection sequence, cache shortcut, and fallback behavior.
-
-## Run Locally With Django Dev Server
+## Run locally with the Django dev server
 
 ```bash
 python manage.py test runserver 0.0.0.0:8001
@@ -88,53 +60,27 @@ Health check:
 
 ```bash
 curl http://localhost:8001/healthy
+# {"status": "healthy"}
 ```
 
-Expected response:
+The dev server has no `gunicorn.socket`, so client-disconnect tracking is disabled; use gunicorn to exercise that path.
 
-```json
-{"status": "healthy"}
-```
+## Run with gunicorn
 
-## Run With Gunicorn
+Gunicorn is the recommended way to run the router. Both start scripts bind two ports (HTTP and VIP), load `config.yaml` unless `LLM_ROUTER_CONFIG` is set, and bring up a local Redis when `REDIS_HOST` is local (first the systemd service for the default port, then `redis-server` under `nohup`; runtime files go to `.runtime/redis-prod` or `.runtime/redis-test`).
 
-Gunicorn is the recommended way to run the router outside local development.
+| | `./start_prod.sh` | `./start_test.sh` |
+|---|---|---|
+| HTTP port | `8001` | `9000` |
+| VIP port | `8008` | `9001` |
+| Database port | `5431` | `5432` |
+| Redis port | `6379` | `6380` |
+| Workers × threads | `8` × `64` | `1` × `8` |
+| Request log path | `/data/router_log` | `.logs/requests` |
+| Verbose request logging | off | on (`user_request` event with the full body as pretty JSON) |
+| Worker recycling | `--max-requests 3000 --max-requests-jitter 3000` | — |
 
-Production start script:
-
-```bash
-./start_prod.sh
-```
-
-Defaults:
-
-- HTTP port: `8001`
-- VIP port: `8008`
-- Redis port: `6379`
-- Database host: `localhost`
-- Database port: `5431`
-- Workers: `8`
-- Threads per worker: `64`
-
-Test start script:
-
-```bash
-./start_test.sh
-```
-
-Defaults:
-
-- HTTP port: `9000`
-- VIP port: `9001`
-- Redis port: `6380`
-- Database host: `localhost`
-- Database port: `5432`
-- Workers: `1`
-- Threads per worker: `8`
-
-Both scripts check Redis with `redis-cli ping` when `REDIS_HOST` is local. If Redis is not running, they try to start the system Redis service for the default local port, then fall back to starting `redis-server` with `nohup` on the selected `REDIS_PORT`. Runtime files for the `nohup` path are written under `.runtime/redis-prod` or `.runtime/redis-test` by default.
-
-Both scripts use `config.yaml` by default and can be overridden with environment variables:
+Both use `--worker-class gthread --timeout 3720 --graceful-timeout 3960` and log to stdout/stderr. Every value can be overridden:
 
 ```bash
 DB_HOST=127.0.0.1 \
@@ -147,13 +93,12 @@ GUNICORN_THREADS=16 \
 ./start_prod.sh
 ```
 
-`start_prod.sh` defaults request logs to `/data/router_log` and disables verbose request logging. `start_test.sh` defaults request logs to `.logs/requests`, enables verbose request logging, and writes a `user_request` event with the full request body as pretty JSON.
-
-Equivalent production Gunicorn command:
+Equivalent production command:
 
 ```bash
 gunicorn router_project.wsgi:application \
   --bind 0.0.0.0:8001 \
+  --bind 0.0.0.0:8008 \
   --workers 8 \
   --threads 64 \
   --worker-class gthread \
@@ -165,4 +110,15 @@ gunicorn router_project.wsgi:application \
   --error-logfile -
 ```
 
-The `gthread` worker is important because the router includes client-disconnect tracking designed for the Gunicorn threaded worker model. For non-stream requests, the router watches the downstream client socket and closes the upstream LLM connection when the client disconnects; vLLM should then stop the abandoned request when it observes the closed connection.
+The `gthread` worker is required: client-disconnect tracking reads the gunicorn socket and closes the upstream LLM connection when the client goes away, so the upstream stops the abandoned request when it observes the closed connection. The WSGI entrypoint validates database connectivity on boot, and `apps.ready()` refuses to start when `proxy.stale_processing_minutes` is shorter than `stream_total_timeout_seconds` plus five minutes.
+
+## First request
+
+```bash
+curl -i http://localhost:8001/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <employee-apikey>' \
+  -d '{"model":"test-model","messages":[{"role":"user","content":"hi"}]}'
+```
+
+Without an api key the request is admitted by client IP: the `ips` row is created on first sight and the department / whitelist permission chain applies (see [Configuration](configuration.md#admission) and [Database Schema](database_schema.md#core-access-tables)).
