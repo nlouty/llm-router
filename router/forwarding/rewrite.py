@@ -16,6 +16,7 @@ from router.admission.external_routes import ExternalRouteService
 from router.admission.parser import ParsedRequest
 from router.models import ExternalModelMapping
 from router.observability.request_log import append_request_log
+from router.route_algorithm.external_policy import record_key_entry
 from router.utils.token_count import count_tokens_with_latency
 
 
@@ -82,18 +83,24 @@ class Rewrite:
         if policy is None or policy.mode == ExternalModelMapping.MODE_NEVER:
             return False
         identity = ctx.identity
+        holder = self._prefix_holder(ctx, model_name)
         resolved = service.resolve(
             model_name,
-            holder=self._prefix_holder(ctx, model_name),
+            holder=holder,
             model_id=ctx.model_id,
             zone=getattr(ctx.record, "zone", None),
             employee_no=ctx.employee_no,
             department_id=getattr(identity, "department_id", None) if identity is not None else None,
         )
         if resolved is None:
+            # Stays internal: the chooser's choose() records the pair.
             return False
         key, policy, reason = resolved
-        ctx.target_override = Target.external(key, policy, ctx.model_id)
+        # The row records what the key placement reuses (issue #373): the
+        # key's own entry when the choice followed the holder, (0, None) when
+        # it is a cold / overflow / forced key — Attempt.begin writes the pair.
+        record_key_entry(ctx.selection, holder, key.id)
+        ctx.target_override = Target.external(key, policy, ctx.model_id, holder=holder)
         ctx.external_reason = reason
         return True
 

@@ -143,6 +143,18 @@ class PrefixHolder:
                     best = (order, kind, holder_id)
         return (best[1], best[2]) if best is not None else None
 
+    def key_entry(self, key_id: int | None) -> tuple[float, Any] | None:
+        """``(ratio, request_id)`` of the entry ``key_id`` holds on this prefix
+        — the pair an external placement with that key records on its row
+        (``prefix_cache`` / ``last_match``, issue #373); None when the key
+        holds nothing here. Holders are named at the best block only: every
+        key there cached the same length, so its own ratio is ``self.ratio``,
+        while a key whose entry is shorter (an earlier turn, after a key
+        change) is not named and reads as holding nothing."""
+        if key_id is None or key_id not in self.key_request_ids:
+            return None
+        return self.ratio, self.key_request_ids[key_id]
+
 
 class PrefixCachePrebleServerChooser(LeastConnectionServerChooser):
     _redis_client: redis.Redis | None = None

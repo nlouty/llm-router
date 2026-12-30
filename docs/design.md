@@ -230,8 +230,8 @@ The prefill probe uses `(prefill_connect_timeout_seconds, None)` — no read tim
 - Key choice: the holder's key when the decision follows a prefix holder that is a key, else the `external_routes` row picked least-loaded (random among ties, among the provider's active, non-blocked keys, provider circuit routable).
 - One attempt (`RetryPolicy.NEVER`), no PD. The body's `model` is rewritten to the provider name; the key's `api_key` replaces the client credential. The key's `workload` is reserved and released through the ledger like a server's; the target string names the key (`<base_url>#k<id>`).
 - Provider rate limits are absorbed inside the attempt: a 429 naming the *RPM* budget is waited out (`external.rpm_retry_delay_seconds`, at most `rpm_max_retries` times, client disconnect → 499) and retried on the same key; a 429 naming the *RPH* budget benches the key (`blocked_until`) and the attempt continues with another key — reservation handed over through the ledger, request row re-recorded with the new key's target. Other 429s surface. Rate limits never count toward the breaker.
-- Key affinity: a successful external request records its key as the holder of its prefix in the prefix cache (`on_external_response`, `k<id>` field next to the server ids, kept for `external.prefix_cache_ttl_seconds`); `prefix_holder` reads it back at the next turn. Internal server selection never reads these fields.
-- Provider breaker: 5xx and transport errors count; 4xx does not. `router_result = external:<provider>:<internal>` is persisted before the send (admission buckets and statistics rely on the prefix); the `external_route` event carries the decision `reason`. Transport failures record `external provider unreachable: …`.
+- Key affinity: a successful external request records its key as the holder of its prefix in the prefix cache (`on_external_response`, `k<id>` field next to the server ids, kept for `external.prefix_cache_ttl_seconds`); `prefix_holder` reads it back at the next turn. The chosen key's own entry is what the row's `prefix_cache` / `last_match` describe (`record_key_entry` at hook-2, re-recorded on a key switch; `(0, None)` for a key picked without affinity). Internal server selection never reads these fields.
+- Provider breaker: 5xx and transport errors count; 4xx does not. `router_result = external:<provider>:<internal>` is persisted before the send (admission buckets and statistics rely on the prefix); the `external_route` event carries the decision `reason` and the recorded `prefix_cache` / `last_match` pair. Transport failures record `external provider unreachable: …`.
 - Capacity checks (`max_tokens`, concurrency) are not applied to `primary` and forced requests: the provider enforces its own limits. `backup` requests take the internal checks before the overflow decision.
 
 ### 4.8 Auto routing (`route_algorithm/auto.py` via `Rewrite`)
@@ -285,7 +285,7 @@ The one state carrier from Dispatch to the paths. It owns the body (`ctx.body`, 
 Target.for_server(server)                 # mixed or prefiller by role
 Target.prefiller(server)                  # key "P: <server target>"
 Target.decoder(decoder, prefiller_key, recompute)   # key "<prefiller key> -- D: <decoder target>[ -- KV_TRANS_FAIL]"
-Target.external(key, policy, model_id)       # key = external_routes row (a provider API key), workload=True, retry=NEVER, breaker=ProviderBreaker, router_result="external:…", key "<base_url>#k<id>"
+Target.external(key, policy, model_id, holder)  # key = external_routes row (a provider API key), holder = the PrefixHolder it was chosen with, workload=True, retry=NEVER, breaker=ProviderBreaker, router_result="external:…", key "<base_url>#k<id>"
 ```
 
 Capability flags drive the generic code without `if kind == …` branches: `workload`, `retry` (`CONNECT_ONLY` / `NEVER`), `breaker`, `success_policy` (`IMMEDIATE` / `DEFERRED_TO_ATTEMPT` for prefillers), `context_window`, `router_result`. `key` is the exact string persisted in `requests.target_pod_ip` (see §6.3).
@@ -426,7 +426,7 @@ Requests are linked to servers by string, not by foreign key. Formats, all produ
 | lifecycle | `request_received` · `route_start` · `server_chosen` · `no_server_available` · `no_candidates` · `multi_server_route` · `timeout_budget_exceeded` · `context_overflow_output_reduction` · `server_attempt` · `fake_success` · `failure_response` · `request_context` · `stream_request_exception` · `stream_read_timeout` · `upstream_error` · `chooser_response_hook_error` · `harness_retry_new_server` |
 | prefix cache | `prefix_cache_match` · `prefix_server_chosen` |
 | PD | `pd_holders_list` · `pd_prefill_start` · `pd_prefill_success` · `pd_prefill_error` · `pd_prefill_cancelled` · `pd_decoder_pick` · `pd_decoder_chosen` · `pd_decode_response` · `pd_decode_error` · `pd_decode_success` · `pd_recompute` · `pd_recompute_limit_exceeded` · `pd_no_decoder` |
-| external | `external_route` (with the decision `reason`) · `external_rate_limited` · `external_key_switch` · `external_upstream_error` · `external_read_timeout` · `external_upstream_exception` · `prefix_holder_error` |
+| external | `external_route` (with the decision `reason` and the recorded `prefix_cache` / `last_match` pair) · `external_rate_limited` · `external_key_switch` · `external_upstream_error` · `external_read_timeout` · `external_upstream_exception` · `prefix_holder_error` |
 | other | `tokenizer_count` · `user_request` (verbose mode only, `LLM_ROUTER_VERBOSE_REQUEST_LOG=1`) |
 
 `request_context` and `user_request` are redacted: `Authorization` / `csb-token` headers are dropped and the body's `messages` are removed while tools and options are kept.

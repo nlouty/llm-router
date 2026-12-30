@@ -19,6 +19,12 @@ a request to the provider whatever the workload says; it cannot override
 The key for an external decision is the holder's key when the holder is a
 key (``PrefixHolder.latest``), else None — the caller picks the least loaded
 usable key.
+
+The decision also tells the request row what the placement reuses
+(``record_key_entry``): the chosen key's own prefix-cache entry — its match
+ratio in ``prefix_cache`` and its writer in ``last_match`` — exactly as an
+internal placement records its server's entry, so an external row says
+whether the key was chosen by prefix affinity and how much it reuses.
 """
 from __future__ import annotations
 
@@ -39,6 +45,25 @@ REASON_PRIMARY = "primary"
 REASON_FORCED = "forced"
 REASON_OVERFLOW = "overflow"
 REASON_CONTINUATION = "continuation"
+
+
+def record_key_entry(selection: Any, holder: Any | None, key_id: int | None) -> None:
+    """Write on ``selection`` the prefix-cache entry the external placement
+    with ``key_id`` reuses (issue #373): ``prefix_cache`` is the key's own
+    match ratio and ``last_match`` the request that wrote its entry — the
+    same pair, with the same meaning, that ``PrefixCachePrebleServerChooser``
+    records for an internal server. A key that holds nothing on this prefix
+    records ``(0.0, None)``: the provider prefills from scratch, whether the
+    request is new, overflowed, forced, or switched to after a 429. ``holder``
+    is the chooser's ``PrefixHolder`` (None when nothing could be read);
+    ``selection`` is the request's ``ServerSelectionContext`` (None: nothing
+    to record on)."""
+    if selection is None:
+        return
+    entry = holder.key_entry(key_id) if holder is not None else None
+    ratio, request_id = entry if entry is not None else (0.0, None)
+    selection.prefix_cache = ratio
+    selection.last_match = request_id
 
 
 def decide_external(
@@ -72,4 +97,7 @@ def decide_external(
     return ExternalDecision(False)
 
 
-__all__ = ["ExternalDecision", "decide_external", "REASON_PRIMARY", "REASON_FORCED", "REASON_OVERFLOW", "REASON_CONTINUATION"]
+__all__ = [
+    "ExternalDecision", "decide_external", "record_key_entry",
+    "REASON_PRIMARY", "REASON_FORCED", "REASON_OVERFLOW", "REASON_CONTINUATION",
+]
