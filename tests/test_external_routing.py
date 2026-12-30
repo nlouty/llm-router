@@ -32,6 +32,7 @@ from router.repositories.requests import RequestRepository
 from router.admission.checks import AdmissionService
 from router.forwarding.transport.cancellable import CancellableUpstreamRequest
 from router.admission.external_routes import ExternalRouteService
+from router.observability import request_log as request_logger
 from router.utils.target import external_key_target
 
 CLIENT_IP = "127.0.0.1"
@@ -1361,6 +1362,58 @@ class TestKeyAffinity:
         assert f"k{holder_id}" in written
         assert "None" not in written
 
+    def test_continuation_row_records_the_holder_entry(self, monkeypatch, tmp_path):
+        """The row names the prefix-cache entry the key choice followed — the
+        same (``prefix_cache``, ``last_match``) pair an internal placement
+        records — instead of the 0 / NULL every external row used to carry;
+        the ``external_route`` event carries the same pair."""
+        seed_policy(mode=ExternalModelMapping.MODE_BACKUP)
+        key = seed_key()
+        seed_internal_model("glm-5.2")
+        seed_prefix_holder(turn1(), key=key, request_id=700)
+        calls = []
+        patch_upstream(monkeypatch, calls, FakeUpstream(content=ok_body()))
+        monkeypatch.setattr(request_logger, "_LOG_PATH_CACHE", None)
+        request_logger._REQUEST_LOG_FILE_CACHE.clear()
+        monkeypatch.setitem(request_logger.APP_CONFIG, "log_path", str(tmp_path))
+
+        assert Client().post("/v1/chat/completions", data=json.dumps(turn2()), content_type="application/json").status_code == 200
+
+        record = RequestRecord.objects.last()
+        assert record.target_pod_ip == key_target(key)
+        assert record.prefix_cache > 0.5
+        assert record.last_match == 700
+        events = [json.loads(line.split("] ", 1)[1]) for line in next(tmp_path.rglob(f"{record.id}.log")).read_text().splitlines()]
+        route = next(e for e in events if e["event"] == "external_route")
+        assert route["reason"] == "continuation" and route["key_id"] == key.id
+        assert route["prefix_cache"] == round(record.prefix_cache, 4) and route["last_match"] == 700
+
+    def test_a_key_without_an_entry_records_no_entry(self, monkeypatch):
+        """A key chosen without affinity holds nothing on the prefix and the
+        row says so (0 / NULL): a new conversation, and a ``primary``
+        continuation whose latest turn ran on an internal server — the least
+        loaded key is picked, so the provider prefills from scratch."""
+        seed_policy()                                     # primary: every turn external
+        key = seed_key()
+        internal = seed_internal_model("glm-5.2")
+        calls = []
+        patch_upstream(monkeypatch, calls, FakeUpstream(content=ok_body()))
+
+        assert post_chat(turn1()).status_code == 200
+        record = RequestRecord.objects.last()
+        assert record.target_pod_ip == key_target(key)
+        assert record.prefix_cache == 0.0 and record.last_match is None
+
+        # The conversation's latest turn ran internally; a lighter key is picked.
+        lighter = seed_key(api_key="sk-emp-2")
+        ExternalRoute.objects.filter(id=key.id).update(workload=5)
+        seed_prefix_holder(turn1(), server=Server.objects.get(model_id=internal.id), request_id=800)
+        assert post_chat(turn2()).status_code == 200
+        record = RequestRecord.objects.last()
+        assert record.router_result == "external:vendor-a:glm-5.2"
+        assert record.target_pod_ip == key_target(lighter)
+        assert record.prefix_cache == 0.0 and record.last_match is None
+
     def test_internal_requests_do_not_see_key_fields(self, monkeypatch, fake_prefix_cache_redis):
         seed_policy(mode=ExternalModelMapping.MODE_BACKUP)
         key = seed_key()
@@ -1458,6 +1511,35 @@ class TestRateLimits:
         assert record.attempt_count == 2
         # Both reservations are released: the benched key's by the switch, the other's at completion.
         assert set(ExternalRoute.objects.values_list("workload", flat=True)) == {0}
+
+    def test_rph_switch_re_records_the_new_key_entry(self, monkeypatch):
+        """After a switch the row's (prefix_cache, last_match) pair describes
+        the key in use, not the benched holder: nothing when the new key holds
+        no entry on the prefix, that key's own entry when it holds one."""
+        self._seed()
+        holder = ExternalRoute.objects.get(api_key="sk-emp-1")
+        other = ExternalRoute.objects.get(api_key="sk-emp-2")
+        seed_prefix_holder(turn1(), key=holder, request_id=700)
+        calls = scripted_upstream(monkeypatch, [rate_limited("RPH"), FakeUpstream(content=ok_body())], [])
+
+        assert post_chat(turn2()).status_code == 200
+        assert authorization(calls[0]) == "Bearer sk-emp-1"           # the holder key first
+        record = RequestRecord.objects.last()
+        assert record.target_pod_ip == key_target(other) and record.attempt_count == 2
+        assert record.prefix_cache == 0.0 and record.last_match is None
+
+        # Both keys hold the conversation's latest turn: the switch lands on
+        # the other key's own entry.
+        ExternalRoute.objects.update(blocked_until=None, workload=0)
+        seed_prefix_holder(turn2(), key=holder, request_id=700)
+        seed_prefix_holder(turn2(), key=other, request_id=600)
+        calls = scripted_upstream(monkeypatch, [rate_limited("RPH"), FakeUpstream(content=ok_body())], [])
+
+        assert post_chat(turn2()).status_code == 200
+        assert authorization(calls[0]) == "Bearer sk-emp-1"
+        record = RequestRecord.objects.last()
+        assert record.target_pod_ip == key_target(other)
+        assert record.prefix_cache > 0.5 and record.last_match == 600
 
     def test_benched_key_is_skipped_by_later_requests(self, monkeypatch):
         self._seed()

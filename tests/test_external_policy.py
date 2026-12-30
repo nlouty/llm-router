@@ -19,7 +19,9 @@ from router.route_algorithm.external_policy import (
     REASON_OVERFLOW,
     REASON_PRIMARY,
     decide_external,
+    record_key_entry,
 )
+from router.route_algorithm.base import ServerSelectionContext
 from router.route_algorithm.prefix_cache_preble import (
     PrefixHolder,
     external_key_field,
@@ -175,6 +177,29 @@ class TestPrefixHolder:
         assert PrefixHolder(server_request_ids={7: 5}, key_request_ids={3: 5}).latest() == ("server", 7)
         assert PrefixHolder(server_request_ids={7: None}, key_request_ids={3: 1}).latest() == ("key", 3)
         assert rid_order(None) == -1.0 and rid_order(True) == -1.0 and rid_order("9") == -1.0
+
+    def test_key_entry_is_the_pair_a_key_placement_records(self):
+        holder = PrefixHolder(ratio=0.8, server_request_ids={7: 100}, key_request_ids={3: 101})
+        assert holder.key_entry(3) == (0.8, 101)
+        assert holder.key_entry(7) is None            # a server id is not a key
+        assert holder.key_entry(None) is None
+        assert PrefixHolder().key_entry(3) is None
+
+    def test_record_key_entry_writes_the_chosen_keys_own_entry(self):
+        selection = ServerSelectionContext(
+            request_id=1, ip_id=None, model_id=1, model_name="m", path="chat/completions",
+            method="POST", is_stream=False, body=b"",
+        )
+        holder = PrefixHolder(ratio=0.8, key_request_ids={3: 101})
+        record_key_entry(selection, holder, 3)
+        assert (selection.prefix_cache, selection.last_match) == (0.8, 101)
+        # Another key, or nothing cached: the provider prefills from scratch.
+        selection.prefix_cache, selection.last_match = 0.9, 5
+        record_key_entry(selection, holder, 4)
+        assert (selection.prefix_cache, selection.last_match) == (0.0, None)
+        record_key_entry(selection, None, 3)
+        assert (selection.prefix_cache, selection.last_match) == (0.0, None)
+        record_key_entry(None, holder, 3)             # nothing to record on
 
 
 class TestForcedRules:

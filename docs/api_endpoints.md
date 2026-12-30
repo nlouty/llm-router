@@ -55,7 +55,7 @@ curl -i http://localhost:8001/v1/chat/completions \
   -d '{"model":"auto","messages":[{"role":"user","content":"Summarize this design risk"}]}'
 ```
 
-Per attempt the router records on the `requests` row: `target_pod_ip` (selected server target string), `attempt_count`, `prefix_cache` (match ratio of the recorded prefix-cache entry) and `last_match` (the request id whose cached entry produced `prefix_cache`). Prefix-cache metadata is written only after a successful upstream response. Candidates are filtered by model, VIP pool, online state, soft delete and circuit-breaker state — never by estimated request size (`servers.context_window` only gates the context-overflow retry). See [Database Schema](database_schema.md#requests).
+Per attempt the router records on the `requests` row: `target_pod_ip` (selected server target string, or `<base_url>#k<id>` for a provider key), `attempt_count`, `prefix_cache` (match ratio of the recorded prefix-cache entry) and `last_match` (the request id whose cached entry produced `prefix_cache`) — for an external request, the chosen key's own entry, or `0` / `NULL` when the key was not picked by prefix affinity. The pair is written at dispatch; the cache entries it describes are written only after a successful upstream response. Candidates are filtered by model, VIP pool, online state, soft delete and circuit-breaker state — never by estimated request size (`servers.context_window` only gates the context-overflow retry). See [Database Schema](database_schema.md#requests).
 
 ### `GET /v1/models`
 

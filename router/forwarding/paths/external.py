@@ -20,7 +20,10 @@ Two things live inside the attempt (issue #373):
 * **Key affinity.** A successful request records its key as the holder of the
   request's prefix in the prefix cache (``on_external_response``), so the
   conversation's next turn is sent with the same key — the provider routes by
-  prefix cache per key.
+  prefix cache per key. The key chosen by that affinity is what the request
+  row's ``prefix_cache`` / ``last_match`` describe (``record_key_entry`` at
+  hook-2, re-recorded here on a key switch): a cold, overflowed, forced or
+  switched-to key holds nothing on the prefix and records (0, None).
 """
 from __future__ import annotations
 
@@ -38,6 +41,7 @@ from router.forwarding.domain.outcomes import FailurePolicy, extract_fail_reason
 from router.forwarding.domain.usage import usage_and_id_from_json
 from router.observability import events
 from router.observability.request_log import append_request_log
+from router.route_algorithm.external_policy import record_key_entry
 
 logger = logging.getLogger(__name__)
 
@@ -171,13 +175,17 @@ class External:
         over (release the old key, reserve the new one — the attempt's own
         final release then frees exactly the key in use), the request row
         names the new target, and the exchange is rebound so the next send
-        carries the new credential."""
+        carries the new credential. The row's (prefix_cache, last_match) pair
+        is re-recorded for the new key (issue #373): the entry it reuses is
+        its own, not the benched key's — usually nothing, so the provider
+        prefills from scratch."""
         ctx, old_target = attempt.ctx, attempt.target
-        new_target = Target.external(new_key, old_target.mapping, old_target.model_id)
+        new_target = Target.external(new_key, old_target.mapping, old_target.model_id, holder=old_target.holder)
         ctx.state.attempts += 1
         ctx.state.last_target_pod_ip = new_target.key
         ctx.state.last_server = new_target.server
         selection = ctx.selection
+        record_key_entry(selection, old_target.holder, new_key.id)
         ctx.ledger.record_attempt(
             new_target.key,
             ctx.state.attempts,
@@ -212,6 +220,7 @@ class External:
     @staticmethod
     def _log_route(attempt: Attempt) -> None:
         target, ctx = attempt.target, attempt.ctx
+        selection = ctx.selection
         append_request_log(ctx.request_id, json.dumps({
             "event": "external_route",
             "request_id": ctx.request_id,
@@ -221,6 +230,8 @@ class External:
             "internal_model": target.mapping.internal_model_name,
             "external_model": target.mapping.external_model_name,
             "reason": ctx.external_reason,
+            "prefix_cache": round(getattr(selection, "prefix_cache", 0.0) or 0.0, 4),
+            "last_match": getattr(selection, "last_match", None),
             "stream": bool(ctx.is_stream),
         }, ensure_ascii=False))
 

@@ -230,8 +230,8 @@ prefill 探针使用 `(prefill_connect_timeout_seconds, None)`——没有读超
 - 密钥选择：决策跟随的前缀持有者是密钥时用该密钥，否则从供应商处于活跃、未封锁、熔断可路由的密钥中按最少负载（并列随机）选 `external_routes` 行。
 - 单次尝试（`RetryPolicy.NEVER`），无 PD。请求体的 `model` 改写为供应商名；密钥的 `api_key` 替换客户端凭证。密钥的 `workload` 与服务器一样经账本预留/释放；目标串记下密钥（`<base_url>#k<id>`）。
 - 供应商限流在尝试内消化：429 指明 *RPM* 预算 → 等待 `external.rpm_retry_delay_seconds`（最多 `rpm_max_retries` 次，客户端断连 → 499）后用同一密钥重试；429 指明 *RPH* 预算 → 封锁该密钥（`blocked_until`），尝试改用另一把密钥——预留经账本移交，请求行以新密钥的目标串重新记录。其他 429 直接透出。限流从不计入熔断。
-- 密钥亲和：外部请求成功后把其密钥记为该前缀的持有者（`on_external_response`，与服务器 id 并列的 `k<id>` 字段，保留 `external.prefix_cache_ttl_seconds`）；下一轮由 `prefix_holder` 读回。内部服务器选择从不读这些字段。
-- 供应商熔断：5xx 与传输错误计入，4xx 不计。`router_result = external:<provider>:<internal>` 在发送前持久化（准入分桶与统计依赖该前缀）；`external_route` 事件带上决策 `reason`。传输失败记录 `external provider unreachable: …`。
+- 密钥亲和：外部请求成功后把其密钥记为该前缀的持有者（`on_external_response`，与服务器 id 并列的 `k<id>` 字段，保留 `external.prefix_cache_ttl_seconds`）；下一轮由 `prefix_holder` 读回。请求行的 `prefix_cache` / `last_match` 描述所选密钥自己的条目（hook-2 处 `record_key_entry`，密钥切换时重新记录；无亲和选出的密钥记 `(0, None)`）。内部服务器选择从不读这些字段。
+- 供应商熔断：5xx 与传输错误计入，4xx 不计。`router_result = external:<provider>:<internal>` 在发送前持久化（准入分桶与统计依赖该前缀）；`external_route` 事件带上决策 `reason` 与记录的 `prefix_cache` / `last_match` 对。传输失败记录 `external provider unreachable: …`。
 - `primary` 与强制请求不做容量检查（`max_tokens`、并发）：供应商执行自己的限制。`backup` 请求先过内部检查再决定是否溢出。
 
 ### 4.8 Auto 路由（`route_algorithm/auto.py`，经 `Rewrite`）
@@ -285,7 +285,7 @@ class AdmittedRequest:
 Target.for_server(server)                 # 按角色得到 mixed 或 prefiller
 Target.prefiller(server)                  # key "P: <server target>"
 Target.decoder(decoder, prefiller_key, recompute)   # key "<prefiller key> -- D: <decoder target>[ -- KV_TRANS_FAIL]"
-Target.external(key, policy, model_id)       # key = external_routes 行（供应商密钥），workload=True, retry=NEVER, breaker=ProviderBreaker, router_result="external:…", key "<base_url>#k<id>"
+Target.external(key, policy, model_id, holder)  # key = external_routes 行（供应商密钥），holder = 选它时所依据的 PrefixHolder，workload=True, retry=NEVER, breaker=ProviderBreaker, router_result="external:…", key "<base_url>#k<id>"
 ```
 
 能力位让通用代码无需 `if kind == …` 分支：`workload`、`retry`（`CONNECT_ONLY` / `NEVER`）、`breaker`、`success_policy`（prefiller 用 `DEFERRED_TO_ATTEMPT`）、`context_window`、`router_result`。`key` 是持久化到 `requests.target_pod_ip` 的精确字符串（见 §6.3）。
@@ -426,7 +426,7 @@ ProxyService().ask(ctx, routing_model, payload, timeout=None) -> ProbeResponse  
 | 生命周期 | `request_received` · `route_start` · `server_chosen` · `no_server_available` · `no_candidates` · `multi_server_route` · `timeout_budget_exceeded` · `context_overflow_output_reduction` · `server_attempt` · `fake_success` · `failure_response` · `request_context` · `stream_request_exception` · `stream_read_timeout` · `upstream_error` · `chooser_response_hook_error` · `harness_retry_new_server` |
 | 前缀缓存 | `prefix_cache_match` · `prefix_server_chosen` |
 | PD | `pd_holders_list` · `pd_prefill_start` · `pd_prefill_success` · `pd_prefill_error` · `pd_prefill_cancelled` · `pd_decoder_pick` · `pd_decoder_chosen` · `pd_decode_response` · `pd_decode_error` · `pd_decode_success` · `pd_recompute` · `pd_recompute_limit_exceeded` · `pd_no_decoder` |
-| 外部 | `external_route`（含决策 `reason`）· `external_rate_limited` · `external_key_switch` · `external_upstream_error` · `external_read_timeout` · `external_upstream_exception` · `prefix_holder_error` |
+| 外部 | `external_route`（含决策 `reason` 与记录的 `prefix_cache` / `last_match` 对）· `external_rate_limited` · `external_key_switch` · `external_upstream_error` · `external_read_timeout` · `external_upstream_exception` · `prefix_holder_error` |
 | 其他 | `tokenizer_count` · `user_request`（仅 verbose 模式，`LLM_ROUTER_VERBOSE_REQUEST_LOG=1`） |
 
 `request_context` 与 `user_request` 经脱敏：丢弃 `Authorization` / `csb-token` 头，移除请求体的 `messages`，保留 tools 与其他选项。

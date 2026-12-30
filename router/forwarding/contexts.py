@@ -97,6 +97,7 @@ class Target:
     server: Any = None                 # MIXED / PREFILLER / DECODER: the servers row
     route: Any = None                  # EXTERNAL: the external_routes row — the provider API key used
     mapping: Any = None                # EXTERNAL: the external_model_mappings row (the model's policy)
+    holder: Any = None                 # EXTERNAL: the chooser's PrefixHolder the key was chosen with (issue #373)
     context_window: int | None = None
     group_id: str | None = None
     model_id: int | None = None
@@ -159,11 +160,13 @@ class Target:
         )
 
     @classmethod
-    def external(cls, key: Any, policy: Any, model_id: int | None) -> "Target":
+    def external(cls, key: Any, policy: Any, model_id: int | None, holder: Any = None) -> "Target":
         """``key``: the ``external_routes`` row (one provider API key);
-        ``policy``: the ``external_model_mappings`` row. ``key`` of the target
-        is ``<base_url>#k<id>`` so the request row names the key that served
-        it (workload accounting, stale cleanup)."""
+        ``policy``: the ``external_model_mappings`` row; ``holder``: the
+        chooser's ``PrefixHolder`` the key was chosen with (None when nothing
+        was cached or read). ``key`` of the target is ``<base_url>#k<id>`` so
+        the request row names the key that served it (workload accounting,
+        stale cleanup)."""
         from types import SimpleNamespace
 
         # A server-shaped stand-in so ``build_upstream_headers`` swaps the
@@ -180,6 +183,7 @@ class Target:
             server=stand_in,
             route=key,
             mapping=policy,
+            holder=holder,
             model_id=model_id,
             workload=True,
             retry=RetryPolicy.NEVER,
