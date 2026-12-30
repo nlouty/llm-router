@@ -503,7 +503,9 @@ class TestVIPPortIPGate:
         )
 
         assert response.status_code == 400
-        assert response.json()["error"]["message"] == "Model unknown-model is not supported."
+        assert response.json()["error"]["message"] == (
+            "Model unknown-model is not supported. Currently supported models: none."
+        )
 
 
 # -------- release_vip_cooldowns command --------

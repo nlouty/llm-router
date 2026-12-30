@@ -20,7 +20,9 @@ def test_deprecated_model_returns_400():
     
     assert response.status_code == 400
     data = response.json()
-    assert data["error"]["message"] == "This model is deprecated. Please use model-v2."
+    assert data["error"]["message"] == (
+        "This model is deprecated. Please use model-v2. Currently supported models: none."
+    )
     assert data["error"]["type"] == "invalid_request_error"
     
     # Verify fail_reason in DB matches
@@ -205,7 +207,9 @@ def test_unknown_model_returns_400():
 
     assert response.status_code == 400
     data = response.json()
-    assert data["error"]["message"] == f"Model {input_model_name} is not supported."
+    assert data["error"]["message"] == (
+        f"Model {input_model_name} is not supported. Currently supported models: none."
+    )
     assert data["error"]["type"] == "invalid_request_error"
 
     from router.models import RequestRecord
@@ -226,7 +230,37 @@ def test_small_unknown_model_returns_400_even_with_routing_server():
     )
 
     assert response.status_code == 400
-    assert response.json()["error"]["message"] == "Model unknown-model is not supported."
+    assert response.json()["error"]["message"] == (
+        "Model unknown-model is not supported. Currently supported models: router-model."
+    )
+
+
+@pytest.mark.django_db
+def test_unknown_and_deprecated_messages_list_supported_models():
+    Model.objects.create(model_name="supported-a")  # no online server -> not served
+    supported_b = Model.objects.create(model_name="supported-b")
+    Server.objects.create(model_id=supported_b.id, base_url="http://b.example", is_online=True)
+    deprecated = Model.objects.create(model_name="legacy", deprecation="legacy is retired.")
+    Server.objects.create(model_id=deprecated.id, base_url="http://legacy.example", is_online=True)
+
+    client = Client()
+    unknown = client.post(
+        "/v1/chat/completions",
+        data=json.dumps({"model": "nope"}),
+        content_type="application/json",
+    )
+    assert unknown.json()["error"]["message"] == (
+        "Model nope is not supported. Currently supported models: supported-b, legacy."
+    )
+
+    deprecated_response = client.post(
+        "/v1/chat/completions",
+        data=json.dumps({"model": "legacy"}),
+        content_type="application/json",
+    )
+    assert deprecated_response.json()["error"]["message"] == (
+        "legacy is retired. Currently supported models: supported-b, legacy."
+    )
 
 
 @pytest.mark.django_db

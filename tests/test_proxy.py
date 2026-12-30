@@ -1949,7 +1949,9 @@ def test_deprecated_model_blocks_normal_user_but_serves_vip(monkeypatch):
         content_type="application/json",
     )
     assert normal_response.status_code == 400
-    assert normal_response.json()["error"]["message"] == "glm-5 is deprecated, please use glm-6."
+    assert normal_response.json()["error"]["message"] == (
+        "glm-5 is deprecated, please use glm-6. Currently supported models: glm-5."
+    )
 
     # VIP port: the VIP user is let through to the model's own servers.
     def fake_request(self_inner, method, url, **kwargs):

@@ -116,6 +116,13 @@ def vip_port_closed_message(request) -> str:
     return f"Port {vip_port} is closed, please use port {normal_port}"
 
 
+def supported_models_message() -> str:
+    """English suffix listing the models currently served (model_online_list)."""
+    names = [model.model_name for model in ModelRepository.list_served()]
+    supported = ", ".join(names) if names else "none"
+    return f"Currently supported models: {supported}."
+
+
 def models_capability_response(request, ip, identity, is_vip_channel: bool) -> JsonResponse:
     from router.admission.catalog import ModelCatalogService
 
@@ -260,12 +267,12 @@ class AdmissionGate:
 
             if external_policy is None:
                 if input_model_name and not input_is_auto and model is None:
-                    message = f"Model {input_model_name} is not supported."
+                    message = f"Model {input_model_name} is not supported. {supported_models_message()}"
                     RequestRepository.create_blocked(ip.id, 0, parsed.stream, user_agent, 400, message, user_ip_id=identity.user_ip_id, estimate_tokens=parsed.estimated_full_body_tokens, zone=zone)
                     return error_response(400, message, "invalid_request_error")
 
                 if model and model.deprecation and not vip_channel:
-                    message = model.deprecation
+                    message = f"{model.deprecation} {supported_models_message()}"
                     RequestRepository.create_blocked(ip.id, model.id, parsed.stream, user_agent, 400, message, user_ip_id=identity.user_ip_id, estimate_tokens=parsed.estimated_full_body_tokens, zone=zone)
                     return error_response(400, message, "invalid_request_error")
 
