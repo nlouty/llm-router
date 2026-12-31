@@ -287,27 +287,14 @@ class Dispatch:
         set_request_id(ctx.request_id)
         try:
             if ctx.target_override is None:
-                append_request_log(ctx.request_id, json.dumps({
-                    "event": "route_start",
-                    "candidates": [
-                        {"id": s.id, "base_url": s.base_url, "role": getattr(s, "role", "mixed") or "mixed"}
-                        for s in candidates
-                    ],
-                    "max_attempts": ctx.policy.max_attempts,
-                    "stream": ctx.is_stream,
-                }, ensure_ascii=False))
+                self._log_route_start(ctx)
             # Absolute timeout budget: once the applicable timeout has
             # elapsed, the request must end as a 504 regardless of the last
             # failure (issue #198). llm-choosing requests carry a short
             # absolute deadline; each attempt's socket timeouts are clamped
             # to the remaining budget (RequestContext.*_timeout).
             request_started = time.monotonic()
-            loop_top_deadline = ctx.effective_deadline()
-            if loop_top_deadline is not None:
-                deadline = loop_top_deadline
-            else:
-                budget = ctx.timeouts.stream_total if ctx.is_stream else ctx.timeouts.normal_read
-                deadline = request_started + budget
+            loop_top_deadline, deadline = self._absolute_deadline(ctx, request_started)
             while state.attempts < ctx.policy.max_attempts:
                 if ctx.disconnect.disconnect_event.is_set():
                     # The client is gone: nothing this loop can produce will
@@ -315,86 +302,129 @@ class Dispatch:
                     # attempts (issue #323).
                     return self._client_closed(ctx)
                 if loop_top_deadline is not None and time.monotonic() >= deadline:
-                    state.last_status = 504
-                    state.last_reason = "Gateway Timeout"
-                    append_request_log(ctx.request_id, json.dumps({
-                        "event": "timeout_budget_exceeded",
-                        "elapsed_ms": int((time.monotonic() - request_started) * 1000),
-                        "attempts": state.attempts,
-                    }, ensure_ascii=False))
+                    self._log_timeout_budget_exceeded(ctx, request_started, time.monotonic())
                     break
                 if ctx.target_override is not None:
                     target = ctx.target_override
                 else:
-                    server = ctx.effective_chooser().choose(candidates, ctx.selection, state.attempted_server_ids)
-                    if server is None:
-                        append_request_log(ctx.request_id, json.dumps({
-                            "event": "no_server_available",
-                            "attempts_exhausted": True,
-                        }, ensure_ascii=False))
+                    target = self._choose_target(ctx, candidates)
+                    if target is None:
                         break
-                    append_request_log(ctx.request_id, json.dumps({
-                        "event": "server_chosen",
-                        "server_id": server.id,
-                        "base_url": server.base_url,
-                        "role": getattr(server, "role", "mixed") or "mixed",
-                        "group_id": getattr(server, "group_id", None),
-                        "workload": int(getattr(server, "workload", 0) or 0),
-                        "active_tokens": float(getattr(server, "active_tokens", 0.0) or 0.0),
-                        "attempt": state.attempts + 1,
-                    }, ensure_ascii=False))
-                    target = Target.for_server(server)
 
-                result = self.proxy.attempt(ctx, target)
-
-                if result.response is not None:
-                    streaming_response = result.streaming
-                    return result.response
-                if result.candidates_override is not None:
-                    candidates = result.candidates_override
-                if result.body_override is not None:
-                    ctx.rewrite_body(result.body_override)
-                if result.retry is None:
+                response, streaming_response, candidates, stop = self._attempt_round(
+                    ctx, target, candidates, deadline, request_started
+                )
+                if response is not None:
+                    return response
+                if stop:
                     break
-                if result.retry.hint is RetryHint.CONTEXT_OVERFLOW:
-                    # Retry on a same-model server with a strictly larger
-                    # context window; the router never switches models on
-                    # overflow (issue #224). With no larger window left, step
-                    # the output-token budget down the configured ladder
-                    # (issue #306); once that is exhausted the real upstream
-                    # error surfaces.
-                    higher = self.larger_window_candidates(
-                        ctx.path, ctx.model, ctx.served_as_vip, result.retry.failed_context_window
-                    )
-                    if higher:
-                        candidates = higher
-                    elif result.retry.allow_output_reduction:
-                        reduced = self._overflow_reduction(ctx)
-                        if reduced is None:
-                            break
-                        candidates = reduced
-                    else:
-                        # The path declared the ladder useless for this
-                        # overflow (PD's max_tokens=1 prefill probe): surface
-                        # the real upstream error.
-                        break
-                now = time.monotonic()
-                if now >= deadline:
-                    state.last_status = 504
-                    state.last_reason = "Gateway Timeout"
-                    append_request_log(ctx.request_id, json.dumps({
-                        "event": "timeout_budget_exceeded",
-                        "elapsed_ms": int((now - request_started) * 1000),
-                        "attempts": state.attempts,
-                    }, ensure_ascii=False))
-                    break
-                continue
             return self._exhausted(ctx)
         finally:
             if not streaming_response:
                 ctx.disconnect.close()
             flush_request_log(ctx.request_id)
             clear_request_id()
+
+    @staticmethod
+    def _log_route_start(ctx: RequestContext) -> None:
+        append_request_log(ctx.request_id, json.dumps({
+            "event": "route_start",
+            "candidates": [
+                {"id": s.id, "base_url": s.base_url, "role": getattr(s, "role", "mixed") or "mixed"}
+                for s in ctx.candidates
+            ],
+            "max_attempts": ctx.policy.max_attempts,
+            "stream": ctx.is_stream,
+        }, ensure_ascii=False))
+
+    @staticmethod
+    def _absolute_deadline(ctx: RequestContext, request_started: float) -> tuple[float | None, float]:
+        """``(configured deadline or None, effective deadline)``: the request's own
+        absolute deadline when it carries one (llm-choosing), else the start time
+        plus the applicable total budget. Only a configured deadline is re-checked
+        at the loop top."""
+        configured = ctx.effective_deadline()
+        if configured is not None:
+            return configured, configured
+        budget = ctx.timeouts.stream_total if ctx.is_stream else ctx.timeouts.normal_read
+        return None, request_started + budget
+
+    @staticmethod
+    def _log_timeout_budget_exceeded(ctx: RequestContext, request_started: float, now: float) -> None:
+        """The absolute budget is spent: the request ends as a 504 whatever the
+        last failure was (issue #198)."""
+        ctx.state.last_status = 504
+        ctx.state.last_reason = "Gateway Timeout"
+        append_request_log(ctx.request_id, json.dumps({
+            "event": "timeout_budget_exceeded",
+            "elapsed_ms": int((now - request_started) * 1000),
+            "attempts": ctx.state.attempts,
+        }, ensure_ascii=False))
+
+    def _choose_target(self, ctx: RequestContext, candidates: list) -> Target | None:
+        """The chooser's next server as a Target, with the server_chosen log;
+        ``None`` (logged as no_server_available) when nothing is left."""
+        server = ctx.effective_chooser().choose(candidates, ctx.selection, ctx.state.attempted_server_ids)
+        if server is None:
+            append_request_log(ctx.request_id, json.dumps({
+                "event": "no_server_available",
+                "attempts_exhausted": True,
+            }, ensure_ascii=False))
+            return None
+        append_request_log(ctx.request_id, json.dumps({
+            "event": "server_chosen",
+            "server_id": server.id,
+            "base_url": server.base_url,
+            "role": getattr(server, "role", "mixed") or "mixed",
+            "group_id": getattr(server, "group_id", None),
+            "workload": int(getattr(server, "workload", 0) or 0),
+            "active_tokens": float(getattr(server, "active_tokens", 0.0) or 0.0),
+            "attempt": ctx.state.attempts + 1,
+        }, ensure_ascii=False))
+        return Target.for_server(server)
+
+    def _attempt_round(
+        self, ctx: RequestContext, target: Target, candidates: list, deadline: float, request_started: float
+    ) -> tuple[HttpResponse | None, bool, list, bool]:
+        """One attempt on ``target``: returns ``(response to deliver now or None,
+        whether it streams, candidates for the next round, stop)``. ``stop`` is
+        set when the attempt is terminal or the budget ran out."""
+        result = self.proxy.attempt(ctx, target)
+        if result.response is not None:
+            return result.response, result.streaming, candidates, False
+        if result.candidates_override is not None:
+            candidates = result.candidates_override
+        if result.body_override is not None:
+            ctx.rewrite_body(result.body_override)
+        if result.retry is None:
+            return None, False, candidates, True
+        if result.retry.hint is RetryHint.CONTEXT_OVERFLOW:
+            retry_candidates = self._overflow_candidates(ctx, result.retry)
+            if retry_candidates is None:
+                return None, False, candidates, True
+            candidates = retry_candidates
+        now = time.monotonic()
+        if now >= deadline:
+            self._log_timeout_budget_exceeded(ctx, request_started, now)
+            return None, False, candidates, True
+        return None, False, candidates, False
+
+    def _overflow_candidates(self, ctx: RequestContext, retry) -> list | None:
+        """Candidates for a context-overflow retry: the router never switches
+        models on overflow (issue #224), so first a same-model server with a
+        strictly larger context window; with no larger window left, the
+        output-token budget steps down the configured ladder (issue #306) when
+        the path allows it. ``None`` means the real upstream error surfaces:
+        the ladder is exhausted, or the path declared it useless for this
+        overflow (PD's max_tokens=1 prefill probe)."""
+        higher = self.larger_window_candidates(
+            ctx.path, ctx.model, ctx.served_as_vip, retry.failed_context_window
+        )
+        if higher:
+            return higher
+        if retry.allow_output_reduction:
+            return self._overflow_reduction(ctx)
+        return None
 
     # ------------------------------------------------------------------
     # overflow ladder (today: _overflow_reduction_retry)

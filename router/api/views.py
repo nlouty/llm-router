@@ -4,6 +4,7 @@ import csv
 import json
 import logging
 from collections import defaultdict
+from datetime import datetime
 from pathlib import Path
 
 import requests as http_requests
@@ -25,6 +26,7 @@ from router.api.stats import (
     format_bucket,
     latency_boxplot,
     latency_percentile_map,
+    parse_beijing_datetime,
     parse_time_range,
 )
 from router.models import Model, Server, ServerOperation
@@ -42,32 +44,13 @@ logger = logging.getLogger(__name__)
 
 @require_http_methods(["POST"])
 def register_apikey(request):
-    try:
-        data = json.loads(request.body.decode("utf-8") or "{}")
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return _bad_request("invalid JSON body")
-
-    if not isinstance(data, dict):
-        return _bad_request("JSON body must be an object")
-
-    apikey = data.get("apikey")
-    employee_no = data.get("employee_no")
-    if not isinstance(apikey, str) or not apikey.strip():
-        return _bad_request("apikey is required")
-    if not isinstance(employee_no, str) or not employee_no.strip():
-        return _bad_request("employee_no is required")
-
-    apikey = apikey.strip()
-    employee_no = employee_no.strip()
-    if len(apikey) > 255:
-        return _bad_request("apikey must be at most 255 characters")
-    if len(employee_no) > 50:
-        return _bad_request("employee_no must be at most 50 characters")
+    parsed = _parse_registration(request)
+    if isinstance(parsed, JsonResponse):
+        return parsed
+    apikey, employee_no = parsed
 
     if UserIPRepository.get_active_apikey_by_employee_no(employee_no):
-        return JsonResponse(
-            {"code": 409, "error": "employee already has an active apikey"}, status=409
-        )
+        return _api_error(409, "employee already has an active apikey")
 
     # Key-string check before any write: the apikey namespace is global
     # (uniq_user_ips_nonempty_apikey spans every row, invalidated or not). A
@@ -78,26 +61,7 @@ def register_apikey(request):
     # key's ownership.
     existing = UserIPRepository.get_any_by_apikey(apikey)
     if existing is not None:
-        if existing.employee_no.lower() != employee_no.lower():
-            return JsonResponse(
-                {"code": 409, "error": "apikey is already registered to another employee"}, status=409
-            )
-        UserIPRepository.reactivate(existing)
-        if not AdmissionService.verify_apikey_registration(existing):
-            UserIPRepository.deactivate_apikey_by_employee_no(employee_no)
-            return JsonResponse(
-                {"code": 403, "error": "department is not allowed and employee is not whitelisted"},
-                status=403,
-            )
-        return JsonResponse(
-            {
-                "code": 200,
-                "message": "success",
-                "data": {
-                    "employee_no": employee_no,
-                },
-            }
-        )
+        return _reregister_existing_apikey(existing, employee_no)
 
     # Whitelisted employees bypass CMDB: CMDB sometimes fails to resolve a
     # department, and a whitelist entry (while unexpired) is enough to trust
@@ -107,46 +71,79 @@ def register_apikey(request):
     whitelist_row = WhitelistRepository.get_active_by_employee_no(employee_no)
     if whitelist_row is not None:
         UserIPRepository.create_or_update_apikey(
-            apikey,
-            employee_no,
-            user_name=whitelist_row.user_name,
-            department_id=0,
+            apikey, employee_no, user_name=whitelist_row.user_name, department_id=0
         )
-        return JsonResponse(
-            {
-                "code": 200,
-                "message": "success",
-                "data": {
-                    "employee_no": employee_no,
-                },
-            }
-        )
+        return _registration_ok(employee_no)
 
+    return _register_apikey_via_cmdb(apikey, employee_no)
+
+
+def _parse_registration(request) -> tuple[str, str] | JsonResponse:
+    """The stripped ``(apikey, employee_no)`` of a registration request, or the error response."""
+    try:
+        data = json.loads(request.body.decode("utf-8") or "{}")
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return _bad_request("invalid JSON body")
+    if not isinstance(data, dict):
+        return _bad_request("JSON body must be an object")
+    apikey = data.get("apikey")
+    employee_no = data.get("employee_no")
+    if not isinstance(apikey, str) or not apikey.strip():
+        return _bad_request("apikey is required")
+    if not isinstance(employee_no, str) or not employee_no.strip():
+        return _bad_request("employee_no is required")
+    apikey = apikey.strip()
+    employee_no = employee_no.strip()
+    if len(apikey) > 255:
+        return _bad_request("apikey must be at most 255 characters")
+    if len(employee_no) > 50:
+        return _bad_request("employee_no must be at most 50 characters")
+    return apikey, employee_no
+
+
+def _reregister_existing_apikey(existing, employee_no: str) -> JsonResponse:
+    """A key string that already exists: revive the row when its own employee
+    re-registers, refuse a coincidental collision owned by someone else."""
+    if existing.employee_no.lower() != employee_no.lower():
+        return _api_error(409, "apikey is already registered to another employee")
+    UserIPRepository.reactivate(existing)
+    return _finish_registration(existing, employee_no)
+
+
+def _register_apikey_via_cmdb(apikey: str, employee_no: str) -> JsonResponse:
+    """CMDB resolves and stores the key's department; the router then decides on admission."""
     try:
         CMDBService().fetch_and_save_apikey(apikey, employee_no)
     except NotImplementedError:
-        return JsonResponse({"code": 404, "error": "API key registration is not implemented"}, status=404)
+        return _api_error(404, "API key registration is not implemented")
     except LookupError:
-        return JsonResponse({"code": 404, "error": "employee_no not found"}, status=404)
-    except Exception:
+        return _api_error(404, "employee_no not found")
+    except Exception:  # noqa: BLE001
         logger.exception("CMDB API key registration failed for employee %s", employee_no)
-        return JsonResponse({"code": 502, "error": "CMDB API key registration failed"}, status=502)
-
-    # CMDB only reports the department; whether that department may use the
-    # router is decided here. A denied department with no whitelist entry
-    # leaves the key stored but invalid (refused by the proxy).
+        return _api_error(502, "CMDB API key registration failed")
     user_ip = UserIPRepository.get_active_apikey_by_employee_no(employee_no)
     if user_ip is None:
         logger.error("CMDB registered no apikey row for employee %s", employee_no)
-        return JsonResponse({"code": 502, "error": "CMDB API key registration failed"}, status=502)
+        return _api_error(502, "CMDB API key registration failed")
+    return _finish_registration(user_ip, employee_no)
 
+
+def _finish_registration(user_ip, employee_no: str) -> JsonResponse:
+    """Admission verdict for a stored key: a denied department with no whitelist
+    entry leaves the key stored but invalid (refused by the proxy)."""
     if not AdmissionService.verify_apikey_registration(user_ip):
         UserIPRepository.deactivate_apikey_by_employee_no(employee_no)
-        return JsonResponse(
-            {"code": 403, "error": "department is not allowed and employee is not whitelisted"},
-            status=403,
-        )
+        return _api_error(403, "department is not allowed and employee is not whitelisted")
+    return _registration_ok(employee_no)
 
+
+def _api_error(status: int, message: str) -> JsonResponse:
+    """JSON error body ``{"code": status, "error": message}`` for the apikey endpoints."""
+    return JsonResponse({"code": status, "error": message}, status=status)
+
+
+def _registration_ok(employee_no: str) -> JsonResponse:
+    """The success body every registration path answers with."""
     return JsonResponse(
         {
             "code": 200,
@@ -1532,22 +1529,10 @@ def create_live_review_request(request):
                 processed_data[key] = None
         elif key in ["start_time", "end_time"]:
             # Convert time string to datetime object
-            if value:
-                try:
-                    # Support multiple datetime formats
-                    for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"]:
-                        try:
-                            dt = datetime.strptime(value, fmt)
-                            processed_data[key] = timezone.make_aware(dt, timezone.get_current_timezone())
-                            break
-                        except ValueError:
-                            continue
-                    else:
-                        return _bad_request(f"{key} format invalid, expected format: YYYY-MM-DD HH:MM:SS")
-                except Exception as e:
-                    return _bad_request(f"{key} conversion failed: {str(e)}")
-            else:
-                processed_data[key] = None
+            try:
+                processed_data[key] = _body_datetime(key, value)
+            except APIValidationError as invalid:
+                return _bad_request(str(invalid))
         else:
             processed_data[key] = value
 
@@ -1598,22 +1583,10 @@ def upsert_codehub_review(request):
     processed_data = {}
     for key, value in data.items():
         if key in ["scan_date", "completion_date", "created_at", "updated_at", "deleted_at"]:
-            if value:
-                try:
-                    # Support multiple datetime formats
-                    for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"]:
-                        try:
-                            dt = datetime.strptime(value, fmt)
-                            processed_data[key] = timezone.make_aware(dt, timezone.get_current_timezone())
-                            break
-                        except ValueError:
-                            continue
-                    else:
-                        return _bad_request(f"{key} format invalid, expected format: YYYY-MM-DD HH:MM:SS")
-                except Exception as e:
-                    return _bad_request(f"{key} conversion failed: {str(e)}")
-            else:
-                processed_data[key] = None
+            try:
+                processed_data[key] = _body_datetime(key, value)
+            except APIValidationError as invalid:
+                return _bad_request(str(invalid))
         else:
             processed_data[key] = value
 
@@ -1636,7 +1609,28 @@ def upsert_codehub_review(request):
 
 
 def _bad_request(message: str):
-    return JsonResponse({"code": 400, "error": message}, status=400)
+    return _api_error(400, message)
+
+
+# Formats accepted for a datetime field in a JSON body (first match wins).
+_BODY_DATETIME_FORMATS = ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d")
+
+
+def _body_datetime(key: str, value) -> datetime | None:
+    """Parse one datetime field of a JSON body (several formats accepted); an
+    empty value means None. Raises ``APIValidationError`` naming the field."""
+    if not value:
+        return None
+    try:
+        for fmt in _BODY_DATETIME_FORMATS:
+            try:
+                parsed = datetime.strptime(value, fmt)
+                return timezone.make_aware(parsed, timezone.get_current_timezone())
+            except ValueError:
+                continue
+    except Exception as e:  # noqa: BLE001 — same guard as the former inline conversion
+        raise APIValidationError(f"{key} conversion failed: {str(e)}") from e
+    raise APIValidationError(f"{key} format invalid, expected format: YYYY-MM-DD HH:MM:SS")
 
 
 def _parse_pagination(request, default_page_size: int = 10, max_page_size: int = 100):
@@ -1749,8 +1743,6 @@ def update_concurrent_multiplier(request):
 
 @require_http_methods(["POST"])
 def create_ai_assistant_user_feedback(request):
-    import json
-    from datetime import datetime
     from router.models import AiAssistantUserFeedback
 
     try:
@@ -1758,64 +1750,10 @@ def create_ai_assistant_user_feedback(request):
     except (json.JSONDecodeError, ValueError):
         return _bad_request("invalid JSON body")
 
-    # Required fields validation
-    required_fields = ["domain", "issue_description", "reporter", "reported_at", "status"]
-    for field in required_fields:
-        if field not in data or not data[field]:
-            return _bad_request(f"{field} is required")
-
-    # Validate that all keys in data match model fields
-    valid_fields = {f.name for f in AiAssistantUserFeedback._meta.fields if f.name not in ["id"]}
-    extra_fields = set(data.keys()) - valid_fields
-    if extra_fields:
-        return _bad_request(f"invalid fields: {', '.join(sorted(extra_fields))}")
-
-    # Validate domain
-    valid_domains = ["知识管理", "辅助设计", "代码分析", "问题定位", "Agent", "公共"]
-    if data["domain"] not in valid_domains:
-        return _bad_request(f"domain must be one of: {', '.join(valid_domains)}")
-
-    # Validate priority (optional)
-    if "priority" in data and data["priority"] is not None:
-        valid_priorities = ["高", "中", "低"]
-        if data["priority"] not in valid_priorities:
-            return _bad_request(f"priority must be one of: {', '.join(valid_priorities)}")
-
-    # Validate status
-    valid_statuses = ["open", "close", "cancel"]
-    if data["status"] not in valid_statuses:
-        return _bad_request(f"status must be one of: {', '.join(valid_statuses)}")
-
-    # Process datetime fields
-    processed_data = {}
-    datetime_fields = ["reported_at", "estimated_resolution_at", "actual_resolution_at", "created_at", "updated_at", "deleted_at"]
-    for key, value in data.items():
-        if key in datetime_fields:
-            if value:
-                try:
-                    # Support multiple datetime formats
-                    for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"]:
-                        try:
-                            dt = datetime.strptime(value, fmt)
-                            processed_data[key] = timezone.make_aware(dt, timezone.get_current_timezone())
-                            break
-                        except ValueError:
-                            continue
-                    else:
-                        return _bad_request(f"{key} format invalid, expected format: YYYY-MM-DD HH:MM:SS")
-                except Exception as e:
-                    return _bad_request(f"{key} conversion failed: {str(e)}")
-            else:
-                processed_data[key] = None
-        else:
-            processed_data[key] = value
-
-    # Set timestamps if not provided
-    now = timezone.now()
-    if "created_at" not in processed_data or not processed_data["created_at"]:
-        processed_data["created_at"] = now
-    if "updated_at" not in processed_data or not processed_data["updated_at"]:
-        processed_data["updated_at"] = now
+    try:
+        processed_data = _new_feedback_fields(data, AiAssistantUserFeedback)
+    except APIValidationError as invalid:
+        return _bad_request(str(invalid))
 
     try:
         feedback = AiAssistantUserFeedback.objects.create(**processed_data)
@@ -1826,6 +1764,102 @@ def create_ai_assistant_user_feedback(request):
         })
     except Exception as e:
         return JsonResponse({"code": 500, "error": str(e)}, status=500)
+
+
+# Allowed values of the AiAssistantUserFeedback choice fields.
+_FEEDBACK_DOMAINS = ["知识管理", "辅助设计", "代码分析", "问题定位", "Agent", "公共"]
+_FEEDBACK_PRIORITIES = ["高", "中", "低"]
+_FEEDBACK_STATUSES = ["open", "close", "cancel"]
+_FEEDBACK_CHOICES = {"domain": _FEEDBACK_DOMAINS, "status": _FEEDBACK_STATUSES, "priority": _FEEDBACK_PRIORITIES}
+_FEEDBACK_REQUIRED_FIELDS = ("domain", "issue_description", "reporter", "reported_at", "status")
+_FEEDBACK_DATETIME_FIELDS = (
+    "reported_at", "estimated_resolution_at", "actual_resolution_at", "created_at", "updated_at", "deleted_at",
+)
+
+# Fields an update may change, by validator kind; id and the bookkeeping
+# timestamps are not updatable.
+_FEEDBACK_UPDATE_KINDS = {
+    "domain": "choice",
+    "tool_version": "str",
+    "issue_description": "str",
+    "reporter": "str",
+    "reported_at": "datetime",
+    "priority": "choice_optional",
+    "assignee": "str_optional",
+    "status": "choice",
+    "estimated_resolution_at": "datetime_optional",
+    "actual_resolution_at": "datetime_optional",
+    "bugfix_version": "str_optional",
+    "progress_tracking": "str_optional",
+    "remarks": "str_optional",
+}
+
+
+def _new_feedback_fields(data: dict, model) -> dict:
+    """Validate a create payload against ``model`` and return the field values to store."""
+    for field in _FEEDBACK_REQUIRED_FIELDS:
+        if field not in data or not data[field]:
+            raise APIValidationError(f"{field} is required")
+    valid_fields = {f.name for f in model._meta.fields if f.name != "id"}
+    extra_fields = set(data.keys()) - valid_fields
+    if extra_fields:
+        raise APIValidationError(f"invalid fields: {', '.join(sorted(extra_fields))}")
+    _require_choice("domain", data["domain"], _FEEDBACK_DOMAINS)
+    if "priority" in data:
+        _require_choice("priority", data["priority"], _FEEDBACK_PRIORITIES)
+    _require_choice("status", data["status"], _FEEDBACK_STATUSES)
+
+    processed_data = {
+        key: (_body_datetime(key, value) if key in _FEEDBACK_DATETIME_FIELDS else value)
+        for key, value in data.items()
+    }
+    # Set timestamps if not provided
+    now = timezone.now()
+    processed_data["created_at"] = processed_data.get("created_at") or now
+    processed_data["updated_at"] = processed_data.get("updated_at") or now
+    return processed_data
+
+
+def _parse_feedback_update(data: dict) -> tuple[int, dict]:
+    """The record id and the validated ``{field: value}`` changes of an update request."""
+    feedback_id = data.get("id")
+    if feedback_id is None:
+        raise APIValidationError("id is required")
+    try:
+        feedback_id = int(feedback_id)
+    except (TypeError, ValueError):
+        raise APIValidationError("id must be an integer") from None
+
+    update_data = {}
+    for field, kind in _FEEDBACK_UPDATE_KINDS.items():
+        if field in data:
+            update_data[field] = _validate_feedback_update(field, kind, data[field])
+    if not update_data:
+        raise APIValidationError("at least one field to update is required")
+    return feedback_id, update_data
+
+
+def _validate_feedback_update(field: str, kind: str, value):
+    """Validate one updatable field by its kind and return the value to store."""
+    if kind in ("datetime", "datetime_optional"):
+        return _body_datetime(field, value)
+    if kind == "str":
+        if not value:
+            raise APIValidationError(f"{field} cannot be empty")
+        return value
+    if kind == "str_optional":
+        return value if value else None
+    # choice / choice_optional: an optional choice may be emptied (stored as None)
+    if kind == "choice" and not value:
+        raise APIValidationError(f"{field} cannot be empty")
+    _require_choice(field, value, _FEEDBACK_CHOICES[field])
+    return value
+
+
+def _require_choice(field: str, value, valid: list[str]) -> None:
+    """``value`` (when given) must be one of ``valid``; the message names the field."""
+    if value is not None and value not in valid:
+        raise APIValidationError(f"{field} must be one of: {', '.join(valid)}")
 
 
 @require_http_methods(["POST"])
@@ -1856,7 +1890,6 @@ def update_ai_assistant_user_feedback(request):
     - 记录不存在返回 404
     - 参数错误返回 400
     """
-    from datetime import datetime
     from router.models import AiAssistantUserFeedback
 
     try:
@@ -1864,95 +1897,10 @@ def update_ai_assistant_user_feedback(request):
     except (json.JSONDecodeError, ValueError):
         return _bad_request("invalid JSON body")
 
-    # 验证必传参数 id
-    feedback_id = data.get("id")
-    if feedback_id is None:
-        return _bad_request("id is required")
-
     try:
-        feedback_id = int(feedback_id)
-    except (TypeError, ValueError):
-        return _bad_request("id must be an integer")
-
-    # 定义允许修改的字段（不包括 id、created_at、updated_at、deleted_at）
-    allowed_fields = {
-        "domain": "choice",
-        "tool_version": "str",
-        "issue_description": "str",
-        "reporter": "str",
-        "reported_at": "datetime",
-        "priority": "choice_optional",
-        "assignee": "str_optional",
-        "status": "choice",
-        "estimated_resolution_at": "datetime_optional",
-        "actual_resolution_at": "datetime_optional",
-        "bugfix_version": "str_optional",
-        "progress_tracking": "str_optional",
-        "remarks": "str_optional",
-    }
-
-    # 验证值范围
-    valid_domains = ["知识管理", "辅助设计", "代码分析", "问题定位", "Agent", "公共"]
-    valid_priorities = ["高", "中", "低"]
-    valid_statuses = ["open", "close", "cancel"]
-
-    # 提取并验证可选字段
-    update_data = {}
-    for field, field_type in allowed_fields.items():
-        if field in data:
-            value = data[field]
-
-            # 处理 datetime 类型字段
-            if field_type in ["datetime", "datetime_optional"]:
-                if value:
-                    try:
-                        # 支持多种 datetime 格式
-                        for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"]:
-                            try:
-                                dt = datetime.strptime(value, fmt)
-                                update_data[field] = timezone.make_aware(dt, timezone.get_current_timezone())
-                                break
-                            except ValueError:
-                                continue
-                        else:
-                            return _bad_request(f"{field} format invalid, expected format: YYYY-MM-DD HH:MM:SS")
-                    except Exception as e:
-                        return _bad_request(f"{field} conversion failed: {str(e)}")
-                else:
-                    update_data[field] = None
-
-            # 处理 choice 类型字段
-            elif field_type == "choice":
-                if not value:
-                    return _bad_request(f"{field} cannot be empty")
-                if field == "domain" and value not in valid_domains:
-                    return _bad_request(f"domain must be one of: {', '.join(valid_domains)}")
-                if field == "status" and value not in valid_statuses:
-                    return _bad_request(f"status must be one of: {', '.join(valid_statuses)}")
-                update_data[field] = value
-
-            # 处理可选 choice 类型字段
-            elif field_type == "choice_optional":
-                if value is not None:
-                    if field == "priority" and value not in valid_priorities:
-                        return _bad_request(f"priority must be one of: {', '.join(valid_priorities)}")
-                    update_data[field] = value
-                else:
-                    update_data[field] = None
-
-            # 处理字符串类型字段
-            elif field_type == "str":
-                if not value:
-                    return _bad_request(f"{field} cannot be empty")
-                update_data[field] = value
-
-            # 处理可选字符串类型字段
-            elif field_type in ["str_optional"]:
-                update_data[field] = value if value else None
-
-    # 检查是否至少提供了一个修改字段
-    if not update_data:
-        return _bad_request("at least one field to update is required")
+        feedback_id, update_data = _parse_feedback_update(data)
+    except APIValidationError as invalid:
+        return _bad_request(str(invalid))
 
     # 查询记录是否存在
     try:
@@ -3019,21 +2967,10 @@ def create_review_slice(request):
     processed_data = {}
     for key, value in data.items():
         if key == "start_time":
-            if value:
-                try:
-                    for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"]:
-                        try:
-                            dt = datetime.strptime(value, fmt)
-                            processed_data[key] = timezone.make_aware(dt, timezone.get_current_timezone())
-                            break
-                        except ValueError:
-                            continue
-                    else:
-                        return _bad_request(f"{key} format invalid, expected format: YYYY-MM-DD HH:MM:SS")
-                except Exception as e:
-                    return _bad_request(f"{key} conversion failed: {str(e)}")
-            else:
-                processed_data[key] = None
+            try:
+                processed_data[key] = _body_datetime(key, value)
+            except APIValidationError as invalid:
+                return _bad_request(str(invalid))
         else:
             processed_data[key] = value
 
@@ -3108,21 +3045,10 @@ def create_review_summary(request):
     processed_data = {}
     for key, value in data.items():
         if key == "start_time":
-            if value:
-                try:
-                    for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"]:
-                        try:
-                            dt = datetime.strptime(value, fmt)
-                            processed_data[key] = timezone.make_aware(dt, timezone.get_current_timezone())
-                            break
-                        except ValueError:
-                            continue
-                    else:
-                        return _bad_request(f"{key} format invalid, expected format: YYYY-MM-DD HH:MM:SS")
-                except Exception as e:
-                    return _bad_request(f"{key} conversion failed: {str(e)}")
-            else:
-                processed_data[key] = None
+            try:
+                processed_data[key] = _body_datetime(key, value)
+            except APIValidationError as invalid:
+                return _bad_request(str(invalid))
         else:
             processed_data[key] = value
 
@@ -3167,121 +3093,33 @@ def ai_assistant_user_feedback_list(request):
     - has_previous: 是否有上一页
     - items: 数据列表，包含所有字段
     """
-    import json
-    from datetime import datetime
     from django.core.paginator import Paginator
     from router.models import AiAssistantUserFeedback
 
-    # 获取筛选参数
-    create_start_time_str = request.GET.get("create_start_time")
-    create_end_time_str = request.GET.get("create_end_time")
-    domain = request.GET.get("domain")
-    status = request.GET.get("status")
-    reporter = request.GET.get("reporter")
-    assignee = request.GET.get("assignee")
-    priority = request.GET.get("priority")
+    try:
+        filters = _feedback_list_filters(request.GET)
+    except APIValidationError as invalid:
+        return _bad_request(str(invalid))
 
-    # 处理筛选参数（去除空白）
-    domain = domain.strip() if domain else None
-    status = status.strip() if status else None
-    reporter = reporter.strip() if reporter else None
-    assignee = assignee.strip() if assignee else None
-    priority = priority.strip() if priority else None
-
-    # 验证 domain 参数
-    if domain:
-        valid_domains = ["知识管理", "辅助设计", "代码分析", "问题定位", "Agent", "公共"]
-        if domain not in valid_domains:
-            return _bad_request(f"domain must be one of: {', '.join(valid_domains)}")
-
-    # 验证 status 参数
-    if status:
-        valid_statuses = ["open", "close", "cancel"]
-        if status not in valid_statuses:
-            return _bad_request(f"status must be one of: {', '.join(valid_statuses)}")
-
-    # 验证 priority 参数
-    if priority:
-        valid_priorities = ["高", "中", "低"]
-        if priority not in valid_priorities:
-            return _bad_request(f"priority must be one of: {', '.join(valid_priorities)}")
-
-    # 解析分页参数
     page, page_size, error_msg = _parse_pagination(request, default_page_size=10, max_page_size=100)
     if error_msg:
         return _bad_request(error_msg)
 
-    # 解析时间参数
-    create_start_time = None
-    create_end_time = None
+    try:
+        created_after, created_before = _feedback_created_range(request.GET)
+    except APIValidationError as invalid:
+        return _bad_request(str(invalid))
 
-    if create_start_time_str:
-        try:
-            create_start_time = datetime.strptime(create_start_time_str.strip(), "%Y-%m-%d %H:%M:%S")
-            create_start_time = timezone.make_aware(create_start_time, BEIJING_TZ)
-        except ValueError:
-            return _bad_request("create_start_time format invalid, expected: YYYY-MM-DD HH:MM:SS")
+    # 已删除记录排除在外；按创建时间降序排序
+    queryset = AiAssistantUserFeedback.objects.filter(deleted_at__isnull=True, **filters)
+    if created_after:
+        queryset = queryset.filter(created_at__gte=created_after)
+    if created_before:
+        queryset = queryset.filter(created_at__lte=created_before)
+    queryset = queryset.order_by("-created_at")
 
-    if create_end_time_str:
-        try:
-            create_end_time = datetime.strptime(create_end_time_str.strip(), "%Y-%m-%d %H:%M:%S")
-            create_end_time = timezone.make_aware(create_end_time, BEIJING_TZ)
-        except ValueError:
-            return _bad_request("create_end_time format invalid, expected: YYYY-MM-DD HH:MM:SS")
-
-    # 构建基础查询（排除已删除记录）
-    queryset = AiAssistantUserFeedback.objects.filter(deleted_at__isnull=True)
-
-    # 应用筛选条件
-    if create_start_time:
-        queryset = queryset.filter(created_at__gte=create_start_time)
-
-    if create_end_time:
-        queryset = queryset.filter(created_at__lte=create_end_time)
-
-    if domain:
-        queryset = queryset.filter(domain=domain)
-
-    if status:
-        queryset = queryset.filter(status=status)
-
-    if reporter:
-        queryset = queryset.filter(reporter__icontains=reporter)
-
-    if assignee:
-        queryset = queryset.filter(assignee__icontains=assignee)
-
-    if priority:
-        queryset = queryset.filter(priority=priority)
-
-    # 按创建时间降序排序
-    queryset = queryset.order_by('-created_at')
-
-    # 分页
     paginator = Paginator(queryset, page_size)
     page_obj = paginator.page(page)
-
-    # 序列化数据
-    items = []
-    for feedback in page_obj.object_list:
-        items.append({
-            'id': feedback.id,
-            'domain': feedback.domain,
-            'tool_version': feedback.tool_version,
-            'issue_description': feedback.issue_description,
-            'reporter': feedback.reporter,
-            'reported_at': feedback.reported_at.isoformat() if feedback.reported_at else None,
-            'priority': feedback.priority,
-            'assignee': feedback.assignee,
-            'status': feedback.status,
-            'estimated_resolution_at': feedback.estimated_resolution_at.isoformat() if feedback.estimated_resolution_at else None,
-            'actual_resolution_at': feedback.actual_resolution_at.isoformat() if feedback.actual_resolution_at else None,
-            'bugfix_version': feedback.bugfix_version,
-            'progress_tracking': feedback.progress_tracking,
-            'remarks': feedback.remarks,
-            'created_at': feedback.created_at.isoformat() if feedback.created_at else None,
-            'updated_at': feedback.updated_at.isoformat() if feedback.updated_at else None,
-        })
 
     return JsonResponse({
         "code": 200,
@@ -3292,9 +3130,59 @@ def ai_assistant_user_feedback_list(request):
             "page_size": page_size,
             "has_next": page_obj.has_next(),
             "has_previous": page_obj.has_previous(),
-            "items": items,
+            "items": [_feedback_item(feedback) for feedback in page_obj.object_list],
         }
     })
+
+
+def _feedback_list_filters(params) -> dict:
+    """Exact-match filters from the query string (blank values are ignored); the
+    choice filters are validated against their allowed values, reporter/assignee
+    match case-insensitively."""
+    filters = {}
+    for field in ("domain", "status", "priority"):
+        value = (params.get(field) or "").strip()
+        if value:
+            _require_choice(field, value, _FEEDBACK_CHOICES[field])
+            filters[field] = value
+    for field in ("reporter", "assignee"):
+        value = (params.get(field) or "").strip()
+        if value:
+            filters[f"{field}__icontains"] = value
+    return filters
+
+
+def _feedback_created_range(params) -> tuple[datetime | None, datetime | None]:
+    """The optional ``created_at`` window of a list request (BEIJING_TZ)."""
+    bounds = []
+    for param in ("create_start_time", "create_end_time"):
+        raw = params.get(param)
+        bounds.append(parse_beijing_datetime(raw.strip(), param) if raw else None)
+    return bounds[0], bounds[1]
+
+
+def _feedback_item(feedback) -> dict:
+    """One feedback row as the list endpoint serializes it (datetimes in ISO format)."""
+    return {
+        "id": feedback.id,
+        "domain": feedback.domain,
+        "tool_version": feedback.tool_version,
+        "issue_description": feedback.issue_description,
+        "reporter": feedback.reporter,
+        "reported_at": feedback.reported_at.isoformat() if feedback.reported_at else None,
+        "priority": feedback.priority,
+        "assignee": feedback.assignee,
+        "status": feedback.status,
+        "estimated_resolution_at": (
+            feedback.estimated_resolution_at.isoformat() if feedback.estimated_resolution_at else None
+        ),
+        "actual_resolution_at": feedback.actual_resolution_at.isoformat() if feedback.actual_resolution_at else None,
+        "bugfix_version": feedback.bugfix_version,
+        "progress_tracking": feedback.progress_tracking,
+        "remarks": feedback.remarks,
+        "created_at": feedback.created_at.isoformat() if feedback.created_at else None,
+        "updated_at": feedback.updated_at.isoformat() if feedback.updated_at else None,
+    }
 
 
 @require_http_methods(["POST"])
@@ -3374,21 +3262,10 @@ def update_review_slice(request):
 
             # 处理 datetime 类型字段
             if field_type == "datetime":
-                if value:
-                    try:
-                        for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"]:
-                            try:
-                                dt = datetime.strptime(value, fmt)
-                                update_data[field] = timezone.make_aware(dt, timezone.get_current_timezone())
-                                break
-                            except ValueError:
-                                continue
-                        else:
-                            return _bad_request(f"{field} format invalid, expected format: YYYY-MM-DD HH:MM:SS")
-                    except Exception as e:
-                        return _bad_request(f"{field} conversion failed: {str(e)}")
-                else:
-                    update_data[field] = None
+                try:
+                    update_data[field] = _body_datetime(field, value)
+                except APIValidationError as invalid:
+                    return _bad_request(str(invalid))
 
             # 处理浮点数类型字段
             elif field_type == float:

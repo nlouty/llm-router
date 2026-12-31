@@ -24,7 +24,7 @@ import requests
 
 from router.config import APP_CONFIG
 from router.forwarding.domain.usage import SseUsageAccumulator
-from router.forwarding.transport.finish import sse_error_frame, timeout_sse_event
+from router.forwarding.transport.finish import close_quietly, sse_error_frame, timeout_sse_event
 from router.forwarding.transport.cancellable import CancellableUpstreamRequest
 
 logger = logging.getLogger(__name__)
@@ -312,6 +312,161 @@ class StreamCallbacks(Protocol):
     def on_client_left(self, *, generation_done: bool, done_seen: bool, chunks_forwarded: int, bytes_forwarded: int) -> None: ...
 
 
+class _RelaySession:
+    """The state one ``relay_sse`` run mutates: usage/tail accounting, the
+    delivery counters, and the client-left / drain bookkeeping (issue #390).
+    The generator keeps the ``yield`` s; everything that only decides or
+    records lives here."""
+
+    def __init__(self, callbacks: StreamCallbacks, scope_disconnected: Callable[[], bool],
+                 mark_generation_done: Callable[[], None] | None):
+        self.callbacks = callbacks
+        self.scope_disconnected = scope_disconnected
+        self.mark_generation_done = mark_generation_done
+        self.usage_parser = SseUsageAccumulator()
+        self.tail = _BoundedChunkBuffer()
+        self.first_chunk_seen = False
+        self.response_id_announced = False
+        self.generation_done = False
+        self.draining = False      # client left after generation_done: keep accounting, deliver nothing
+        self.drain_deadline = 0.0
+        self.chunks_forwarded = 0
+        self.bytes_forwarded = 0
+
+    # -- results ---------------------------------------------------------
+
+    def result(self, outcome: RelayOutcome) -> RelayResult:
+        return _relay_result(outcome, self.usage_parser, self.tail)
+
+    def complete(self) -> RelayResult:
+        usage = self.usage_parser.flush()
+        self.callbacks.on_success(usage)
+        return RelayResult(RelayOutcome.COMPLETED, usage, self.tail.chunks, self.tail.truncated)
+
+    def report_client_left(self) -> None:
+        self.callbacks.on_client_left(
+            generation_done=self.generation_done, done_seen=self.usage_parser.done_seen,
+            chunks_forwarded=self.chunks_forwarded, bytes_forwarded=self.bytes_forwarded,
+        )
+
+    # -- loop-top checks (one per chunk) ----------------------------------
+
+    def stop_draining(self) -> bool:
+        return self.draining and time.monotonic() > self.drain_deadline
+
+    def timed_out(self, deadline: float) -> bool:
+        return not self.draining and time.monotonic() > deadline
+
+    def client_gone(self, client_disconnected: Callable[[], bool], deadline: float) -> RelayResult | None:
+        """The client left: report it. ``CLIENT_CLOSED`` when the model had not
+        finished yet; otherwise switch to draining (deliver nothing, keep
+        accounting for the tail) and return ``None`` to keep reading."""
+        if self.draining or not client_disconnected():
+            return None
+        self.report_client_left()
+        if not self.generation_done:
+            self.callbacks.on_client_closed()
+            return self.result(RelayOutcome.CLIENT_CLOSED)
+        # The answer is delivered; only accounting frames remain. Stop
+        # delivering (writing to the dead socket would fail in gunicorn
+        # and skip the terminal write) and read them for the record.
+        self.draining = True
+        self.drain_deadline = min(time.monotonic() + TAIL_DRAIN_SECONDS, deadline)
+        return None
+
+    # -- per-chunk accounting ---------------------------------------------
+
+    def feed(self, chunk: bytes) -> None:
+        """Account one pre-tap chunk: the old implementation collected chunks
+        before the tap rewrote them, and usage accounting (including
+        cached_tokens) must keep seeing those bytes."""
+        if not self.first_chunk_seen:
+            self.first_chunk_seen = True
+            self.callbacks.on_first_chunk()
+        self.usage_parser.feed(chunk)
+        self.tail.append(chunk)
+        if not self.generation_done and self.usage_parser.generation_done:
+            self.generation_done = True
+            if self.mark_generation_done is not None:
+                self.mark_generation_done()
+
+    def response_id_to_announce(self) -> str | None:
+        """The id of the first frame naming the response, once. It is announced
+        before the frame is forwarded (and before a tap may abort on it), so
+        the id reaches the row even if this very frame ends the stream."""
+        response_id = self.usage_parser.response_id
+        if response_id and not self.response_id_announced:
+            self.response_id_announced = True
+            return response_id
+        return None
+
+    def note_forwarded(self, forwarded: bytes) -> None:
+        self.chunks_forwarded += 1
+        self.bytes_forwarded += len(forwarded)
+
+    # -- reader exceptions ------------------------------------------------
+
+    def left_after_finish(self) -> bool:
+        """The reader raised while the client was gone after the model had
+        finished (the watcher's bounded cancel, a timeout on the tail, ...):
+        the stream is complete as far as the client is concerned."""
+        if self.draining:
+            return True
+        if self.generation_done and self.scope_disconnected():
+            self.report_client_left()
+            self.draining = True
+            return True
+        return False
+
+    def client_closed_result(self, exc: Exception) -> RelayResult | None:
+        """The reader raised: ``None`` when the client is still there (a real
+        failure to report below); otherwise the terminal result for a client
+        that left — ``COMPLETED`` when it left after the model finished,
+        ``CLIENT_CLOSED`` before that."""
+        if self.left_after_finish():
+            return self.complete()
+        if not self.scope_disconnected():
+            return None
+        if not isinstance(exc, requests.RequestException):
+            # Issue #391: the watcher aborted the upstream after the client
+            # left; whatever the reader raised on the way out is a symptom of
+            # that cancellation, not a router fault. Like the transport
+            # errors above it ends as CLIENT_CLOSED, never as an unhandled 502.
+            logger.warning("stream exception after client disconnect, recorded as client_closed", exc_info=exc)
+        self.report_client_left()
+        self.callbacks.on_client_closed()
+        return self.result(RelayOutcome.CLIENT_CLOSED)
+
+    def failure(self, exc: Exception) -> Iterator[bytes]:
+        """Terminal handling of a reader exception for a client that is still
+        there: yields the client-facing SSE frame, records the outcome and
+        returns the relay result (``ReadTimeout`` → 504-style timeout event,
+        other transport errors → 502 frame, anything else → unhandled 502)."""
+        closed = self.client_closed_result(exc)
+        if closed is not None:
+            return closed
+        if isinstance(exc, requests.exceptions.ReadTimeout):
+            self.callbacks.on_read_timeout(exc)
+            yield timeout_sse_event()
+            self.callbacks.finish_read_timeout()
+            return self.result(RelayOutcome.READ_TIMEOUT)
+        if isinstance(exc, requests.RequestException):
+            # Issue #191: the exception goes to the attempt — the request log
+            # and the terminal fail_reason name it (ELB reset, truncated
+            # chunk, decode error, a read timeout that requests wraps as
+            # ConnectionError, ...).
+            self.callbacks.on_request_exception(exc)
+            yield sse_error_frame("502 Bad Gateway", "server_error")
+            self.callbacks.finish_request_exception()
+            return self.result(RelayOutcome.REQUEST_EXCEPTION)
+        self.callbacks.on_unhandled(exc)
+        try:
+            yield sse_error_frame("502 Bad Gateway", "server_error")
+        except Exception:  # noqa: BLE001
+            pass
+        return self.result(RelayOutcome.UNHANDLED)
+
+
 def relay_sse(
     upstream,
     *,
@@ -337,140 +492,47 @@ def relay_sse(
     from cancelling the upstream once the model has finished, so the tail can
     actually be read; the scope bounds that grace period.
     """
-    usage_parser = SseUsageAccumulator()
-    tail = _BoundedChunkBuffer()
-    first_chunk_seen = False
-    response_id_announced = False
-    generation_done = False
-    draining = False            # client left after generation_done: keep accounting, deliver nothing
-    drain_deadline = 0.0
-    chunks_forwarded = 0
-    bytes_forwarded = 0
+    session = _RelaySession(callbacks, scope_disconnected, mark_generation_done)
 
-    def complete() -> RelayResult:
-        usage = usage_parser.flush()
-        callbacks.on_success(usage)
-        return RelayResult(RelayOutcome.COMPLETED, usage, tail.chunks, tail.truncated)
-
-    def report_client_left() -> None:
-        callbacks.on_client_left(
-            generation_done=generation_done, done_seen=usage_parser.done_seen,
-            chunks_forwarded=chunks_forwarded, bytes_forwarded=bytes_forwarded,
-        )
-
-    def left_after_finish() -> bool:
-        """The reader raised while the client was gone after the model had
-        finished (the watcher's bounded cancel, a timeout on the tail, ...):
-        the stream is complete as far as the client is concerned."""
-        nonlocal draining
-        if draining:
-            return True
-        if generation_done and scope_disconnected():
-            report_client_left()
-            draining = True
-            return True
-        return False
+    def deliver(chunk: bytes) -> Iterator[bytes]:
+        """Account one chunk and yield what the tap lets through (nothing
+        while draining)."""
+        session.feed(chunk)
+        response_id = session.response_id_to_announce()
+        if response_id is not None:
+            callbacks.on_response_id(response_id)
+        forwarded = tap.on_chunk(chunk) if tap is not None else chunk
+        if forwarded is not None and not session.draining:
+            session.note_forwarded(forwarded)
+            yield forwarded
 
     try:
         deadline = request_start + total_timeout
         for chunk in upstream.iter_content(chunk_size=8192):
-            if draining and time.monotonic() > drain_deadline:
+            if session.stop_draining():
                 break
-            if not draining and time.monotonic() > deadline:
+            if session.timed_out(deadline):
                 callbacks.on_total_timeout()
                 yield timeout_sse_event()
                 callbacks.finish_total_timeout()
-                return _relay_result(RelayOutcome.TOTAL_TIMEOUT, usage_parser, tail)
-            if not draining and client_disconnected():
-                report_client_left()
-                if not generation_done:
-                    callbacks.on_client_closed()
-                    return _relay_result(RelayOutcome.CLIENT_CLOSED, usage_parser, tail)
-                # The answer is delivered; only accounting frames remain. Stop
-                # delivering (writing to the dead socket would fail in gunicorn
-                # and skip the terminal write) and read them for the record.
-                draining = True
-                drain_deadline = min(time.monotonic() + TAIL_DRAIN_SECONDS, deadline)
+                return session.result(RelayOutcome.TOTAL_TIMEOUT)
+            closed = session.client_gone(client_disconnected, deadline)
+            if closed is not None:
+                return closed
             if chunk:
-                if not first_chunk_seen:
-                    first_chunk_seen = True
-                    callbacks.on_first_chunk()
-                # Feed the pre-tap chunk: the old implementation collected
-                # chunks before the tap rewrote them, and usage accounting
-                # (including cached_tokens) must keep seeing those bytes.
-                usage_parser.feed(chunk)
-                tail.append(chunk)
-                if not generation_done and usage_parser.generation_done:
-                    generation_done = True
-                    if mark_generation_done is not None:
-                        mark_generation_done()
-                # The first frame naming the response is announced before it
-                # is forwarded (and before a tap may abort on it), so the
-                # id reaches the row even if this very frame ends the stream.
-                response_id = usage_parser.response_id
-                if response_id and not response_id_announced:
-                    response_id_announced = True
-                    callbacks.on_response_id(response_id)
-                forwarded = tap.on_chunk(chunk) if tap is not None else chunk
-                if forwarded is not None and not draining:
-                    chunks_forwarded += 1
-                    bytes_forwarded += len(forwarded)
-                    yield forwarded
+                yield from deliver(chunk)
                 if tap is not None and tap.aborted:
-                    return _relay_result(RelayOutcome.TAPPED, usage_parser, tail)
-        return complete()
-    except requests.exceptions.ReadTimeout as exc:
-        if left_after_finish():
-            return complete()
-        if scope_disconnected():
-            # The watcher aborted the upstream after the client cancelled —
-            # not an upstream failure (issue #323).
-            report_client_left()
-            callbacks.on_client_closed()
-            return _relay_result(RelayOutcome.CLIENT_CLOSED, usage_parser, tail)
-        callbacks.on_read_timeout(exc)
-        yield timeout_sse_event()
-        callbacks.finish_read_timeout()
-        return _relay_result(RelayOutcome.READ_TIMEOUT, usage_parser, tail)
-    except requests.RequestException as exc:
-        if left_after_finish():
-            return complete()
-        if scope_disconnected():
-            report_client_left()
-            callbacks.on_client_closed()
-            return _relay_result(RelayOutcome.CLIENT_CLOSED, usage_parser, tail)
-        # Issue #191: the exception goes to the attempt — the request log and
-        # the terminal fail_reason name it (ELB reset, truncated chunk, decode
-        # error, a read timeout that requests wraps as ConnectionError, ...).
-        callbacks.on_request_exception(exc)
-        yield sse_error_frame("502 Bad Gateway", "server_error")
-        callbacks.finish_request_exception()
-        return _relay_result(RelayOutcome.REQUEST_EXCEPTION, usage_parser, tail)
-    except Exception as exc:  # noqa: BLE001 - Scenario-2 guard
-        if left_after_finish():
-            return complete()
-        if scope_disconnected():
-            # The watcher aborted the upstream after the client left (issue
-            # #391): whatever the reader raised on the way out is a symptom of
-            # that cancellation, not a router fault. Like the RequestException
-            # branch above it ends as CLIENT_CLOSED, never as an unhandled 502.
-            logger.warning("stream exception after client disconnect, recorded as client_closed", exc_info=exc)
-            report_client_left()
-            callbacks.on_client_closed()
-            return _relay_result(RelayOutcome.CLIENT_CLOSED, usage_parser, tail)
-        callbacks.on_unhandled(exc)
-        try:
-            yield sse_error_frame("502 Bad Gateway", "server_error")
-        except Exception:  # noqa: BLE001
-            pass
-        return _relay_result(RelayOutcome.UNHANDLED, usage_parser, tail)
+                    return session.result(RelayOutcome.TAPPED)
+        return session.complete()
+    # ReadTimeout, then any other RequestException, then anything else: the
+    # same three cases the former sibling handlers told apart, decided in
+    # _RelaySession.failure. Scenario-2 guard included.
+    except Exception as exc:  # noqa: BLE001
+        return (yield from session.failure(exc))
     finally:
         # Release before closing the upstream: a close() that raises on a
         # broken connection must not skip the release, and finish_* has
         # already run so cleanup_stale cannot reclaim the row.
         callbacks.on_release()
-        try:
-            upstream.close()
-        except Exception:  # noqa: BLE001
-            pass
+        close_quietly(upstream)
         callbacks.on_stream_done()

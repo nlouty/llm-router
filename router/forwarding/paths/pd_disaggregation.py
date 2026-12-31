@@ -42,6 +42,7 @@ from router.forwarding.domain.outcomes import FailurePolicy, check_context_overf
 from router.forwarding.transport.relay import RelayOutcome, relay_sse
 from router.forwarding.domain.usage import (
     is_fake_success,
+    iter_sse_data_objects,
     response_id_of,
     rewrite_json_cached_tokens,
     rewrite_sse_chunk_cached_tokens,
@@ -141,6 +142,19 @@ def _accumulate_content(data: dict | None, generated: str) -> str:
     return generated
 
 
+def _stream_choice_content(choice: dict) -> str | None:
+    """The text a streaming ``choices[0]`` carries: ``delta.content``, else
+    ``message.content``, else ``text``; ``None`` when it carries no string."""
+    delta = choice.get("delta") or {}
+    content = delta.get("content") if isinstance(delta, dict) else None
+    if not content:
+        message = choice.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+    if not content:
+        content = choice.get("text")
+    return content if isinstance(content, str) else None
+
+
 def _scan_chunk(chunk: bytes, generated: str, completion_tokens: int) -> tuple[str, int, bool]:
     """Parse one SSE chunk: accumulate content, detect recomputed."""
     try:
@@ -148,34 +162,16 @@ def _scan_chunk(chunk: bytes, generated: str, completion_tokens: int) -> tuple[s
     except UnicodeDecodeError:
         return generated, completion_tokens, False
     recomputed = False
-    for line in text.splitlines():
-        line = line.strip()
-        if not line.startswith("data:"):
+    for obj in iter_sse_data_objects(text):
+        choice = _first_choice(obj)
+        if not choice:
             continue
-        payload = line[len("data:"):].strip()
-        if not payload or payload == "[DONE]":
-            continue
-        try:
-            obj = json.loads(payload)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(obj, dict):
-            continue
-        choices = obj.get("choices")
-        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
-            choice = choices[0]
-            delta = choice.get("delta") or {}
-            content = delta.get("content") if isinstance(delta, dict) else None
-            if not content:
-                message = choice.get("message")
-                content = message.get("content") if isinstance(message, dict) else None
-            if not content:
-                content = choice.get("text")
-            if isinstance(content, str):
-                generated += content
-                completion_tokens += 1
-            if _is_recomputed(choice):
-                recomputed = True
+        content = _stream_choice_content(choice)
+        if isinstance(content, str):
+            generated += content
+            completion_tokens += 1
+        if _is_recomputed(choice):
+            recomputed = True
     return generated, completion_tokens, recomputed
 
 
@@ -475,7 +471,7 @@ class PdDisaggregation:
         return "PD recompute limit exceeded"
 
     def _normal_decode(self, attempt: Attempt, body: bytes, prefill: PrefillResult) -> PathResult:
-        ctx, target, state = attempt.ctx, attempt.target, attempt.ctx.state
+        ctx = attempt.ctx
         decode_body = build_decode_body(body, prefill.kv_params)
         generated = ""
         completion_tokens = 0
@@ -498,65 +494,13 @@ class PdDisaggregation:
                     decoder, decoder_url, ctx.headers, decode_body, ctx.disconnect, timeout=ctx.decode_eager_timeout(),
                 )
             except requests.exceptions.ReadTimeout:
-                ctx.server_ledger.release_decoder(decoder, float(prefill.prompt_tokens or 0))
-                if ctx.disconnect.disconnected:
-                    return PathResult(Outcome.CLIENT_CLOSED, details=self._decode_details(prefill, recompute_count))
-                append_request_log(ctx.request_id, json.dumps({
-                    "event": "pd_decode_error", "error_type": "read_timeout",
-                    "decoder_url": decoder.base_url, "recompute_count": recompute_count,
-                }, ensure_ascii=False))
-                self._failure(attempt, decoder_target)
-                state.last_status, state.last_reason = 504, "Gateway Timeout"
-                return PathResult(Outcome.READ_TIMEOUT, breaker_accounted=True, details=self._decode_details(prefill, recompute_count))
+                return self._decode_read_timeout(attempt, decoder, decoder_target, prefill, recompute_count)
             except requests.RequestException as exc:
-                ctx.server_ledger.release_decoder(decoder, float(prefill.prompt_tokens or 0))
-                if ctx.disconnect.disconnected:
-                    return PathResult(Outcome.CLIENT_CLOSED, details=self._decode_details(prefill, recompute_count))
-                is_connection = http.is_connection_failure(exc)
-                logger.warning("PD decode %s on %s: %s", "connection error" if is_connection else "request error", decoder.base_url, exc)
-                append_request_log(ctx.request_id, json.dumps({
-                    "event": "pd_decode_error", "error_type": "connection" if is_connection else "request_error",
-                    "decoder_url": decoder.base_url, "reason": str(exc)[:500], "recompute_count": recompute_count,
-                }, ensure_ascii=False))
-                self._failure(attempt, decoder_target)
-                state.last_status, state.last_reason = 502, "Bad Gateway"
-                return PathResult(
-                    Outcome.CONNECT_FAILED if is_connection else Outcome.UPSTREAM_ABORTED,
-                    fail_reason=str(exc)[:500], error_type=type(exc).__name__, breaker_accounted=True, allow_overflow_retry=False,
-                    details=self._decode_details(prefill, recompute_count),
-                )
-
+                return self._decode_request_error(attempt, decoder, decoder_target, prefill, recompute_count, exc)
             if status_code >= 400:
-                # No retry on this server: a 400 naming the window is handed to
-                # Dispatch as an overflow (below); any other error is terminal
-                # and counts on the decoder.
-                append_request_log(ctx.request_id, json.dumps({
-                    "event": "pd_decode_response",
-                    "decoder_url": decoder.base_url,
-                    "status_code": status_code,
-                    "recompute_count": recompute_count,
-                    "is_error": True,
-                    "response_body": events.decode_body_for_log(content)[:5000],
-                }, ensure_ascii=False))
-                fail_reason = extract_fail_reason(content, response.reason or "")
-                state.last_status, state.last_reason = status_code, response.reason or ""
-                state.last_content, state.last_fail_reason = content, fail_reason
-                state.last_upstream = response
-                ctx.server_ledger.release_decoder(decoder, float(prefill.prompt_tokens or 0))
-                # A 400 naming the context window is a capacity overflow, not a
-                # health failure: let Dispatch retry on a larger-window
-                # prefiller. The prefill probe uses max_tokens=1, so a prompt
-                # that fits the prefiller but leaves no room for the output
-                # budget only overflows here, on the decode leg.
-                decoder_window = getattr(decoder, "context_window", None)
-                overflow_window = decoder_window if decoder_window is not None else target.context_window
-                is_overflow = check_context_overflow(status_code, overflow_window, fail_reason)
-                if not is_overflow:
-                    self._failure(attempt, decoder_target)
-                return PathResult(
-                    Outcome.UPSTREAM_REJECTED, status_code, response.reason or "", content, self._safe_headers(response),
-                    fail_reason=fail_reason, breaker_accounted=True, allow_overflow_retry=is_overflow, target_key=current_target,
-                    details=self._decode_details(prefill, recompute_count, decoder_key=current_target),
+                return self._decode_rejected(
+                    attempt, decoder, decoder_target, current_target, prefill, recompute_count,
+                    response, content, status_code,
                 )
 
             data = _json_or_none(content)
@@ -566,6 +510,8 @@ class PdDisaggregation:
             completion_tokens += usage_completion
 
             if data and choice and _is_recomputed(choice):
+                # KV-transfer miss: the decoder re-prefilled; one more round
+                # with the generated text appended, up to recompute_max.
                 recompute_count += 1
                 self._log_recompute(
                     attempt, decoder.base_url, recompute_count,
@@ -579,47 +525,150 @@ class PdDisaggregation:
                 decode_body = extend_for_recompute(body, generated, origin_max_tokens, completion_tokens, recompute_count)
                 continue
 
-            # Terminal success: completion_tokens from the decode usage.
-            # Issue #353: zero accumulated output tokens on a chat completion
-            # is a fake success — count a decoder failure instead of the
-            # success that would reset the breaker.
-            usage_dict = data.get("usage") if isinstance(data, dict) else None
-            # The decode response is the one the client receives: its id
-            # completes the request's vllm_id pair (issue #383).
-            decode_vllm_id = pd_vllm_id(prefill.vllm_id, response_id_of(data))
-            if completion_tokens == 0 and is_fake_success(ctx.path, usage_dict):
-                self._failure(attempt, decoder_target)
-                append_request_log(ctx.request_id, json.dumps({
-                    "event": "fake_success", "decoder_url": decoder.base_url, "status_code": status_code, "stream": False,
-                }, ensure_ascii=False))
-            else:
-                self._success(attempt, decoder_target)
-            # The prefiller's breaker success is recorded at terminal success
-            # (today: _notify_chooser_response(prefiller, ...)).
-            self._success(attempt, target)
-            append_request_log(ctx.request_id, json.dumps({
-                "event": "pd_decode_success",
-                "decoder_url": decoder.base_url,
-                "status_code": status_code,
-                "prompt_tokens": prefill.prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "cached_tokens": prefill.cached_tokens,
-                "recompute_count": recompute_count,
-                "ttft_ms": prefill.ttft_ms,
-                "vllm_id": decode_vllm_id,
-            }, ensure_ascii=False))
-            _prompt, output_tokens, _cached = usage_counts(usage_dict)
-            ctx.server_ledger.release_decoder(decoder, float(prefill.prompt_tokens or 0))
-            return PathResult(
-                Outcome.SUCCEEDED, status_code, response.reason or "",
-                rewrite_json_cached_tokens(content, prefill.cached_tokens), self._safe_headers(response),
-                details=AttemptDetails(
-                    usage=Usage(prefill.prompt_tokens, output_tokens, prefill.cached_tokens, reported=True),
-                    ttft_ms=prefill.ttft_ms, prefill_latency_ms=prefill.elapsed_ms, recompute_count=recompute_count,
-                    decoder_key=current_target, response_id=decode_vllm_id,
-                ),
-                breaker_accounted=True, target_key=current_target,
+            return self._decode_succeeded(
+                attempt, decoder, decoder_target, current_target, prefill, response, content, data, status_code,
+                completion_tokens, recompute_count,
             )
+
+    def _decode_error_prelude(
+        self, attempt: Attempt, decoder, prefill: PrefillResult, recompute_count: int
+    ) -> PathResult | None:
+        """A decode leg failed: hand the decoder back; ``CLIENT_CLOSED`` when the
+        client is already gone (nothing left to report), else ``None``."""
+        ctx = attempt.ctx
+        ctx.server_ledger.release_decoder(decoder, float(prefill.prompt_tokens or 0))
+        if ctx.disconnect.disconnected:
+            return PathResult(Outcome.CLIENT_CLOSED, details=self._decode_details(prefill, recompute_count))
+        return None
+
+    def _decode_read_timeout(
+        self, attempt: Attempt, decoder, decoder_target, prefill: PrefillResult, recompute_count: int
+    ) -> PathResult:
+        """The decode leg timed out (a real upstream failure): count the
+        failure, 504 — unless the client is already gone."""
+        ctx = attempt.ctx
+        closed = self._decode_error_prelude(attempt, decoder, prefill, recompute_count)
+        if closed is not None:
+            return closed
+        append_request_log(ctx.request_id, json.dumps({
+            "event": "pd_decode_error", "error_type": "read_timeout",
+            "decoder_url": decoder.base_url, "recompute_count": recompute_count,
+        }, ensure_ascii=False))
+        self._failure(attempt, decoder_target)
+        ctx.state.last_status, ctx.state.last_reason = 504, "Gateway Timeout"
+        return PathResult(
+            Outcome.READ_TIMEOUT, breaker_accounted=True, details=self._decode_details(prefill, recompute_count)
+        )
+
+    def _decode_request_error(
+        self, attempt: Attempt, decoder, decoder_target, prefill: PrefillResult, recompute_count: int, exc: Exception
+    ) -> PathResult:
+        """The decode leg raised a connection or request error: count the
+        failure, 502 — unless the client is already gone."""
+        ctx = attempt.ctx
+        closed = self._decode_error_prelude(attempt, decoder, prefill, recompute_count)
+        if closed is not None:
+            return closed
+        is_connection = http.is_connection_failure(exc)
+        logger.warning(
+            "PD decode %s on %s: %s", "connection error" if is_connection else "request error", decoder.base_url, exc
+        )
+        append_request_log(ctx.request_id, json.dumps({
+            "event": "pd_decode_error", "error_type": "connection" if is_connection else "request_error",
+            "decoder_url": decoder.base_url, "reason": str(exc)[:500], "recompute_count": recompute_count,
+        }, ensure_ascii=False))
+        self._failure(attempt, decoder_target)
+        ctx.state.last_status, ctx.state.last_reason = 502, "Bad Gateway"
+        return PathResult(
+            Outcome.CONNECT_FAILED if is_connection else Outcome.UPSTREAM_ABORTED,
+            fail_reason=str(exc)[:500], error_type=type(exc).__name__, breaker_accounted=True,
+            allow_overflow_retry=False,
+            details=self._decode_details(prefill, recompute_count),
+        )
+
+    def _decode_rejected(
+        self, attempt: Attempt, decoder, decoder_target, current_target, prefill: PrefillResult, recompute_count: int,
+        response, content, status_code: int,
+    ) -> PathResult:
+        """The decoder answered >= 400: no retry on this server. A 400 naming the
+        context window is a capacity overflow handed to Dispatch as such (not a
+        health failure); any other error is terminal and counts on the decoder."""
+        ctx = attempt.ctx
+        append_request_log(ctx.request_id, json.dumps({
+            "event": "pd_decode_response",
+            "decoder_url": decoder.base_url,
+            "status_code": status_code,
+            "recompute_count": recompute_count,
+            "is_error": True,
+            "response_body": events.decode_body_for_log(content)[:5000],
+        }, ensure_ascii=False))
+        fail_reason = extract_fail_reason(content, response.reason or "")
+        ctx.state.last_status, ctx.state.last_reason = status_code, response.reason or ""
+        ctx.state.last_content, ctx.state.last_fail_reason = content, fail_reason
+        ctx.state.last_upstream = response
+        ctx.server_ledger.release_decoder(decoder, float(prefill.prompt_tokens or 0))
+        # A 400 naming the context window is a capacity overflow, not a
+        # health failure: let Dispatch retry on a larger-window
+        # prefiller. The prefill probe uses max_tokens=1, so a prompt
+        # that fits the prefiller but leaves no room for the output
+        # budget only overflows here, on the decode leg.
+        decoder_window = getattr(decoder, "context_window", None)
+        overflow_window = decoder_window if decoder_window is not None else attempt.target.context_window
+        is_overflow = check_context_overflow(status_code, overflow_window, fail_reason)
+        if not is_overflow:
+            self._failure(attempt, decoder_target)
+        return PathResult(
+            Outcome.UPSTREAM_REJECTED, status_code, response.reason or "", content, self._safe_headers(response),
+            fail_reason=fail_reason, breaker_accounted=True, allow_overflow_retry=is_overflow,
+            target_key=current_target,
+            details=self._decode_details(prefill, recompute_count, decoder_key=current_target),
+        )
+
+    def _decode_succeeded(
+        self, attempt: Attempt, decoder, decoder_target, current_target, prefill: PrefillResult, response, content,
+        data, status_code: int, completion_tokens: int, recompute_count: int,
+    ) -> PathResult:
+        """Terminal decode success: breaker accounting (issue #353: zero accumulated
+        output tokens is a fake success), the success log, the decoder release and
+        the result the client receives."""
+        ctx = attempt.ctx
+        usage_dict = data.get("usage") if isinstance(data, dict) else None
+        # The decode response is the one the client receives: its id
+        # completes the request's vllm_id pair (issue #383).
+        decode_vllm_id = pd_vllm_id(prefill.vllm_id, response_id_of(data))
+        if completion_tokens == 0 and is_fake_success(ctx.path, usage_dict):
+            self._failure(attempt, decoder_target)
+            append_request_log(ctx.request_id, json.dumps({
+                "event": "fake_success", "decoder_url": decoder.base_url, "status_code": status_code, "stream": False,
+            }, ensure_ascii=False))
+        else:
+            self._success(attempt, decoder_target)
+        # The prefiller's breaker success is recorded at terminal success
+        # (today: _notify_chooser_response(prefiller, ...)).
+        self._success(attempt, attempt.target)
+        append_request_log(ctx.request_id, json.dumps({
+            "event": "pd_decode_success",
+            "decoder_url": decoder.base_url,
+            "status_code": status_code,
+            "prompt_tokens": prefill.prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "cached_tokens": prefill.cached_tokens,
+            "recompute_count": recompute_count,
+            "ttft_ms": prefill.ttft_ms,
+            "vllm_id": decode_vllm_id,
+        }, ensure_ascii=False))
+        _prompt, output_tokens, _cached = usage_counts(usage_dict)
+        ctx.server_ledger.release_decoder(decoder, float(prefill.prompt_tokens or 0))
+        return PathResult(
+            Outcome.SUCCEEDED, status_code, response.reason or "",
+            rewrite_json_cached_tokens(content, prefill.cached_tokens), self._safe_headers(response),
+            details=AttemptDetails(
+                usage=Usage(prefill.prompt_tokens, output_tokens, prefill.cached_tokens, reported=True),
+                ttft_ms=prefill.ttft_ms, prefill_latency_ms=prefill.elapsed_ms, recompute_count=recompute_count,
+                decoder_key=current_target, response_id=decode_vllm_id,
+            ),
+            breaker_accounted=True, target_key=current_target,
+        )
 
     def _post_decode(self, decoder, decoder_url: str, headers: dict, decode_body: bytes, disconnect_scope, *, timeout=None):
         """Phase 2 send (eager): through the cancellable client so a client

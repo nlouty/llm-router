@@ -15,6 +15,7 @@ from typing import Any, Mapping
 import requests
 
 from router.forwarding.contracts import Outcome
+from router.forwarding.transport.finish import close_quietly
 from router.forwarding.transport.http import Send, build_url, is_connection_failure
 
 
@@ -126,9 +127,6 @@ class Exchange:
         reason = getattr(upstream, "reason", "") or ""
         if status_code >= 400:
             content = _drain(upstream)
-            try:
-                upstream.close()
-            except Exception:  # noqa: BLE001
-                pass
+            close_quietly(upstream)
             return EagerResult(Outcome.UPSTREAM_REJECTED, status_code, reason, content, _headers(upstream))
         return OpenedStream(status_code, reason, _headers(upstream), upstream, request_start=time.monotonic())

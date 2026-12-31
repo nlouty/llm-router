@@ -16,113 +16,95 @@ from router.config import APP_CONFIG
 from router.route_algorithm.prefix_cache_preble import PrefixCachePrebleServerChooser
 
 
+# Models the session-scoped fixture guarantees in a persisted test database.
+TEST_TABLE_MODELS = (
+    Ips, Model, RequestRecord, Server, Whitelist, ServerOperation, MrLiveReview, DailyMrReview,
+    UserIP, Department, CodehubReview, ExternalRoute, ExternalModelMapping,
+)
+
+# Columns added to a persisted test database in place, in the order the issues
+# introduced them (circuit breaker, VIP, router fields, PD, credentials, ...).
+LEGACY_COLUMNS = (
+    (Ips, ("vip",)),
+    (Server, (
+        "circuit_state", "consecutive_failures", "last_state_change_at", "cooldown_seconds", "workload",
+        "vip", "vip_cooldown", "context_window", "role", "group_id", "active_tokens", "csb_token", "api_key",
+    )),
+    (Model, (
+        "vip", "deprecation", "is_routing_model", "auto", "complexity_min", "complexity_max",
+        "multimodal", "model_path",
+    )),
+    (RequestRecord, (
+        "last_match", "final_prefix_cache", "router_result", "estimate_tokens", "model_choosing_latency",
+        "ttft", "prefill_latency", "decode_latency", "vip", "session", "zone", "vllm_id",
+    )),
+    (Whitelist, ("expire_time",)),
+    (Department, ("manager",)),
+)
+
+
 @pytest.fixture(scope="session", autouse=True)
 def api_test_tables(django_db_setup, django_db_blocker):
     with django_db_blocker.unblock():
         existing_tables = connection.introspection.table_names()
         with connection.schema_editor() as schema_editor:
-            if UserIP._meta.db_table in existing_tables and (
-                not has_column("user_ips", "apikey") or not has_column("user_ips", "vip")
-            ):
-                schema_editor.delete_model(UserIP)
-                schema_editor.create_model(UserIP)
+            _rebuild_if_layout_changed(schema_editor, UserIP, existing_tables, added=("apikey", "vip"))
             # Issue #373: external_routes became the providers' key pool and
             # external_model_mappings the per-model policy. A persisted test
             # database may still carry the per-employee layout (is_enabled,
             # no workload / blocked_until / mode): rebuild both tables in place.
-            for model, table, retired, added in (
-                (ExternalRoute, "external_routes", (), ("workload", "blocked_until")),
-                (ExternalModelMapping, "external_model_mappings", ("is_enabled",), ("mode",)),
-            ):
-                if table in existing_tables and (
-                    any(has_column(table, column) for column in retired)
-                    or any(not has_column(table, column) for column in added)
-                ):
-                    schema_editor.delete_model(model)
-                    schema_editor.create_model(model)
-            for model in (Ips, Model, RequestRecord, Server, Whitelist, ServerOperation, MrLiveReview, DailyMrReview, UserIP, Department, CodehubReview, ExternalRoute, ExternalModelMapping):
+            _rebuild_if_layout_changed(
+                schema_editor, ExternalRoute, existing_tables, added=("workload", "blocked_until")
+            )
+            _rebuild_if_layout_changed(
+                schema_editor, ExternalModelMapping, existing_tables, retired=("is_enabled",), added=("mode",)
+            )
+            for model in TEST_TABLE_MODELS:
                 if model._meta.db_table not in existing_tables:
                     schema_editor.create_model(model)
-            if Ips._meta.db_table in connection.introspection.table_names() and not has_column("ips", "vip"):
-                schema_editor.add_field(Ips, Ips._meta.get_field("vip"))
-            if RequestRecord._meta.db_table in connection.introspection.table_names() and not has_column("requests", "last_match"):
-                schema_editor.add_field(RequestRecord, RequestRecord._meta.get_field("last_match"))
-            if RequestRecord._meta.db_table in connection.introspection.table_names() and not has_column("requests", "final_prefix_cache"):
-                schema_editor.add_field(RequestRecord, RequestRecord._meta.get_field("final_prefix_cache"))
-            # Circuit breaker columns
-            for col in ("circuit_state", "consecutive_failures", "last_state_change_at", "cooldown_seconds", "workload"):
-                if Server._meta.db_table in connection.introspection.table_names() and not has_column("servers", col):
-                    schema_editor.add_field(Server, Server._meta.get_field(col))
-            # VIP columns
-            for col in ("vip", "vip_cooldown"):
-                if Server._meta.db_table in connection.introspection.table_names() and not has_column("servers", col):
-                    schema_editor.add_field(Server, Server._meta.get_field(col))
-            if Model._meta.db_table in connection.introspection.table_names() and not has_column("models", "vip"):
-                schema_editor.add_field(Model, Model._meta.get_field("vip"))
-            if Model._meta.db_table in connection.introspection.table_names() and not has_column("models", "deprecation"):
-                schema_editor.add_field(Model, Model._meta.get_field("deprecation"))
-            # New router fields
-            if Model._meta.db_table in connection.introspection.table_names() and not has_column("models", "is_routing_model"):
-                schema_editor.add_field(Model, Model._meta.get_field("is_routing_model"))
-            if Model._meta.db_table in connection.introspection.table_names() and not has_column("models", "auto"):
-                schema_editor.add_field(Model, Model._meta.get_field("auto"))
-            if Model._meta.db_table in connection.introspection.table_names() and not has_column("models", "complexity_min"):
-                schema_editor.add_field(Model, Model._meta.get_field("complexity_min"))
-            if Model._meta.db_table in connection.introspection.table_names() and not has_column("models", "complexity_max"):
-                schema_editor.add_field(Model, Model._meta.get_field("complexity_max"))
-            if Model._meta.db_table in connection.introspection.table_names() and not has_column("models", "multimodal"):
-                schema_editor.add_field(Model, Model._meta.get_field("multimodal"))
-            if Model._meta.db_table in connection.introspection.table_names() and not has_column("models", "model_path"):
-                schema_editor.add_field(Model, Model._meta.get_field("model_path"))
-            if RequestRecord._meta.db_table in connection.introspection.table_names() and not has_column("requests", "router_result"):
-                schema_editor.add_field(RequestRecord, RequestRecord._meta.get_field("router_result"))
-            if RequestRecord._meta.db_table in connection.introspection.table_names() and not has_column("requests", "estimate_tokens"):
-                schema_editor.add_field(RequestRecord, RequestRecord._meta.get_field("estimate_tokens"))
-            if RequestRecord._meta.db_table in connection.introspection.table_names() and not has_column("requests", "model_choosing_latency"):
-                schema_editor.add_field(RequestRecord, RequestRecord._meta.get_field("model_choosing_latency"))
-            if RequestRecord._meta.db_table in connection.introspection.table_names() and not has_column("requests", "ttft"):
-                schema_editor.add_field(RequestRecord, RequestRecord._meta.get_field("ttft"))
-            # PD phase-latency columns
-            for col in ("prefill_latency", "decode_latency"):
-                if RequestRecord._meta.db_table in connection.introspection.table_names() and not has_column("requests", col):
-                    schema_editor.add_field(RequestRecord, RequestRecord._meta.get_field(col))
-            if RequestRecord._meta.db_table in connection.introspection.table_names() and not has_column("requests", "vip"):
-                schema_editor.add_field(RequestRecord, RequestRecord._meta.get_field("vip"))
-            if RequestRecord._meta.db_table in connection.introspection.table_names() and not has_column("requests", "session"):
-                schema_editor.add_field(RequestRecord, RequestRecord._meta.get_field("session"))
-            if RequestRecord._meta.db_table in connection.introspection.table_names() and not has_column("requests", "zone"):
-                schema_editor.add_field(RequestRecord, RequestRecord._meta.get_field("zone"))
-            if RequestRecord._meta.db_table in connection.introspection.table_names() and not has_column("requests", "vllm_id"):
-                schema_editor.add_field(RequestRecord, RequestRecord._meta.get_field("vllm_id"))
-            if Server._meta.db_table in connection.introspection.table_names() and not has_column("servers", "context_window"):
-                schema_editor.add_field(Server, Server._meta.get_field("context_window"))
-            # Whitelist due-time column
-            if Whitelist._meta.db_table in connection.introspection.table_names() and not has_column("whitelist", "expire_time"):
-                schema_editor.add_field(Whitelist, Whitelist._meta.get_field("expire_time"))
-            # PD disaggregation columns
-            for col in ("role", "group_id", "active_tokens"):
-                if Server._meta.db_table in connection.introspection.table_names() and not has_column("servers", col):
-                    schema_editor.add_field(Server, Server._meta.get_field(col))
-            # Per-server credential columns
-            for col in ("csb_token", "api_key"):
-                if Server._meta.db_table in connection.introspection.table_names() and not has_column("servers", col):
-                    schema_editor.add_field(Server, Server._meta.get_field(col))
-            # Department manager column
-            if Department._meta.db_table in connection.introspection.table_names() and not has_column("departments", "manager"):
-                schema_editor.add_field(Department, Department._meta.get_field("manager"))
-            # Issue #310: base_url uniqueness moved to the (model_id,
-            # base_url, api_key) tuple. A persisted test database may still
-            # carry the old single-column unique; drop it on PostgreSQL, or
-            # rebuild the table on SQLite (its auto-indexes cannot be
-            # dropped in place).
-            if Server._meta.db_table in existing_tables:
-                if connection.vendor == "postgresql":
-                    with connection.cursor() as cursor:
-                        cursor.execute('ALTER TABLE "servers" DROP CONSTRAINT IF EXISTS "servers_base_url_key";')
-                elif connection.vendor == "sqlite" and _sqlite_servers_base_url_is_unique():
-                    schema_editor.delete_model(Server)
-                    schema_editor.create_model(Server)
+            for model, columns in LEGACY_COLUMNS:
+                _add_missing_columns(schema_editor, model, columns)
+            _drop_legacy_servers_base_url_unique(schema_editor, existing_tables)
         yield
+
+
+def _rebuild_if_layout_changed(schema_editor, model, existing_tables, *, retired=(), added=()):
+    """Rebuild a persisted table in place when it still carries a retired column layout."""
+    table = model._meta.db_table
+    if table not in existing_tables:
+        return
+    stale = any(has_column(table, column) for column in retired)
+    incomplete = any(not has_column(table, column) for column in added)
+    if stale or incomplete:
+        schema_editor.delete_model(model)
+        schema_editor.create_model(model)
+
+
+def _add_missing_columns(schema_editor, model, columns):
+    """Add the columns a persisted test database still lacks, in place."""
+    table = model._meta.db_table
+    if table not in connection.introspection.table_names():
+        return
+    for column in columns:
+        if not has_column(table, column):
+            schema_editor.add_field(model, model._meta.get_field(column))
+
+
+def _drop_legacy_servers_base_url_unique(schema_editor, existing_tables):
+    """Issue #310: base_url uniqueness moved to the (model_id, base_url, api_key) tuple.
+
+    A persisted test database may still carry the old single-column unique; drop
+    it on PostgreSQL, or rebuild the table on SQLite (its auto-indexes cannot be
+    dropped in place).
+    """
+    if Server._meta.db_table not in existing_tables:
+        return
+    if connection.vendor == "postgresql":
+        with connection.cursor() as cursor:
+            cursor.execute('ALTER TABLE "servers" DROP CONSTRAINT IF EXISTS "servers_base_url_key";')
+    elif connection.vendor == "sqlite" and _sqlite_servers_base_url_is_unique():
+        schema_editor.delete_model(Server)
+        schema_editor.create_model(Server)
 
 
 def has_column(table, column):

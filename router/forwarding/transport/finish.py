@@ -13,6 +13,15 @@ from django.http import HttpResponse, JsonResponse
 from router.utils.headers import filter_response_headers
 
 
+def close_quietly(upstream) -> None:
+    """Close an upstream response; a close() that raises on a broken connection
+    must not mask the outcome that led here."""
+    try:
+        upstream.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def error_payload(message: str, error_type: str, code: str | None = None) -> dict:
     return {"error": {"message": message, "type": error_type, "code": code}}
 

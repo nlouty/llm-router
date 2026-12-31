@@ -373,16 +373,20 @@ class PrefixCachePrebleServerChooser(LeastConnectionServerChooser):
         available; it now reflects available servers only (it feeds the
         prefix_cache_match log event, not selection).
         """
-        match = _PrefixMatch()
+        best = self._longest_cached_entries(model_key, prefix_data, list(available_by_id))
+        return self._assemble_prefix_match(prefix_data, request_chars, available_by_id, shared_groups, best)
+
+    def _longest_cached_entries(
+        self, model_key: str, prefix_data: list[tuple[str, int]], server_ids: list[int]
+    ) -> dict[int, tuple[int, dict]]:
+        """Per server, the ``(block_index, entry)`` of its longest still-valid
+        cached block; servers without any valid entry are absent."""
         now_ts = time.time()
         block_count = len(prefix_data)
-        request_len = len(request_chars)
-
-        lower = {server_id: 0 for server_id in available_by_id}
-        upper = {server_id: block_count for server_id in available_by_id}
-        best_index = {server_id: -1 for server_id in available_by_id}
-        best_entry = {server_id: None for server_id in available_by_id}
-        active = list(available_by_id)
+        lower = {server_id: 0 for server_id in server_ids}
+        upper = {server_id: block_count for server_id in server_ids}
+        best: dict[int, tuple[int, dict]] = {}
+        active = list(server_ids)
         while active:
             pipe = self._redis_client.pipeline(transaction=False)
             probes: list[tuple[int, int]] = []
@@ -396,49 +400,66 @@ class PrefixCachePrebleServerChooser(LeastConnectionServerChooser):
                 entry = self._valid_server_entry(value, server_id, now_ts)
                 if entry is not None:
                     lower[server_id] = mid + 1
-                    best_index[server_id] = mid
-                    best_entry[server_id] = entry
+                    best[server_id] = (mid, entry)
                 else:
                     upper[server_id] = mid
                 if lower[server_id] < upper[server_id]:
                     next_active.append(server_id)
             active = next_active
+        return best
 
-        for server_id, index in best_index.items():
-            if index < 0:
-                continue
+    def _assemble_prefix_match(
+        self,
+        prefix_data: list[tuple[str, int]],
+        request_chars: str,
+        available_by_id: dict[int, Any],
+        shared_groups: set[str],
+        best: dict[int, tuple[int, dict]],
+    ) -> _PrefixMatch:
+        """Turn each server's longest cached block into the match: per-server
+        ratios and originating request ids, the per-cluster bests, and the
+        primary (ratio > threshold) cached set."""
+        match = _PrefixMatch()
+        request_len = len(request_chars)
+        for server_id, (index, entry) in best.items():
             match_ratio = prefix_data[index][1] / request_len
             match.server_match_ratios[server_id] = match_ratio
-            entry = best_entry[server_id] or {}
             match.server_match_request_ids[server_id] = entry.get("rid")
             if match_ratio > match.best_match_ratio:
                 match.best_match_ratio = match_ratio
             server = available_by_id.get(server_id)
             if server is None:
                 continue
-            if (
-                is_prefiller_role(getattr(server, "role", None))
-                and server.group_id
-                and server.group_id in shared_groups
-            ):
-                group = server.group_id
-                best_ratio = match.cluster_ratios.get(group, 0.0)
-                # An exact tie goes to the more recent entry (issue #358):
-                # the origin is also the holder the cached-class walk ranks
-                # first, so the p-tier pool affinity and the recorded pair
-                # (issue #346) name the server that processed the last
-                # request.
-                if match_ratio > best_ratio or (
-                    match_ratio == best_ratio
-                    and self._rid_order(entry.get("rid"))
-                    > self._rid_order(match.cluster_request_ids.get(group))
-                ):
-                    match.cluster_ratios[group] = match_ratio
-                    match.cluster_request_ids[group] = entry.get("rid")
-                    match.cluster_server_ids[group] = server.id
+            self._record_cluster_match(match, server, entry, match_ratio, shared_groups)
             if match_ratio > self.primary_match_threshold:
                 match.cached_matches.append(server)
         return match
+
+    def _record_cluster_match(
+        self, match: _PrefixMatch, server: Any, entry: dict, match_ratio: float, shared_groups: set[str]
+    ) -> None:
+        """Keep the best ratio per shared PD group the server prefills for."""
+        if not (
+            is_prefiller_role(getattr(server, "role", None))
+            and server.group_id
+            and server.group_id in shared_groups
+        ):
+            return
+        group = server.group_id
+        best_ratio = match.cluster_ratios.get(group, 0.0)
+        # An exact tie goes to the more recent entry (issue #358):
+        # the origin is also the holder the cached-class walk ranks
+        # first, so the p-tier pool affinity and the recorded pair
+        # (issue #346) name the server that processed the last
+        # request.
+        if match_ratio > best_ratio or (
+            match_ratio == best_ratio
+            and self._rid_order(entry.get("rid"))
+            > self._rid_order(match.cluster_request_ids.get(group))
+        ):
+            match.cluster_ratios[group] = match_ratio
+            match.cluster_request_ids[group] = entry.get("rid")
+            match.cluster_server_ids[group] = server.id
 
     def _execute_probe_pipeline(self, pipe, probe_count: int):
         try:

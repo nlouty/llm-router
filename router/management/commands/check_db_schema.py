@@ -81,113 +81,70 @@ class Command(BaseCommand):
         self.stdout.write(self.style.SUCCESS("Database schema matches Django model definitions"))
 
     def _apply_fixes(self, drift, models, dry_run):
-        for table in drift["missing_tables"]:
-            model = {m._meta.db_table: m for m in models}[table]
-            sql = self._create_table_sql(model)
+        """Print every planned statement and, unless ``dry_run``, execute it."""
+        by_table = {m._meta.db_table: m for m in models}
+        for sql in self._plan_fixes(drift, by_table):
             self.stdout.write(sql)
             if not dry_run:
-                with connection.schema_editor() as schema_editor:
-                    schema_editor.execute(sql)
+                self._execute_schema_sql(sql)
 
+    def _plan_fixes(self, drift, by_table):
+        """Yield the fix statements in the order the drift categories are inspected."""
+        yield from self._table_and_column_fixes(drift, by_table)
+        yield from self._constraint_fixes(drift)
+        yield from self._index_fixes(drift, by_table)
+
+    def _table_and_column_fixes(self, drift, by_table):
+        for table in drift["missing_tables"]:
+            yield self._create_table_sql(by_table[table])
         for table, columns in drift["missing_columns"].items():
-            model = {m._meta.db_table: m for m in models}[table]
+            model = by_table[table]
             for column in columns:
-                sql = self._add_column_sql(model, column)
-                self.stdout.write(sql)
-                if not dry_run:
-                    with connection.schema_editor() as schema_editor:
-                        schema_editor.execute(sql)
-
-        for table, columns in drift["extra_columns"].items():
-            for column in columns:
-                sql = self._drop_column_sql(table, column)
-                self.stdout.write(sql)
-                if not dry_run:
-                    with connection.schema_editor() as schema_editor:
-                        schema_editor.execute(sql)
-
-        for table, columns in drift["extra_defaults"].items():
-            for column in columns:
-                sql = self._drop_default_sql(table, column)
-                self.stdout.write(sql)
-                if not dry_run:
-                    with connection.schema_editor() as schema_editor:
-                        schema_editor.execute(sql)
-
-        for table, columns in drift["missing_auto_increment"].items():
-            for column in columns:
-                sql = self._add_auto_increment_sql(table, column)
-                self.stdout.write(sql)
-                if not dry_run:
-                    with connection.schema_editor() as schema_editor:
-                        schema_editor.execute(sql)
-
+                yield self._add_column_sql(model, column)
+        for key, build in (
+            ("extra_columns", self._drop_column_sql),
+            ("extra_defaults", self._drop_default_sql),
+            ("missing_auto_increment", self._add_auto_increment_sql),
+        ):
+            for table, columns in drift[key].items():
+                for column in columns:
+                    yield build(table, column)
         for table, mismatches in drift["nullable_mismatches"].items():
             for column, expected_null in mismatches.items():
-                sql = self._alter_nullable_sql(table, column, expected_null)
-                self.stdout.write(sql)
-                if not dry_run:
-                    with connection.schema_editor() as schema_editor:
-                        schema_editor.execute(sql)
-
+                yield self._alter_nullable_sql(table, column, expected_null)
         for table, mismatches in drift["type_mismatches"].items():
             for column, info in mismatches.items():
-                sql = self._alter_type_sql(table, column, info["expected"])
-                self.stdout.write(sql)
-                if not dry_run:
-                    with connection.schema_editor() as schema_editor:
-                        schema_editor.execute(sql)
+                yield self._alter_type_sql(table, column, info["expected"])
 
+    def _constraint_fixes(self, drift):
         for table, mismatches in drift["unique_mismatches"].items():
             for column, info in mismatches.items():
                 if info["status"] == "missing":
-                    sql = self._add_unique_sql(table, column)
+                    yield self._add_unique_sql(table, column)
                 else:
-                    sql = self._drop_unique_sql(
+                    yield self._drop_unique_sql(
                         table, column, info.get("index_name"), info.get("is_constraint", False)
                     )
-                self.stdout.write(sql)
-                if not dry_run:
-                    self._execute_schema_sql(sql)
-
         for table, extras in drift["extra_unique_indexes"].items():
             for name, is_constraint in extras:
-                sql = self._drop_unique_sql(table, None, name, is_constraint)
-                self.stdout.write(sql)
-                if not dry_run:
-                    self._execute_schema_sql(sql)
+                yield self._drop_unique_sql(table, None, name, is_constraint)
 
+    def _index_fixes(self, drift, by_table):
         for table, retired in drift["retired_indexes"].items():
             for name, _indexdef in retired:
-                sql = self._drop_index_sql(name)
-                self.stdout.write(sql)
-                if not dry_run:
-                    self._execute_index_sql(sql)
-
+                yield self._drop_index_sql(name)
         for table, constraints in drift["missing_constraints"].items():
-            model = {m._meta.db_table: m for m in models}[table]
+            model = by_table[table]
             for constraint in constraints:
-                sql = self._create_constraint_sql(model, constraint)
-                self.stdout.write(sql)
-                if not dry_run:
-                    self._execute_schema_sql(sql)
-
+                yield self._create_constraint_sql(model, constraint)
         for table, indexes in drift["missing_indexes"].items():
-            model = {m._meta.db_table: m for m in models}[table]
+            model = by_table[table]
             for index in indexes:
-                sql = self._create_index_sql(model, index)
-                self.stdout.write(sql)
-                if not dry_run:
-                    self._execute_index_sql(sql)
-
+                yield self._create_index_sql(model, index)
         for table, drifted in drift["drifted_indexes"].items():
             for item in drifted:
-                drop_sql = self._drop_index_sql(item.name)
-                self.stdout.write(drop_sql)
-                self.stdout.write(item.create_sql)
-                if not dry_run:
-                    self._execute_index_sql(drop_sql)
-                    self._execute_index_sql(item.create_sql)
+                yield self._drop_index_sql(item.name)
+                yield item.create_sql
 
     def _inspect_schema(self, models):
         drift = {
@@ -570,63 +527,62 @@ class Command(BaseCommand):
         self._execute_schema_sql(sql)
 
     def _write_drift(self, drift):
+        for message in self._drift_messages(drift):
+            self.stderr.write(message)
+
+    def _drift_messages(self, drift):
+        """Yield one line per drift category, in the order the schema is inspected."""
+        yield from self._column_drift_messages(drift)
+        yield from self._constraint_drift_messages(drift)
+        yield from self._index_drift_messages(drift)
+
+    def _column_drift_messages(self, drift):
         if drift["missing_tables"]:
-            self.stderr.write("Missing tables: " + ", ".join(drift["missing_tables"]))
-
-        for table, columns in drift["missing_columns"].items():
-            self.stderr.write(f"Missing columns in {table}: {', '.join(columns)}")
-
-        for table, columns in drift["extra_columns"].items():
-            self.stderr.write(f"Extra columns in {table}: {', '.join(columns)}")
-
-        for table, columns in drift["extra_defaults"].items():
-            self.stderr.write(f"Extra defaults in {table}: {', '.join(columns)}")
-
-        for table, columns in drift["missing_auto_increment"].items():
-            self.stderr.write(f"Missing auto-increment in {table}: {', '.join(columns)}")
-
+            yield "Missing tables: " + ", ".join(drift["missing_tables"])
+        for key, label in (
+            ("missing_columns", "Missing columns in"),
+            ("extra_columns", "Extra columns in"),
+            ("extra_defaults", "Extra defaults in"),
+            ("missing_auto_increment", "Missing auto-increment in"),
+        ):
+            for table, columns in drift[key].items():
+                yield f"{label} {table}: {', '.join(columns)}"
         for table, mismatches in drift["nullable_mismatches"].items():
             for column, expected_null in mismatches.items():
                 actual = "NULL" if not expected_null else "NOT NULL"
                 expected = "NULL" if expected_null else "NOT NULL"
-                self.stderr.write(f"Nullable mismatch in {table}.{column}: db is {actual}, model expects {expected}")
-
+                yield f"Nullable mismatch in {table}.{column}: db is {actual}, model expects {expected}"
         for table, mismatches in drift["type_mismatches"].items():
             for column, info in mismatches.items():
-                self.stderr.write(f"Type mismatch in {table}.{column}: db is {info['actual']}, model expects {info['expected']}")
+                yield f"Type mismatch in {table}.{column}: db is {info['actual']}, model expects {info['expected']}"
 
+    def _constraint_drift_messages(self, drift):
         for table, mismatches in drift["unique_mismatches"].items():
             for column, info in mismatches.items():
                 if info["status"] == "missing":
-                    self.stderr.write(f"Missing unique constraint in {table}.{column}")
+                    yield f"Missing unique constraint in {table}.{column}"
                 else:
-                    self.stderr.write(f"Extra unique constraint in {table}.{column}")
-
+                    yield f"Extra unique constraint in {table}.{column}"
         for table, extras in drift["extra_unique_indexes"].items():
             for name, _is_constraint in extras:
-                self.stderr.write(
-                    f"Extra unique index in {table}: {name} "
-                    "(declared by no model; must be dropped)"
-                )
+                yield f"Extra unique index in {table}: {name} (declared by no model; must be dropped)"
 
+    def _index_drift_messages(self, drift):
         for table, retired in drift["retired_indexes"].items():
             for name, indexdef in retired:
-                self.stderr.write(
+                yield (
                     f"Retired index in {table}: {name} "
                     f"(retired in router/models.py RETIRED_INDEXES; --fix drops it): {indexdef}"
                 )
-
         for table, constraints in drift["missing_constraints"].items():
             for constraint in constraints:
-                self.stderr.write(f"Missing constraint in {table}: {constraint.name}")
-
+                yield f"Missing constraint in {table}: {constraint.name}"
         for table, indexes in drift["missing_indexes"].items():
             for index in indexes:
-                self.stderr.write(f"Missing index in {table}: {index.name}")
-
+                yield f"Missing index in {table}: {index.name}"
         for table, drifted in drift["drifted_indexes"].items():
             for item in drifted:
-                self.stderr.write(
+                yield (
                     f"Index definition drift in {table}: {item.name} "
                     "(exists with a different column list or partial-index condition; must be recreated)"
                 )
