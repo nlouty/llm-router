@@ -63,15 +63,19 @@ class DepartmentRepository:
                 ]
             }
         """
-        from router.models import UserIP, Ips
+        departments = DepartmentRepository._cascade_departments(start, end)
+        tree = _cascade_tree(departments.values("dept1", "dept2", "dept3", "dept4"))
+        return {"options": _cascade_options(tree)}
+
+    @staticmethod
+    def _cascade_departments(start: datetime | None, end: datetime | None):
+        """所有有效部门；给定时间范围时只保留该范围内有成功请求的 IP 所属的部门。"""
+        from router.models import UserIP
         from router.repositories.requests import RequestRepository
 
-        # 获取所有有效部门
         queryset = Department.objects.filter(deleted_at__isnull=True)
-
-        # 如果有时间范围，筛选有访问记录的部门
         if start and end:
-            # 获取时间范围内有成功请求的 IP
+            # 时间范围内有成功请求的 IP，及其（有效 user_ips 行）所属部门
             ip_ids_with_requests = (
                 RequestRepository.external_requests()
                 .filter(
@@ -84,74 +88,42 @@ class DepartmentRepository:
                 .values_list("ip_id", flat=True)
                 .distinct()
             )
-
-            # 获取这些 IP 关联的部门
-            dept_ids = UserIP.objects.filter(
-                ip_id__in=ip_ids_with_requests,
-                is_valid=True,
-                deleted_at__isnull=True,
-                department_id__isnull=False,
-            ).values_list("department_id", flat=True).distinct()
-
+            dept_ids = (
+                UserIP.objects.filter(
+                    ip_id__in=ip_ids_with_requests,
+                    is_valid=True,
+                    deleted_at__isnull=True,
+                    department_id__isnull=False,
+                )
+                .values_list("department_id", flat=True)
+                .distinct()
+            )
             queryset = queryset.filter(id__in=dept_ids)
+        return queryset
 
-        # 构建级联数据结构
-        departments = queryset.values("dept1", "dept2", "dept3", "dept4")
 
-        # 使用字典构建级联树
-        dept1_map = {}
-        for dept in departments:
-            d1 = dept["dept1"] or ""
-            d2 = dept["dept2"] or ""
-            d3 = dept["dept3"] or ""
-            d4 = dept["dept4"] or ""
+def _cascade_tree(departments) -> dict:
+    """按 dept1..dept4 逐级嵌套的字典 ``{dept1: {dept2: {dept3: {dept4: {}}}}}``；
+    名称为空的层级及其下级不出现。"""
+    tree: dict = {}
+    for dept in departments:
+        node = tree
+        for name in (dept["dept1"], dept["dept2"], dept["dept3"], dept["dept4"]):
+            name = name or ""
+            if not name:
+                break
+            node = node.setdefault(name, {})
+    return tree
 
-            if not d1:
-                continue
 
-            # 构建 dept1 层级
-            if d1 not in dept1_map:
-                dept1_map[d1] = {"value": d1, "label": d1, "children": {}}
-
-            # 构建 dept2 层级
-            if d2 and d2 not in dept1_map[d1]["children"]:
-                dept1_map[d1]["children"][d2] = {"value": d2, "label": d2, "children": {}}
-
-            # 构建 dept3 层级
-            if d2 and d3 and d3 not in dept1_map[d1]["children"][d2]["children"]:
-                dept1_map[d1]["children"][d2]["children"][d3] = {"value": d3, "label": d3, "children": []}
-
-            # 构建 dept4 层级
-            if d2 and d3 and d4:
-                dept4_item = {"value": d4, "label": d4}
-                # 检查是否已存在
-                existing = dept1_map[d1]["children"][d2]["children"][d3]["children"]
-                if dept4_item not in existing:
-                    dept1_map[d1]["children"][d2]["children"][d3]["children"].append(dept4_item)
-
-        # 转换为列表格式
-        options = []
-        for d1_key in sorted(dept1_map.keys()):
-            d1_item = dept1_map[d1_key]
-            d1_result = {"value": d1_key, "label": d1_key, "children": []}
-
-            for d2_key in sorted(d1_item["children"].keys()):
-                d2_item = d1_item["children"][d2_key]
-                d2_result = {"value": d2_key, "label": d2_key, "children": []}
-
-                for d3_key in sorted(d2_item["children"].keys()):
-                    d3_item = d2_item["children"][d3_key]
-                    d3_result = {"value": d3_key, "label": d3_key, "children": d3_item["children"]}
-                    d2_result["children"].append(d3_result)
-
-                # 如果 dept3 为空，则 children 为空列表
-                if not d2_result["children"]:
-                    d2_result["children"] = []
-                d1_result["children"].append(d2_result)
-
-            # 如果 dept2 为空，则 children 为空列表
-            if not d1_result["children"]:
-                d1_result["children"] = []
-            options.append(d1_result)
-
-        return {"options": options}
+def _cascade_options(tree: dict, depth: int = 0) -> list[dict]:
+    """把 ``_cascade_tree`` 的嵌套字典转为 ``{"value", "label", "children"}`` 列表。
+    dept1..dept3 按名称排序；dept4 是叶子，不带 children，按首次出现的顺序排列。"""
+    items = sorted(tree.items()) if depth < 3 else tree.items()
+    options = []
+    for name, children in items:
+        option = {"value": name, "label": name}
+        if depth < 3:
+            option["children"] = _cascade_options(children, depth + 1)
+        options.append(option)
+    return options

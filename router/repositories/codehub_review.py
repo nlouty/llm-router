@@ -6,6 +6,55 @@ from django.utils import timezone
 from router.models import DailyMrReview, CodehubReview
 
 
+def _review_path_condition(relative_path: str | list[str]) -> Q:
+    """relative_path 筛选：单个值模糊匹配；多个值任一 icontains 命中即可。"""
+    if not isinstance(relative_path, list):
+        return Q(relative_path__icontains=relative_path)
+    condition = Q()
+    for path in relative_path:
+        if path:
+            condition |= Q(relative_path__icontains=path)
+    return condition
+
+
+def _scalar_or_list_filters(**fields: str | list[str] | None) -> dict:
+    """``filter(**...)`` 参数：单个值精确匹配，列表转为 ``<field>__in``；空值忽略。"""
+    filters = {}
+    for field, value in fields.items():
+        if value:
+            filters[f"{field}__in" if isinstance(value, list) else field] = value
+    return filters
+
+
+def _review_item(review: CodehubReview) -> dict:
+    """一行 CodehubReview 的接口序列化结果（时间字段为 ISO 格式）。"""
+    return {
+        'id': review.id,
+        'project_id': review.project_id,
+        'project_name': review.project_name,
+        'branch_name': review.branch_name,
+        'scan_commit_id': review.scan_commit_id,
+        'scan_date': review.scan_date.isoformat() if review.scan_date else None,
+        'completion_date': review.completion_date.isoformat() if review.completion_date else None,
+        'relative_path': review.relative_path,
+        'line': review.line,
+        'issue_description': review.issue_description,
+        'severity': review.severity,
+        'issue_category': review.issue_category,
+        'module': review.module,
+        'first_level_confirmer': review.first_level_confirmer,
+        'second_level_confirmer': review.second_level_confirmer,
+        'is_modified': review.is_modified,
+        'is_valid_issue': review.is_valid_issue,
+        'is_modified_completed': review.is_modified_completed,
+        'notes': review.notes,
+        'need_analysis': review.need_analysis,
+        'conclusion': review.conclusion,
+        'created_at': review.created_at.isoformat() if review.created_at else None,
+        'updated_at': review.updated_at.isoformat() if review.updated_at else None,
+    }
+
+
 class DailyMrReviewRepository:
     @staticmethod
     def exists_by_hash(issue_hash: str) -> bool:
@@ -239,129 +288,60 @@ class CodehubReviewRepository:
         """
         from django.core.paginator import Paginator
 
-        # 构建基础查询
-        queryset = CodehubReview.objects.filter(deleted_at__isnull=True)
+        queryset = CodehubReviewRepository._filtered_review_queryset(
+            project_name=project_name,
+            branch_name=branch_name,
+            relative_path=relative_path,
+            severity=severity,
+            issue_category=issue_category,
+            start_time=start_time,
+            end_time=end_time,
+        )
 
-        # 应用筛选条件
-        if project_name:
-            queryset = queryset.filter(project_name=project_name)
-
-        if branch_name:
-            queryset = queryset.filter(branch_name=branch_name)
-
-        # relative_path 支持单个值或列表，使用模糊匹配
-        if relative_path:
-            if isinstance(relative_path, list):
-                # 多个值：使用 Q 对象组合多个 icontains 条件
-                q_objects = Q()
-                for path in relative_path:
-                    if path:
-                        q_objects |= Q(relative_path__icontains=path)
-                queryset = queryset.filter(q_objects)
-            else:
-                queryset = queryset.filter(relative_path__icontains=relative_path)
-
-        # severity 支持单个值或列表
-        if severity:
-            if isinstance(severity, list):
-                queryset = queryset.filter(severity__in=severity)
-            else:
-                queryset = queryset.filter(severity=severity)
-
-        # issue_category 支持单个值或列表
-        if issue_category:
-            if isinstance(issue_category, list):
-                queryset = queryset.filter(issue_category__in=issue_category)
-            else:
-                queryset = queryset.filter(issue_category=issue_category)
-
-        if start_time:
-            queryset = queryset.filter(scan_date__gte=start_time)
-
-        if end_time:
-            queryset = queryset.filter(scan_date__lte=end_time)
-
-        # 按id降序排序（从大到小）
-        queryset = queryset.order_by('-id')
-
-        # 分页或全量返回
         if page is None or page_size is None:
             # 不分页，返回全量数据
-            items = []
-            for review in queryset:
-                items.append({
-                    'id': review.id,
-                    'project_id': review.project_id,
-                    'project_name': review.project_name,
-                    'branch_name': review.branch_name,
-                    'scan_commit_id': review.scan_commit_id,
-                    'scan_date': review.scan_date.isoformat() if review.scan_date else None,
-                    'completion_date': review.completion_date.isoformat() if review.completion_date else None,
-                    'relative_path': review.relative_path,
-                    'line': review.line,
-                    'issue_description': review.issue_description,
-                    'severity': review.severity,
-                    'issue_category': review.issue_category,
-                    'module': review.module,
-                    'first_level_confirmer': review.first_level_confirmer,
-                    'second_level_confirmer': review.second_level_confirmer,
-                    'is_modified': review.is_modified,
-                    'is_valid_issue': review.is_valid_issue,
-                    'is_modified_completed': review.is_modified_completed,
-                    'notes': review.notes,
-                    'need_analysis': review.need_analysis,
-                    'conclusion': review.conclusion,
-                    'created_at': review.created_at.isoformat() if review.created_at else None,
-                    'updated_at': review.updated_at.isoformat() if review.updated_at else None,
-                })
-
             return {
                 'total_count': queryset.count(),
-                'items': items,
+                'items': [_review_item(review) for review in queryset],
             }
-        else:
-            # 分页
-            paginator = Paginator(queryset, page_size)
-            page_obj = paginator.page(page)
 
-            # 序列化数据
-            items = []
-            for review in page_obj.object_list:
-                items.append({
-                    'id': review.id,
-                    'project_id': review.project_id,
-                    'project_name': review.project_name,
-                    'branch_name': review.branch_name,
-                    'scan_commit_id': review.scan_commit_id,
-                    'scan_date': review.scan_date.isoformat() if review.scan_date else None,
-                    'completion_date': review.completion_date.isoformat() if review.completion_date else None,
-                    'relative_path': review.relative_path,
-                    'line': review.line,
-                    'issue_description': review.issue_description,
-                    'severity': review.severity,
-                    'issue_category': review.issue_category,
-                    'module': review.module,
-                    'first_level_confirmer': review.first_level_confirmer,
-                    'second_level_confirmer': review.second_level_confirmer,
-                    'is_modified': review.is_modified,
-                    'is_valid_issue': review.is_valid_issue,
-                    'is_modified_completed': review.is_modified_completed,
-                    'notes': review.notes,
-                    'need_analysis': review.need_analysis,
-                    'conclusion': review.conclusion,
-                    'created_at': review.created_at.isoformat() if review.created_at else None,
-                    'updated_at': review.updated_at.isoformat() if review.updated_at else None,
-                })
+        paginator = Paginator(queryset, page_size)
+        page_obj = paginator.page(page)
+        return {
+            'total_count': paginator.count,
+            'total_pages': paginator.num_pages,
+            'current_page': page,
+            'page_size': page_size,
+            'has_next': page_obj.has_next(),
+            'has_previous': page_obj.has_previous(),
+            'items': [_review_item(review) for review in page_obj.object_list],
+        }
 
-            return {
-                'total_count': paginator.count,
-                'total_pages': paginator.num_pages,
-                'current_page': page,
-                'page_size': page_size,
-                'has_next': page_obj.has_next(),
-                'has_previous': page_obj.has_previous(),
-                'items': items,
-            }
+    @staticmethod
+    def _filtered_review_queryset(
+        project_name: str | None,
+        branch_name: str | None,
+        relative_path: str | list[str] | None,
+        severity: str | list[str] | None,
+        issue_category: str | list[str] | None,
+        start_time: datetime | None,
+        end_time: datetime | None,
+    ):
+        """未删除的 CodehubReview 行按条件筛选，按 id 降序（从大到小）。"""
+        queryset = CodehubReview.objects.filter(deleted_at__isnull=True)
+        if project_name:
+            queryset = queryset.filter(project_name=project_name)
+        if branch_name:
+            queryset = queryset.filter(branch_name=branch_name)
+        if relative_path:
+            queryset = queryset.filter(_review_path_condition(relative_path))
+        # severity / issue_category 支持单个值或列表
+        queryset = queryset.filter(**_scalar_or_list_filters(severity=severity, issue_category=issue_category))
+        if start_time:
+            queryset = queryset.filter(scan_date__gte=start_time)
+        if end_time:
+            queryset = queryset.filter(scan_date__lte=end_time)
+        return queryset.order_by('-id')
 
     @staticmethod
     def update_review(

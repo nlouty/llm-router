@@ -136,72 +136,81 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return result
 
 
+# Environment variables that override a string setting: (variable, section path, key).
+_ENV_STRING_OVERRIDES: tuple[tuple[str, tuple[str, ...], str], ...] = (
+    ("LLM_ROUTER_LOG_PATH", (), "log_path"),
+    ("EMP_TOKEN_SECRET_KEY", ("encryption",), "emp_token_secret_key"),
+    ("DB_HOST", ("database",), "host"),
+    ("DB_PORT", ("database",), "port"),
+    ("DB_USER", ("database",), "user"),
+    ("DB_PASSWORD", ("database",), "password"),
+    ("DB_NAME", ("database",), "name"),
+    ("DB_SSLMODE", ("database",), "sslmode"),
+    ("PREFIX_CACHE_PRIMARY_MATCH_THRESHOLD", ("prefix_cache",), "primary_match_threshold"),
+    ("PREFIX_CACHE_SECONDARY_MATCH_THRESHOLD", ("prefix_cache",), "secondary_match_threshold"),
+    ("REDIS_HOST", ("prefix_cache", "redis"), "host"),
+    ("REDIS_PASSWORD", ("prefix_cache", "redis"), "password"),
+)
+
+# Environment variables that override an integer setting: (variable, section path, key).
+# A value that is not an integer leaves the configured value in place.
+_ENV_INT_OVERRIDES: tuple[tuple[str, tuple[str, ...], str], ...] = (
+    ("VIP_PORT", ("server",), "vip_port"),
+    ("PREFIX_CACHE_MAX_PREFIX_CHARS", ("prefix_cache",), "max_prefix_chars"),
+    # Either spelling sets prefix_block_chars; the later one wins when both are set.
+    ("PREFIX_CACHE_BLOCK_CHARS", ("prefix_cache",), "prefix_block_chars"),
+    ("PREFIX_CACHE_PREFIX_BLOCK_CHARS", ("prefix_cache",), "prefix_block_chars"),
+    ("REDIS_PORT", ("prefix_cache", "redis"), "port"),
+    ("REDIS_DB", ("prefix_cache", "redis"), "db"),
+)
+
+
 def load_config() -> dict[str, Any]:
     config_path = Path(os.environ.get("LLM_ROUTER_CONFIG", BASE_DIR / "config.yaml"))
+    config = _load_yaml_config(config_path)
+    _apply_env_overrides(config)
+    return config
+
+
+def _load_yaml_config(config_path: Path) -> dict[str, Any]:
+    """The YAML file at ``config_path`` ({} when absent) deep-merged over the defaults."""
     data: dict[str, Any] = {}
     if config_path.exists():
         with config_path.open("r", encoding="utf-8") as handle:
             data = yaml.safe_load(handle) or {}
-    config = _deep_merge(DEFAULT_CONFIG, data)
-    if "LLM_ROUTER_LOG_PATH" in os.environ:
-        config["log_path"] = os.environ["LLM_ROUTER_LOG_PATH"]
-    if "EMP_TOKEN_SECRET_KEY" in os.environ:
-        config.setdefault("encryption", {})["emp_token_secret_key"] = os.environ["EMP_TOKEN_SECRET_KEY"]
-    prefix_cache = config.setdefault("prefix_cache", {})
+    return _deep_merge(DEFAULT_CONFIG, data)
 
-    database = config.setdefault("database", {})
-    for env_key, config_key in {
-        "DB_HOST": "host",
-        "DB_PORT": "port",
-        "DB_USER": "user",
-        "DB_PASSWORD": "password",
-        "DB_NAME": "name",
-        "DB_SSLMODE": "sslmode",
-    }.items():
+
+def _apply_env_overrides(config: dict[str, Any]) -> None:
+    """Environment variables win over the file (and the defaults)."""
+    prefix_cache = config.setdefault("prefix_cache", {})
+    prefix_cache.setdefault("redis", {})
+    for env_key, path, key in _ENV_STRING_OVERRIDES:
         if env_key in os.environ:
-            database[config_key] = os.environ[env_key]
-    if "VIP_PORT" in os.environ:
-        try:
-            config.setdefault("server", {})["vip_port"] = int(os.environ["VIP_PORT"])
-        except (TypeError, ValueError):
-            pass
-    if "HTTP_PORT" in os.environ:
-        try:
-            config.setdefault("server", {})["bind"] = f"0.0.0.0:{int(os.environ['HTTP_PORT'])}"
-        except (TypeError, ValueError):
-            pass
-    if "PREFIX_CACHE_PRIMARY_MATCH_THRESHOLD" in os.environ:
-        prefix_cache["primary_match_threshold"] = os.environ["PREFIX_CACHE_PRIMARY_MATCH_THRESHOLD"]
-    if "PREFIX_CACHE_SECONDARY_MATCH_THRESHOLD" in os.environ:
-        prefix_cache["secondary_match_threshold"] = os.environ["PREFIX_CACHE_SECONDARY_MATCH_THRESHOLD"]
-    if "PREFIX_CACHE_MAX_PREFIX_CHARS" in os.environ:
-        try:
-            prefix_cache["max_prefix_chars"] = int(os.environ["PREFIX_CACHE_MAX_PREFIX_CHARS"])
-        except (TypeError, ValueError):
-            pass
-    for env_key in ("PREFIX_CACHE_BLOCK_CHARS", "PREFIX_CACHE_PREFIX_BLOCK_CHARS"):
-        if env_key in os.environ:
-            try:
-                prefix_cache["prefix_block_chars"] = int(os.environ[env_key])
-            except (TypeError, ValueError):
-                pass
-    
-    redis_cfg = prefix_cache.setdefault("redis", {})
-    if "REDIS_HOST" in os.environ:
-        redis_cfg["host"] = os.environ["REDIS_HOST"]
-    if "REDIS_PORT" in os.environ:
-        try:
-            redis_cfg["port"] = int(os.environ["REDIS_PORT"])
-        except (TypeError, ValueError):
-            pass
-    if "REDIS_PASSWORD" in os.environ:
-        redis_cfg["password"] = os.environ["REDIS_PASSWORD"]
-    if "REDIS_DB" in os.environ:
-        try:
-            redis_cfg["db"] = int(os.environ["REDIS_DB"])
-        except (TypeError, ValueError):
-            pass
-    return config
+            _override(config, path, key, os.environ[env_key])
+    for env_key, path, key in _ENV_INT_OVERRIDES:
+        value = _env_int(env_key)
+        if value is not None:
+            _override(config, path, key, value)
+    http_port = _env_int("HTTP_PORT")
+    if http_port is not None:
+        _override(config, ("server",), "bind", f"0.0.0.0:{http_port}")
+
+
+def _override(config: dict[str, Any], path: tuple[str, ...], key: str, value: Any) -> None:
+    """Set ``config[*path][key]``, creating the sections on the way."""
+    section = config
+    for name in path:
+        section = section.setdefault(name, {})
+    section[key] = value
+
+
+def _env_int(name: str) -> int | None:
+    """The integer in environment variable ``name``; ``None`` when unset or not an integer."""
+    try:
+        return int(os.environ[name])
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 APP_CONFIG = load_config()

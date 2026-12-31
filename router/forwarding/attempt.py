@@ -100,6 +100,9 @@ class Attempt:
     # ------------------------------------------------------------------
 
     def settle(self, result: PathResult) -> AttemptResult:
+        """Apply ``plan_eager``'s verdict for one eager exchange (decision D5:
+        paths report, Dispatch decides): breaker accounting, the ledger write,
+        the reservation release and the attempt result, per outcome."""
         ctx, target = self.ctx, self.target
         status = result.status_code
         facts = EagerFacts(
@@ -109,115 +112,133 @@ class Attempt:
         )
         outcome, retry, upstream_error, fail_reason = plan_eager(facts, policy=self.policy, target=target)
         ctx.state.last_outcome = outcome
-        terminal_key = result.target_key or target.key
 
         if outcome is Outcome.SUCCEEDED:
-            self._log_status(status)
-            usage = result.details.usage or usage_from_json(result.content)
-            if not result.breaker_accounted:
-                # PD accounts against the decoder (and the prefiller via the
-                # chooser notification) itself; the generic rule below is for
-                # single-leg paths.
-                fake = (not ctx.is_stream) and 200 <= status < 300 and is_fake_success(ctx.path, find_json_usage(result.content))
-                if fake:
-                    # Issue #353: the server returned 2xx but produced no output
-                    # tokens. The response is passed through unchanged; only the
-                    # breaker accounting counts it as a failure.
-                    self._mark_fake_success(status, stream=False)
-                elif target.success_policy is SuccessPolicy.IMMEDIATE:
-                    self.servers.record_success(target)
-            events.maybe_log_multi_server_route(ctx.request_id, ctx.state.attempted_server_ids, target.id)
-            self._maybe_delay_opencode(status)
-            self.ledger.finish_success(
-                usage,
-                status_code=status,
-                reason=result.reason,
-                target_key=terminal_key,
-                model_id=ctx.model_id,
-                attempt_count=ctx.state.attempts,
-                router_result=ctx.router_result,
-                success_note=request_non_utf8_fail_reason(ctx.body),
-                vllm_id=result.details.response_id,
-            )
-            self._release()
-            self._vip_after_finish()
-            response = response_from_headers(None, result.content, status, result.headers)
-            if 200 <= status < 300:
-                self._attach_chooser_hook(response, status)
-            return AttemptResult(Outcome.SUCCEEDED, response)
-
+            return self._settle_succeeded(result, status)
         if outcome is Outcome.UPSTREAM_REJECTED:
-            self._log_status(status)
-            if not result.breaker_accounted and ((status or 0) >= 500 or (self.policy & FailurePolicy.BREAKER_ON_4XX)):
-                self.servers.record_failure(target)
-            events.maybe_log_multi_server_route(ctx.request_id, ctx.state.attempted_server_ids, target.id)
-            self._maybe_delay_opencode(status)
-            self._remember_upstream(result, status, fail_reason, upstream_error)
-            if retry is not None:
-                # Context overflow: Dispatch decides between a larger-window
-                # server and the output-budget ladder; nothing is finished yet.
-                # The attempt is over, though — hand the reservation back now,
-                # or every overflow (and every ladder rung after it) leaks one
-                # unit of servers.workload per tried server. (PD already
-                # released its prefiller in the path; _release is idempotent.)
-                self._release()
-                return AttemptResult(outcome, retry=retry, upstream_error=upstream_error, fail_reason=fail_reason)
-            self.ledger.finish(
-                status, fail_reason,
-                target_key=terminal_key, model_id=ctx.model_id,
-                attempt_count=ctx.state.attempts, router_result=ctx.router_result,
-            )
-            self._release()
-            self._vip_after_finish()
-            events.log_error_detail(
-                ctx.request_id, ctx.method, self.exchange.url(), ctx.headers, ctx.body, status, result.content
-            )
-            return AttemptResult(
-                outcome,
-                response_from_headers(None, result.content, status, result.headers),
-                upstream_error=upstream_error,
-                fail_reason=fail_reason,
-            )
-
+            return self._settle_upstream_rejected(result, status, retry, upstream_error, fail_reason)
         if outcome is Outcome.READ_TIMEOUT:
             # A read timeout is a real upstream failure (the request was
             # accepted but the server never answered) and must count toward
             # the breaker; the terminal 504 is written by Dispatch. The
             # workload reserved by begin() is released here (today's
             # per-attempt ``finally``), the record is not finished yet.
-            if not result.breaker_accounted:
-                self.servers.record_failure(target)
-            events.log_attempt(ctx.request_id, ctx.state.attempts, target.server, "read_timeout", False, reason="ReadTimeout")
-            ctx.state.last_status, ctx.state.last_reason = 504, "Gateway Timeout"
-            self._release()
-            return AttemptResult(outcome)
-
+            return self._settle_failure(
+                result, outcome, status=504, reason="Gateway Timeout", log_as="read_timeout", log_reason="ReadTimeout"
+            )
         if outcome is Outcome.CONNECT_FAILED:
-            if not result.breaker_accounted:
-                self.servers.record_failure(target)
-            events.log_attempt(
-                ctx.request_id, ctx.state.attempts, target.server, result.error_type or "ConnectionError",
-                retry is not None, reason=(result.fail_reason or "")[:500],
+            return self._settle_failure(
+                result, outcome, status=502, reason="Bad Gateway",
+                log_as=result.error_type or "ConnectionError", log_reason=(result.fail_reason or "")[:500], retry=retry,
             )
-            ctx.state.last_status, ctx.state.last_reason = 502, "Bad Gateway"
-            self._release()
-            return AttemptResult(outcome, retry=retry)
-
         if outcome is Outcome.UPSTREAM_ABORTED:
-            if not result.breaker_accounted:
-                self.servers.record_failure(target)
-            events.log_attempt(
-                ctx.request_id, ctx.state.attempts, target.server, result.error_type or "RequestException",
-                False, reason=(result.fail_reason or "")[:500],
+            return self._settle_failure(
+                result, outcome, status=502, reason="Bad Gateway",
+                log_as=result.error_type or "RequestException", log_reason=(result.fail_reason or "")[:500],
             )
-            ctx.state.last_status, ctx.state.last_reason = 502, "Bad Gateway"
-            self._release()
-            return AttemptResult(outcome)
-
         if outcome is Outcome.CLIENT_CLOSED:
             return self.client_closed()
-
         return self.abort(RuntimeError(result.fail_reason or result.outcome.value))
+
+    def _settle_succeeded(self, result: PathResult, status: int | None) -> AttemptResult:
+        ctx, target = self.ctx, self.target
+        self._log_status(status)
+        usage = result.details.usage or usage_from_json(result.content)
+        if not result.breaker_accounted:
+            # PD accounts against the decoder (and the prefiller via the
+            # chooser notification) itself; the generic rule below is for
+            # single-leg paths.
+            fake = (
+                (not ctx.is_stream) and 200 <= status < 300
+                and is_fake_success(ctx.path, find_json_usage(result.content))
+            )
+            if fake:
+                # Issue #353: the server returned 2xx but produced no output
+                # tokens. The response is passed through unchanged; only the
+                # breaker accounting counts it as a failure.
+                self._mark_fake_success(status, stream=False)
+            elif target.success_policy is SuccessPolicy.IMMEDIATE:
+                self.servers.record_success(target)
+        events.maybe_log_multi_server_route(ctx.request_id, ctx.state.attempted_server_ids, target.id)
+        self._maybe_delay_opencode(status)
+        self.ledger.finish_success(
+            usage,
+            status_code=status,
+            reason=result.reason,
+            target_key=result.target_key or target.key,
+            model_id=ctx.model_id,
+            attempt_count=ctx.state.attempts,
+            router_result=ctx.router_result,
+            success_note=request_non_utf8_fail_reason(ctx.body),
+            vllm_id=result.details.response_id,
+        )
+        self._release()
+        self._vip_after_finish()
+        response = response_from_headers(None, result.content, status, result.headers)
+        if 200 <= status < 300:
+            self._attach_chooser_hook(response, status)
+        return AttemptResult(Outcome.SUCCEEDED, response)
+
+    def _settle_upstream_rejected(
+        self, result: PathResult, status: int | None, retry, upstream_error, fail_reason: str | None
+    ) -> AttemptResult:
+        ctx, target = self.ctx, self.target
+        self._log_status(status)
+        if not result.breaker_accounted and ((status or 0) >= 500 or (self.policy & FailurePolicy.BREAKER_ON_4XX)):
+            self.servers.record_failure(target)
+        events.maybe_log_multi_server_route(ctx.request_id, ctx.state.attempted_server_ids, target.id)
+        self._maybe_delay_opencode(status)
+        self._remember_upstream(result, status, fail_reason, upstream_error)
+        if retry is not None:
+            # Context overflow: Dispatch decides between a larger-window
+            # server and the output-budget ladder; nothing is finished yet.
+            # The attempt is over, though — hand the reservation back now,
+            # or every overflow (and every ladder rung after it) leaks one
+            # unit of servers.workload per tried server. (PD already
+            # released its prefiller in the path; _release is idempotent.)
+            self._release()
+            return AttemptResult(
+                Outcome.UPSTREAM_REJECTED, retry=retry, upstream_error=upstream_error, fail_reason=fail_reason
+            )
+        self.ledger.finish(
+            status, fail_reason,
+            target_key=result.target_key or target.key, model_id=ctx.model_id,
+            attempt_count=ctx.state.attempts, router_result=ctx.router_result,
+        )
+        self._release()
+        self._vip_after_finish()
+        events.log_error_detail(
+            ctx.request_id, ctx.method, self.exchange.url(), ctx.headers, ctx.body, status, result.content
+        )
+        return AttemptResult(
+            Outcome.UPSTREAM_REJECTED,
+            response_from_headers(None, result.content, status, result.headers),
+            upstream_error=upstream_error,
+            fail_reason=fail_reason,
+        )
+
+    def _settle_failure(
+        self, result: PathResult, outcome: Outcome, *, status: int, reason: str, log_as: str, log_reason: str,
+        retry=None,
+    ) -> AttemptResult:
+        """An attempt that fails without an upstream answer to surface (the
+        request never completed): count it on the breaker unless the path
+        already did, log it, remember the status for Dispatch, release the
+        reservation. ``retry`` (CONNECT_FAILED only) is handed back to Dispatch."""
+        self._count_failure(result)
+        events.log_attempt(
+            self.ctx.request_id, self.ctx.state.attempts, self.target.server, log_as, retry is not None,
+            reason=log_reason,
+        )
+        self.ctx.state.last_status, self.ctx.state.last_reason = status, reason
+        self._release()
+        return AttemptResult(outcome, retry=retry)
+
+    def _count_failure(self, result: PathResult) -> None:
+        """Breaker accounting for a failed attempt, unless the path already did
+        it (PD accounts against the decoder itself)."""
+        if not result.breaker_accounted:
+            self.servers.record_failure(self.target)
 
     # ------------------------------------------------------------------
     # streaming hand-off (today: _stream_success's response assembly)

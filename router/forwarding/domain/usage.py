@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import codecs
 import json
-from typing import Sequence
+from typing import Iterator, Sequence
 
 from router.forwarding.domain.body import is_chat_completions, load_json_object
 from router.forwarding.contracts import Usage
@@ -27,6 +27,30 @@ _LINE_BOUNDARIES = (
     "\u2028",
     "\u2029",
 )
+
+
+def sse_data_payload(line: str) -> str | None:
+    """The payload of an SSE ``data:`` line, stripped; ``None`` for any other
+    line and for an empty payload."""
+    stripped = line.strip()
+    if not stripped.startswith("data:"):
+        return None
+    return stripped[len("data:"):].strip() or None
+
+
+def iter_sse_data_objects(text: str) -> Iterator[dict]:
+    """The JSON objects carried by the ``data:`` lines of ``text``; the
+    ``[DONE]`` sentinel, non-JSON and non-object payloads are skipped."""
+    for line in text.splitlines():
+        payload = sse_data_payload(line)
+        if not payload or payload == "[DONE]":
+            continue
+        try:
+            obj = json.loads(payload)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            yield obj
 
 
 class SseUsageAccumulator:
@@ -111,11 +135,8 @@ class SseUsageAccumulator:
         return self._finish_reason_seen or self._done_seen
 
     def _scan_line(self, line: str) -> None:
-        stripped = line.strip()
-        if not stripped.startswith("data:"):
-            return
-        payload = stripped[5:].strip()
-        if not payload:
+        payload = sse_data_payload(line)
+        if payload is None:
             return
         if payload == "[DONE]":
             self._done_seen = True
@@ -184,10 +205,7 @@ def find_sse_usage(chunks: bytes | Sequence[bytes] | str) -> dict | None:
         raw = chunks
 
     for line in reversed(raw.splitlines()):
-        line = line.strip()
-        if not line.startswith("data:"):
-            continue
-        data = line[5:].strip()
+        data = sse_data_payload(line)
         if not data or data == "[DONE]":
             continue
         try:
@@ -316,11 +334,7 @@ def rewrite_sse_text_cached_tokens(text: str, cached_tokens: int) -> str:
     """Rewrite cached_tokens in every usage-bearing SSE data line of ``text``."""
     out_lines = []
     for line in text.splitlines(keepends=True):
-        stripped = line.strip()
-        if not stripped.startswith("data:"):
-            out_lines.append(line)
-            continue
-        payload = stripped[len("data:"):].strip()
+        payload = sse_data_payload(line)
         if not payload or payload == "[DONE]":
             out_lines.append(line)
             continue

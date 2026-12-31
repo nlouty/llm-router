@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import random
+from dataclasses import dataclass, field
 from datetime import timedelta
 
 from django.db.models import Count, F, Q, Value
@@ -27,6 +28,61 @@ _ADVISORY_LOCK_KEY = 8723461
 
 # active_tokens drift below this is float noise, not real drift.
 _TOKENS_EPSILON = 1e-6
+
+
+@dataclass
+class _InFlightBuckets:
+    """In-flight request counts keyed by the owning server's target string."""
+
+    plain_counts: dict[str, int] = field(default_factory=dict)    # full target string -> count
+    prefill_counts: dict[str, int] = field(default_factory=dict)  # prefiller part -> count
+    decode_counts: dict[str, int] = field(default_factory=dict)   # decoder part -> count
+    decode_tokens: dict[str, float] = field(default_factory=dict)  # decoder part -> input_token_cnt sum
+
+
+def _in_flight_buckets(qs) -> _InFlightBuckets:
+    """Count the in-flight rows per phase bucket. An unbucketed ``"P: "``-prefixed
+    row is inside a PD phase transition: dispatch flips task_status before the
+    target is rewritten (decode start) or releases the prefiller/decoder while
+    the old target lingers (inter-phase, KV-transfer recompute). No server owns
+    the row in any of those windows, so it is skipped."""
+    buckets = _InFlightBuckets()
+    for row in qs.values("target_pod_ip", "task_status", "input_token_cnt"):
+        target = row["target_pod_ip"] or ""
+        if row["task_status"] == "prefilling":
+            part = parse_pd_prefill_target(target)
+            if part is not None:
+                buckets.prefill_counts[part] = buckets.prefill_counts.get(part, 0) + 1
+                continue
+        elif row["task_status"] == "decoding":
+            part = parse_pd_decode_target(target)
+            if part is not None:
+                buckets.decode_counts[part] = buckets.decode_counts.get(part, 0) + 1
+                buckets.decode_tokens[part] = buckets.decode_tokens.get(part, 0.0) + float(row["input_token_cnt"] or 0)
+                continue
+        if target.startswith(PD_PREFILL_PREFIX):
+            continue
+        buckets.plain_counts[target] = buckets.plain_counts.get(target, 0) + 1
+    return buckets
+
+
+class _ServerIndex:
+    """Resolves a target part (``base_url`` with an optional ``#s<id>`` suffix) to
+    the active server rows owning it: the suffix names the row, a plain base_url
+    attributes to every active row on that base_url."""
+
+    def __init__(self, servers: list[Server]):
+        self.by_id = {server.id: server for server in servers}
+        self.by_url: dict[str, list[Server]] = {}
+        for server in servers:
+            self.by_url.setdefault(server.base_url, []).append(server)
+
+    def resolve(self, part: str) -> list[Server]:
+        base_url, server_id = parse_server_target(part)
+        if server_id is not None:
+            server = self.by_id.get(server_id)
+            return [server] if server is not None else []
+        return self.by_url.get(base_url, [])
 
 
 class ServerRepository:
@@ -536,104 +592,85 @@ class ServerRepository:
                 .exclude(target_pod_ip="")
                 .filter(is_processing_q())
             )
-
-            # Phase buckets keyed by the owning server's target string.
-            plain_counts: dict[str, int] = {}    # full target string -> count
-            prefill_counts: dict[str, int] = {}  # prefiller part -> count
-            decode_counts: dict[str, int] = {}   # decoder part -> count
-            decode_tokens: dict[str, float] = {} # decoder part -> input_token_cnt sum
-            for row in qs.values("target_pod_ip", "task_status", "input_token_cnt"):
-                target = row["target_pod_ip"] or ""
-                if row["task_status"] == "prefilling":
-                    part = parse_pd_prefill_target(target)
-                    if part is not None:
-                        prefill_counts[part] = prefill_counts.get(part, 0) + 1
-                        continue
-                elif row["task_status"] == "decoding":
-                    part = parse_pd_decode_target(target)
-                    if part is not None:
-                        decode_counts[part] = decode_counts.get(part, 0) + 1
-                        decode_tokens[part] = (
-                            decode_tokens.get(part, 0.0) + float(row["input_token_cnt"] or 0)
-                        )
-                        continue
-                if target.startswith(PD_PREFILL_PREFIX):
-                    # An unbucketed "P: "-prefixed row is inside a PD phase
-                    # transition: dispatch flips task_status before the
-                    # target is rewritten (decode start) or releases the
-                    # prefiller/decoder while the old target lingers
-                    # (inter-phase, KV-transfer recompute). No server owns
-                    # the row in any of those windows.
-                    continue
-                plain_counts[target] = plain_counts.get(target, 0) + 1
-
+            buckets = _in_flight_buckets(qs)
             servers = ServerRepository._active_servers(include_offline)
-            servers_by_id = {server.id: server for server in servers}
-            servers_by_url: dict[str, list[Server]] = {}
-            for server in servers:
-                servers_by_url.setdefault(server.base_url, []).append(server)
-
-            def resolve_part(part: str) -> list[Server]:
-                base_url, server_id = parse_server_target(part)
-                if server_id is not None:
-                    server = servers_by_id.get(server_id)
-                    return [server] if server is not None else []
-                return servers_by_url.get(base_url, [])
-
-            expected_workload = {server.id: 0 for server in servers}
-            expected_tokens = {server.id: 0.0 for server in servers}
-            for part, count in prefill_counts.items():
-                for server in resolve_part(part):
-                    expected_workload[server.id] += count
-            for part, count in decode_counts.items():
-                for server in resolve_part(part):
-                    expected_workload[server.id] += count
-                    expected_tokens[server.id] += decode_tokens.get(part, 0.0)
-
-            changes: list[dict] = []
-            for server in servers:
-                expected_workload[server.id] += plain_counts.get(server_target(server), 0)
-                tokens_drift = abs(
-                    float(server.active_tokens or 0.0) - expected_tokens[server.id]
-                ) > _TOKENS_EPSILON
-                if server.workload == expected_workload[server.id] and not tokens_drift:
-                    continue
-                change = {
-                    "server_id": server.id,
-                    "base_url": server.base_url,
-                    "before": server.workload,
-                    "after": expected_workload[server.id],
-                }
-                if tokens_drift:
-                    change["tokens_before"] = float(server.active_tokens or 0.0)
-                    change["tokens_after"] = expected_tokens[server.id]
-                changes.append(change)
-                if apply:
-                    Server.objects.filter(id=server.id).update(
-                        workload=expected_workload[server.id],
-                        active_tokens=expected_tokens[server.id],
-                    )
-                    server.workload = expected_workload[server.id]
-                    server.active_tokens = expected_tokens[server.id]
-
-            known = {server_target(s) for s in servers}
-            orphans = [
-                {"target_pod_ip": pod_ip, "count": count, "kind": "processing"}
-                for pod_ip, count in plain_counts.items()
-                if pod_ip not in known
-            ]
-            orphans.extend(
-                {"target_pod_ip": part, "count": count, "kind": "prefilling"}
-                for part, count in prefill_counts.items()
-                if not resolve_part(part)
-            )
-            orphans.extend(
-                {"target_pod_ip": part, "count": count, "kind": "decoding"}
-                for part, count in decode_counts.items()
-                if not resolve_part(part)
-            )
-            orphans.sort(key=lambda item: (item["kind"], item["target_pod_ip"]))
+            index = _ServerIndex(servers)
+            expected_workload, expected_tokens = ServerRepository._expected_workloads(servers, buckets, index)
+            changes = ServerRepository._workload_changes(servers, expected_workload, expected_tokens, apply)
+            orphans = ServerRepository._workload_orphans(servers, buckets, index)
             return changes, orphans
+
+    @staticmethod
+    def _expected_workloads(
+        servers: list[Server], buckets: _InFlightBuckets, index: _ServerIndex
+    ) -> tuple[dict[int, int], dict[int, float]]:
+        """Expected workload / active_tokens per server id: the PD buckets resolved to
+        their owning rows, plus each server's plain (single-node) count."""
+        expected_workload = {server.id: 0 for server in servers}
+        expected_tokens = {server.id: 0.0 for server in servers}
+        for part, count in buckets.prefill_counts.items():
+            for server in index.resolve(part):
+                expected_workload[server.id] += count
+        for part, count in buckets.decode_counts.items():
+            for server in index.resolve(part):
+                expected_workload[server.id] += count
+                expected_tokens[server.id] += buckets.decode_tokens.get(part, 0.0)
+        for server in servers:
+            expected_workload[server.id] += buckets.plain_counts.get(server_target(server), 0)
+        return expected_workload, expected_tokens
+
+    @staticmethod
+    def _workload_changes(
+        servers: list[Server], expected_workload: dict[int, int], expected_tokens: dict[int, float], apply: bool
+    ) -> list[dict]:
+        """Every server whose stored workload (or ``active_tokens``) differs from the
+        expected value, with before/after; persisted in place when ``apply``."""
+        changes: list[dict] = []
+        for server in servers:
+            tokens_drift = abs(
+                float(server.active_tokens or 0.0) - expected_tokens[server.id]
+            ) > _TOKENS_EPSILON
+            if server.workload == expected_workload[server.id] and not tokens_drift:
+                continue
+            change = {
+                "server_id": server.id,
+                "base_url": server.base_url,
+                "before": server.workload,
+                "after": expected_workload[server.id],
+            }
+            if tokens_drift:
+                change["tokens_before"] = float(server.active_tokens or 0.0)
+                change["tokens_after"] = expected_tokens[server.id]
+            changes.append(change)
+            if apply:
+                ServerRepository._apply_workload(server, expected_workload[server.id], expected_tokens[server.id])
+        return changes
+
+    @staticmethod
+    def _apply_workload(server: Server, workload: int, tokens: float) -> None:
+        """Persist the corrected counters on the row and on the in-memory instance."""
+        Server.objects.filter(id=server.id).update(workload=workload, active_tokens=tokens)
+        server.workload = workload
+        server.active_tokens = tokens
+
+    @staticmethod
+    def _workload_orphans(servers: list[Server], buckets: _InFlightBuckets, index: _ServerIndex) -> list[dict]:
+        """Target strings seen on in-flight records that match no non-deleted server,
+        tagged with the phase as ``kind``."""
+        known = {server_target(server) for server in servers}
+        orphans = [
+            {"target_pod_ip": target, "count": count, "kind": "processing"}
+            for target, count in buckets.plain_counts.items()
+            if target not in known
+        ]
+        for kind, counts in (("prefilling", buckets.prefill_counts), ("decoding", buckets.decode_counts)):
+            orphans.extend(
+                {"target_pod_ip": part, "count": count, "kind": kind}
+                for part, count in counts.items()
+                if not index.resolve(part)
+            )
+        orphans.sort(key=lambda item: (item["kind"], item["target_pod_ip"]))
+        return orphans
 
     @staticmethod
     def _active_servers(include_offline: bool) -> list[Server]:

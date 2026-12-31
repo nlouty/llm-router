@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Iterable
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from http import HTTPStatus
 
 from django.db import models
 from django.utils import timezone
 
-from router.models import RequestRecord
+from router.models import Department, Ips, RequestRecord, UserIP
 from router.reporting.time_buckets import format_bucket
 from router.utils.target import parse_pd_decode_target, parse_pd_prefill_target
 
@@ -72,38 +74,16 @@ def employee_scope_q(employee_no: str) -> models.Q | None:
 
 
 def resolve_group_employee_numbers(groups: list[dict]) -> list[tuple[dict, str]]:
-    """Resolve the employee number for each grouped request row.
-
-    Priority matches ``summarize_success_by_employee_and_ip``: the request's
-    apikey row employee number first, then the IP's valid ``user_ips`` row,
-    else ``"stale"``. Soft-deleted credential rows are treated as absent.
+    """``(row, employee_no)`` for each grouped request row, the owner resolved
+    by ``_OwnerDirectory`` (the request's apikey row first, then the IP's valid
+    ``user_ips`` row, else ``"stale"``; soft-deleted credential rows count as
+    absent) — the same resolution ``summarize_success_by_employee_and_ip`` uses.
     """
-    from router.models import UserIP
-
-    user_ip_ids = sorted({row.get("user_ip_id") for row in groups if row.get("user_ip_id")})
-    ip_ids = sorted({row.get("ip_id") for row in groups if row.get("ip_id")})
-    credentials_map = {
-        obj.id: obj
-        for obj in UserIP.objects.filter(id__in=user_ip_ids, deleted_at__isnull=True)
-    }
-    ip_user_map = {
-        obj.ip_id: obj
-        for obj in UserIP.objects.filter(
-            ip_id__in=ip_ids, is_valid=True, deleted_at__isnull=True
-        )
-    }
-
+    directory = _OwnerDirectory.load(groups)
     resolved = []
     for row in groups:
-        credential = credentials_map.get(row.get("user_ip_id"))
-        ip_user = ip_user_map.get(row.get("ip_id"))
-        if credential is not None and credential.apikey and credential.employee_no:
-            employee_no = credential.employee_no
-        elif ip_user is not None and ip_user.employee_no:
-            employee_no = ip_user.employee_no
-        else:
-            employee_no = "stale"
-        resolved.append((row, employee_no))
+        owner = directory.resolve_owner(row)
+        resolved.append((row, owner.employee_no if owner is not None else "stale"))
     return resolved
 
 
@@ -134,6 +114,187 @@ def _status_text(code: int) -> str:
     except ValueError:
         phrase = _EXTRA_STATUS_PHRASES.get(code, "")
     return f"{code} {phrase}".rstrip()
+
+
+@dataclass
+class _StaleHoldings:
+    """Resources still held by stale in-flight records, each keyed by its target."""
+
+    processing_targets: dict[str, int] = field(default_factory=dict)  # target_pod_ip -> count (non-PD)
+    external_targets: dict[str, int] = field(default_factory=dict)  # "<base_url>#k<id>" -> count (issue #373)
+    prefilling_targets: dict[str, int] = field(default_factory=dict)  # prefiller base_url -> count
+    decoding_workload: dict[str, int] = field(default_factory=dict)  # decoder base_url -> count
+    decoder_tokens: dict[str, float] = field(default_factory=dict)  # decoder base_url -> active_tokens sum
+
+    def collect(self, record: RequestRecord) -> None:
+        """Count what one stale record still holds; each phase holds different resources."""
+        target = record.target_pod_ip or ""
+        if record.task_status == "prefilling":
+            self._bump(self.prefilling_targets, parse_pd_prefill_target(target))
+        elif record.task_status == "decoding":
+            decoder = parse_pd_decode_target(target)
+            self._bump(self.decoding_workload, decoder)
+            self._bump(self.decoder_tokens, decoder, float(record.input_token_cnt or 0))
+        elif record.task_status == "processing" and target:
+            # An external request holds a provider key, not a server.
+            if (record.router_result or "").startswith("external:"):
+                self._bump(self.external_targets, target)
+            else:
+                self._bump(self.processing_targets, target)
+
+    @staticmethod
+    def _bump(counts: dict, key: str | None, amount: float = 1) -> None:
+        if key is not None:
+            counts[key] = counts.get(key, 0) + amount
+
+    def release(self) -> None:
+        """Hand every held resource back to its owner (atomic workload decrements)."""
+        from router.repositories.external import ExternalRouteRepository
+        from router.repositories.servers import ServerRepository
+
+        if self.processing_targets:
+            ServerRepository.decrement_workload_by_targets(self.processing_targets)
+        if self.external_targets:
+            ExternalRouteRepository.decrement_workload_by_targets(self.external_targets)
+        if self.prefilling_targets:
+            ServerRepository.decrement_workload_by_targets(self.prefilling_targets)
+        # Decoder: decrement workload + release active_tokens on the exact
+        # rows — qualified targets carry the owning row's id (issue #310).
+        if self.decoding_workload:
+            ServerRepository.decrement_workload_by_targets(self.decoding_workload)
+        if self.decoder_tokens:
+            ServerRepository.release_active_tokens_by_targets(self.decoder_tokens)
+
+
+@dataclass
+class _OwnerDirectory:
+    """Lookups that resolve an aggregated ``(user_ip_id, ip_id)`` group to the
+    ``user_ips`` row owning its employee number (issue #295), plus the
+    department rows those owners point at."""
+
+    ips: dict[int, str]  # ip_id -> address
+    credentials: dict[int, UserIP]  # user_ip_id -> the row the request authenticated with
+    ip_users: dict[int, UserIP]  # ip_id -> the IP-backed user_ips row
+    departments: dict[int, Department] = field(default_factory=dict)  # department_id -> row
+
+    @classmethod
+    def load(cls, groups: list[dict]) -> _OwnerDirectory:
+        """Load the ips / user_ips rows the groups refer to; soft-deleted rows are absent."""
+        ip_ids = sorted({row.get("ip_id") for row in groups if row.get("ip_id")})
+        user_ip_ids = sorted({row.get("user_ip_id") for row in groups if row.get("user_ip_id")})
+        return cls(
+            ips={obj.id: obj.ip for obj in Ips.objects.filter(id__in=ip_ids, deleted_at__isnull=True)},
+            # A credential row that is soft-deleted counts as "no apikey".
+            credentials={
+                obj.id: obj for obj in UserIP.objects.filter(id__in=user_ip_ids, deleted_at__isnull=True)
+            },
+            ip_users={
+                obj.ip_id: obj
+                for obj in UserIP.objects.filter(
+                    ip_id__in=ip_ids, is_valid=True, deleted_at__isnull=True
+                )
+            },
+        )
+
+    def load_departments(self, owners: Iterable[UserIP | None]) -> None:
+        """Load the department rows the owners belong to (soft-deleted rows are absent)."""
+        dept_ids = [owner.department_id for owner in owners if owner and owner.department_id]
+        self.departments = {
+            dept.id: dept for dept in Department.objects.filter(id__in=dept_ids, deleted_at__isnull=True)
+        }
+
+    def resolve_owner(self, group: dict) -> UserIP | None:
+        """employee_no priority: the request's credential row (when it is an apikey
+        carrying one), then the IP's own row; ``None`` leaves it unresolved."""
+        credential = self.credentials.get(group.get("user_ip_id"))
+        if credential is not None and credential.apikey and credential.employee_no:
+            return credential
+        ip_user = self.ip_users.get(group.get("ip_id"))
+        if ip_user is not None and ip_user.employee_no:
+            return ip_user
+        return None
+
+    def department_of(self, owner: UserIP | None) -> Department | None:
+        """The owner's department row, or ``None`` for an unresolved owner or id."""
+        if owner is None or not owner.department_id:
+            return None
+        return self.departments.get(owner.department_id)
+
+
+@dataclass(frozen=True)
+class _SuccessFilters:
+    """Row filters applied after the Python-side merge; ``None`` or ``"all"`` disables one."""
+
+    dept1: str | None = None
+    dept2: str | None = None
+    dept3: str | None = None
+    dept4: str | None = None
+    employee_no: list[str] | None = None
+    user_name: list[str] | None = None
+    ip: list[str] | None = None
+
+    def matches(self, entry: dict, owner: UserIP | None, dept: Department | None) -> bool:
+        """Whether the merged ``entry`` (with its owner and department) passes every filter."""
+        if not self._matches_department(dept):
+            return False
+        if self.employee_no and entry["employee_no"] not in self.employee_no:
+            return False
+        if self.user_name and ((owner.user_name if owner else "") or "") not in self.user_name:
+            return False
+        if self.ip and entry["ip"] not in self.ip:
+            return False
+        return True
+
+    def _matches_department(self, dept: Department | None) -> bool:
+        actual = (dept.dept1, dept.dept2, dept.dept3, dept.dept4) if dept else ("", "", "", "")
+        for wanted, have in zip((self.dept1, self.dept2, self.dept3, self.dept4), actual):
+            if wanted and wanted != "all" and have != wanted:
+                return False
+        return True
+
+
+def _merge_success_groups(groups: list[dict], directory: _OwnerDirectory) -> dict[tuple[str, str], dict]:
+    """Second-stage merge in Python: one (employee_no, ip) may come from several
+    user_ip_ids (e.g. several blank-employee keys falling back to the same IP)."""
+    merged: dict[tuple[str, str], dict] = {}
+    for row in groups:
+        owner = directory.resolve_owner(row)
+        employee_no = owner.employee_no if owner is not None else "stale"
+        key = (employee_no, directory.ips.get(row["ip_id"], ""))
+        ip_user = directory.ip_users.get(row["ip_id"])
+        entry = merged.setdefault(key, _success_entry(employee_no, key[1], ip_user, owner))
+        entry["access_count"] += row["access_count"]
+        entry["prefix_cache"] += row["prefix_cache"] or 0
+        entry["input_token"] += row["input_token"] or 0
+        entry["output_token"] += row["output_token"] or 0
+    return merged
+
+
+def _success_entry(employee_no: str, ip: str, ip_user: UserIP | None, owner: UserIP | None) -> dict:
+    """A zeroed result row; ``ip_employee_no`` is the IP's own employee number, for
+    checking that the apikey and the IP belong to the same person."""
+    return {
+        "employee_no": employee_no,
+        "ip": ip,
+        "ip_employee_no": ip_user.employee_no if ip_user is not None else "",
+        "access_count": 0,
+        "prefix_cache": 0,
+        "input_token": 0,
+        "output_token": 0,
+        "owner": owner,
+    }
+
+
+def _finalize_success_entry(entry: dict, owner: UserIP | None, dept: Department | None) -> dict:
+    """Attach the owner's user/charge and its department chain; drop the helper ``owner``."""
+    entry.pop("owner")
+    entry["user_name"] = owner.user_name if owner else ""
+    entry["user_charge"] = owner.user_charge if owner else ""
+    entry["dept1"] = dept.dept1 if dept else ""
+    entry["dept2"] = dept.dept2 if dept else ""
+    entry["dept3"] = dept.dept3 if dept else ""
+    entry["dept4"] = dept.dept4 if dept else ""
+    return entry
 
 
 class RequestRepository:
@@ -360,8 +521,6 @@ class RequestRepository:
     ) -> int:
         from django.db import transaction
 
-        from router.repositories.servers import ServerRepository
-
         cutoff = timezone.now() - timedelta(minutes=threshold_minutes)
         qs = RequestRecord.objects.filter(send_time__lt=cutoff).filter(is_processing_q())
         if model_id:
@@ -376,62 +535,18 @@ class RequestRepository:
                 return 0
 
             # Separate records by status: each phase holds different resources.
-            processing_targets: dict[str, int] = {}          # target_pod_ip -> count (non-PD)
-            external_targets: dict[str, int] = {}            # "<base_url>#k<id>" -> count (issue #373)
-            prefilling_targets: dict[str, int] = {}          # prefiller base_url -> count
-            decoding_workload: dict[str, int] = {}           # decoder base_url -> count
-            decoder_tokens: dict[str, float] = {}            # decoder base_url -> active_tokens sum
-            record_ids = []
-
+            holdings = _StaleHoldings()
             for record in stale_records:
-                record_ids.append(record.id)
-                target = record.target_pod_ip or ""
-
-                if record.task_status == "prefilling":
-                    prefiller_part = parse_pd_prefill_target(target)
-                    if prefiller_part is not None:
-                        prefilling_targets[prefiller_part] = prefilling_targets.get(prefiller_part, 0) + 1
-
-                elif record.task_status == "decoding":
-                    decoder_part = parse_pd_decode_target(target)
-                    if decoder_part is not None:
-                        decoding_workload[decoder_part] = decoding_workload.get(decoder_part, 0) + 1
-                        decoder_tokens[decoder_part] = decoder_tokens.get(decoder_part, 0.0) + float(record.input_token_cnt or 0)
-
-                elif record.task_status == "processing" and target:
-                    # An external request holds a provider key, not a server.
-                    if (record.router_result or "").startswith("external:"):
-                        external_targets[target] = external_targets.get(target, 0) + 1
-                    else:
-                        processing_targets[target] = processing_targets.get(target, 0) + 1
+                holdings.collect(record)
 
             # Atomic status update
-            RequestRecord.objects.filter(id__in=record_ids).update(
+            RequestRecord.objects.filter(id__in=[record.id for record in stale_records]).update(
                 task_status="incomplete",
                 end_time=timezone.now(),
                 fail_reason="stale processing",
             )
-
-            # Atomic workload decrements
-            if processing_targets:
-                ServerRepository.decrement_workload_by_targets(processing_targets)
-
-            if external_targets:
-                from router.repositories.external import ExternalRouteRepository
-
-                ExternalRouteRepository.decrement_workload_by_targets(external_targets)
-
-            if prefilling_targets:
-                ServerRepository.decrement_workload_by_targets(prefilling_targets)
-
-            # Decoder: decrement workload + release active_tokens on the exact
-            # rows — qualified targets carry the owning row's id (issue #310).
-            if decoding_workload:
-                ServerRepository.decrement_workload_by_targets(decoding_workload)
-            if decoder_tokens:
-                ServerRepository.release_active_tokens_by_targets(decoder_tokens)
-
-            return len(record_ids)
+            holdings.release()
+            return len(stale_records)
 
     @staticmethod
     def list_processing_for_concurrency(user_ip_ids: list[int], ip_ids: list[int]) -> list[dict]:
@@ -1140,10 +1255,37 @@ class RequestRepository:
             input_token = input_token_cnt 的总和
             output_token = output_token_cnt 的总和
         """
-        from router.models import Ips, UserIP, Department
+        groups = RequestRepository._success_groups_by_credential_and_ip(start, end, zone, provider)
+        if not groups:
+            return []
 
-        # 按 (user_ip_id, ip_id) 聚合：user_ip_id 是请求时使用的凭证行
-        # （带 apikey 请求指向 apikey 行），ip_id 是真实客户端 IP。
+        directory = _OwnerDirectory.load(groups)
+        merged = _merge_success_groups(groups, directory)
+        directory.load_departments(entry["owner"] for entry in merged.values())
+
+        filters = _SuccessFilters(
+            dept1=dept1, dept2=dept2, dept3=dept3, dept4=dept4,
+            employee_no=employee_no, user_name=user_name, ip=ip,
+        )
+        results = []
+        for entry in merged.values():
+            owner = entry["owner"]
+            dept = directory.department_of(owner)
+            if not filters.matches(entry, owner, dept):
+                continue
+            results.append(_finalize_success_entry(entry, owner, dept))
+
+        # 按访问次数从高到低排序
+        results.sort(key=lambda x: x["access_count"], reverse=True)
+
+        return results
+
+    @staticmethod
+    def _success_groups_by_credential_and_ip(
+        start: datetime, end: datetime, zone: str | None, provider: str | None
+    ) -> list[dict]:
+        """按 (user_ip_id, ip_id) 聚合成功请求：user_ip_id 是请求时使用的凭证行
+        （带 apikey 请求指向 apikey 行），ip_id 是真实客户端 IP。"""
         qs = (
             RequestRepository.external_requests()
             .filter(
@@ -1160,111 +1302,6 @@ class RequestRepository:
                 output_token=models.Sum("output_token_cnt"),
             )
         )
-
         if zone:
             qs = qs.filter(zone__iexact=zone)
-        qs = filter_by_provider(qs, provider)
-
-        groups = list(qs)
-        if not groups:
-            return []
-
-        ip_ids = sorted({row["ip_id"] for row in groups})
-        user_ip_ids = sorted({row["user_ip_id"] for row in groups if row["user_ip_id"]})
-
-        # IP 地址
-        ips_map = {
-            obj.id: obj.ip
-            for obj in Ips.objects.filter(id__in=ip_ids, deleted_at__isnull=True)
-        }
-
-        # 请求使用的凭证行（含 apikey 行）；软删除视为 apikey 不存在
-        credential_rows = UserIP.objects.filter(id__in=user_ip_ids, deleted_at__isnull=True)
-        credentials_map = {obj.id: obj for obj in credential_rows}
-
-        # IP 归属的 user_ips 行：提供 ip_employee_no，以及 employee_no 降级来源
-        ip_user_map = {
-            obj.ip_id: obj
-            for obj in UserIP.objects.filter(
-                ip_id__in=ip_ids,
-                is_valid=True,
-                deleted_at__isnull=True,
-            )
-        }
-
-        # 解析每个聚合组的 employee_no 及其归属行（用户/部门信息取自该行）
-        def resolve_owner(credential, ip_user) -> UserIP | None:
-            if credential is not None and credential.apikey and credential.employee_no:
-                return credential
-            if ip_user is not None and ip_user.employee_no:
-                return ip_user
-            return None
-
-        STALE = "stale"
-
-        # 同一 (employee_no, ip) 可能来自多个 user_ip_id（如多把空工号 key
-        # 降级到同一 IP），在 Python 内二次归并
-        merged: dict[tuple[str, str], dict] = {}
-        for row in groups:
-            ip_id = row["ip_id"]
-            credential = credentials_map.get(row["user_ip_id"])
-            ip_user = ip_user_map.get(ip_id)
-            owner = resolve_owner(credential, ip_user)
-            resolved_employee_no = owner.employee_no if owner is not None else STALE
-
-            key = (resolved_employee_no, ips_map.get(ip_id, ""))
-            entry = merged.setdefault(key, {
-                "employee_no": resolved_employee_no,
-                "ip": key[1],
-                "ip_employee_no": ip_user.employee_no if ip_user is not None else "",
-                "access_count": 0,
-                "prefix_cache": 0,
-                "input_token": 0,
-                "output_token": 0,
-                "owner": owner,
-            })
-            entry["access_count"] += row["access_count"]
-            entry["prefix_cache"] += row["prefix_cache"] or 0
-            entry["input_token"] += row["input_token"] or 0
-            entry["output_token"] += row["output_token"] or 0
-
-        # 部门信息取自 employee_no 归属行
-        dept_ids = [entry["owner"].department_id for entry in merged.values() if entry["owner"] and entry["owner"].department_id]
-        departments_map = {
-            dept.id: dept
-            for dept in Department.objects.filter(id__in=dept_ids, deleted_at__isnull=True)
-        }
-
-        # 应用过滤条件并组装结果
-        results = []
-        for entry in merged.values():
-            owner = entry.pop("owner")
-            dept = departments_map.get(owner.department_id) if owner and owner.department_id else None
-
-            if dept1 and dept1 != "all" and (dept.dept1 if dept else "") != dept1:
-                continue
-            if dept2 and dept2 != "all" and (dept.dept2 if dept else "") != dept2:
-                continue
-            if dept3 and dept3 != "all" and (dept.dept3 if dept else "") != dept3:
-                continue
-            if dept4 and dept4 != "all" and (dept.dept4 if dept else "") != dept4:
-                continue
-            if employee_no and entry["employee_no"] not in employee_no:
-                continue
-            if user_name and ((owner.user_name if owner else "") or "") not in user_name:
-                continue
-            if ip and entry["ip"] not in ip:
-                continue
-
-            entry["user_name"] = owner.user_name if owner else ""
-            entry["user_charge"] = owner.user_charge if owner else ""
-            entry["dept1"] = dept.dept1 if dept else ""
-            entry["dept2"] = dept.dept2 if dept else ""
-            entry["dept3"] = dept.dept3 if dept else ""
-            entry["dept4"] = dept.dept4 if dept else ""
-            results.append(entry)
-
-        # 按访问次数从高到低排序
-        results.sort(key=lambda x: x["access_count"], reverse=True)
-
-        return results
+        return list(filter_by_provider(qs, provider))
