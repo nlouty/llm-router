@@ -59,7 +59,8 @@ Upstreams are faked at the `ProxyService` send seam (`_perform_request`) or thro
 |---|---|
 | `test_pd_retry_policy.py` | Per-leg retry policy: connection errors retry, read timeouts and other request exceptions do not, for both the prefill and the decode leg |
 | `test_pd_disconnect.py` | Client disconnect during prefill, before decode dispatch, and mid-stream: no decode dispatch after disconnect, both response ids on the row, `agent_disconnected` |
-| `test_pd_repository.py` | `ServerLedger` over the repositories: reserve / release with a floor at zero, `list_pd_holders` returns mixed servers and prefillers with a routable decoder, the decode floor as the cluster's mean workload, clusters without a decoder omitted, decoder pick |
+| `test_pd_repository.py` | `ServerLedger` over the repositories: reserve / release with a floor at zero, `list_pd_holders` returns mixed servers and prefillers with a routable decoder, the decode floor as the cluster's mean workload, clusters without a decoder omitted, node-aware decoder pick (lightest node by summed tokens over summed weight, then the least row; attempted rows; `#310` twins; random ties; the `pd_decoder_pick` node view) |
+| `test_load.py` | Pure decoder-node helpers: node key from `http(s)://$IP:$PORT/v1` (host, case-folded, IPv6, default port) and `http://*/engine/node-$N/$PORT/v1` (host + node segment), hostless fallback to the raw URL, grouping in first-seen order, per-node token load as Σ tokens / Σ weight with the weight floor |
 | `test_pd_phase_latency.py` | `prefill_latency` / `decode_latency` for eager and streaming requests; a decode failure keeps the prefill latency and tokens; single-node rows leave both NULL; `vllm_id` writes |
 | `test_pd_prefill_timeout.py` | The prefill probe has no read timeout |
 | `test_pd_chooser.py` | Prefiller selection: the decode floor, prefix-hit holders escaping under the floor, idle prefiller preferred over a busy sibling, in-cluster fallback |

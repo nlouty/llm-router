@@ -1,3 +1,5 @@
+import json
+
 from django.utils import timezone
 
 from router.models import Model, RequestRecord, Server
@@ -124,6 +126,115 @@ class TestPickDecoder:
         d = ServerRepository.pick_least_tokens_decoder("g1")
         assert d is not None
         assert d.base_url == "http://d1"
+
+    # --- node-aware pick: the rows of one physical server are ranked together ---
+
+    def test_prefers_lighter_node_over_lightest_entry(self):
+        # Node a carries 30k + 30k = 60k, node b carries 0 + 70k = 70k. The
+        # least entry sits on b, but a carries less in total, so a keeps the
+        # request (either of its tied rows).
+        _server("http://a:9001/v1", role="decoder", group_id="g1", active_tokens=30_000.0)
+        _server("http://a:9002/v1", role="decoder", group_id="g1", active_tokens=30_000.0)
+        _server("http://b:9001/v1", role="decoder", group_id="g1", active_tokens=0.0)
+        _server("http://b:9002/v1", role="decoder", group_id="g1", active_tokens=70_000.0)
+        d = ServerRepository.pick_least_tokens_decoder("g1")
+        assert d is not None
+        assert d.base_url.startswith("http://a:")
+
+    def test_least_entry_within_the_lightest_node(self):
+        _server("http://a:9001/v1", role="decoder", group_id="g1", active_tokens=20_000.0)
+        _server("http://a:9002/v1", role="decoder", group_id="g1", active_tokens=10_000.0)
+        _server("http://b:9001/v1", role="decoder", group_id="g1", active_tokens=40_000.0)
+        d = ServerRepository.pick_least_tokens_decoder("g1")
+        assert d.base_url == "http://a:9002/v1"
+
+    def test_node_load_is_weight_normalized(self):
+        # a: 60k over weight 2 + 2 (= 15k per unit) beats b: 20k over weight 1
+        # (= 20k) although a carries three times the raw tokens.
+        _server("http://a:9001/v1", role="decoder", group_id="g1", active_tokens=60_000.0, weight=2)
+        _server("http://a:9002/v1", role="decoder", group_id="g1", active_tokens=0.0, weight=2)
+        _server("http://b:9001/v1", role="decoder", group_id="g1", active_tokens=20_000.0)
+        d = ServerRepository.pick_least_tokens_decoder("g1")
+        assert d.base_url == "http://a:9002/v1"
+
+    def test_engine_style_urls_group_by_node_segment(self):
+        # node-1 carries 40k + 40k = 80k, node-2 carries 0 + 100k: node-1 wins
+        # although node-2 holds the least entry.
+        _server("http://*/engine/node-1/9001/v1", role="decoder", group_id="g1", active_tokens=40_000.0)
+        _server("http://*/engine/node-1/9002/v1", role="decoder", group_id="g1", active_tokens=40_000.0)
+        _server("http://*/engine/node-2/9001/v1", role="decoder", group_id="g1", active_tokens=0.0)
+        _server("http://*/engine/node-2/9002/v1", role="decoder", group_id="g1", active_tokens=100_000.0)
+        d = ServerRepository.pick_least_tokens_decoder("g1")
+        assert d is not None
+        assert "/node-1/" in d.base_url
+
+    def test_attempted_row_leaves_its_node_in_the_ranking(self):
+        # Excluding a:9001 drops only that row; node a stays the lighter node
+        # through its other row.
+        a1 = _server("http://a:9001/v1", role="decoder", group_id="g1", active_tokens=30_000.0)
+        _server("http://a:9002/v1", role="decoder", group_id="g1", active_tokens=30_000.0)
+        _server("http://b:9001/v1", role="decoder", group_id="g1", active_tokens=70_000.0)
+        d = ServerRepository.pick_least_tokens_decoder("g1", attempted_ids={a1.id})
+        assert d.base_url == "http://a:9002/v1"
+
+    def test_node_with_every_row_attempted_is_skipped(self):
+        a1 = _server("http://a:9001/v1", role="decoder", group_id="g1", active_tokens=0.0)
+        a2 = _server("http://a:9002/v1", role="decoder", group_id="g1", active_tokens=0.0)
+        _server("http://b:9001/v1", role="decoder", group_id="g1", active_tokens=50_000.0)
+        d = ServerRepository.pick_least_tokens_decoder("g1", attempted_ids={a1.id, a2.id})
+        assert d.base_url == "http://b:9001/v1"
+
+    def test_rows_sharing_a_base_url_form_one_node(self):
+        # Issue #310 twins (same base_url, different api_key) are one endpoint
+        # and therefore one node: their tokens add up (mean 30k per unit),
+        # which loses to b at 25k although a holds the least row (20k).
+        _server("http://a:9001/v1", role="decoder", group_id="g1", active_tokens=20_000.0, api_key="k1")
+        _server("http://a:9001/v1", role="decoder", group_id="g1", active_tokens=40_000.0, api_key="k2")
+        _server("http://b:9001/v1", role="decoder", group_id="g1", active_tokens=25_000.0)
+        d = ServerRepository.pick_least_tokens_decoder("g1")
+        assert d.base_url == "http://b:9001/v1"
+
+    def test_tied_nodes_are_chosen_randomly(self, monkeypatch):
+        # Both nodes carry 10k: the tie is broken randomly across the tied
+        # nodes' rows, not by node or row order (#318).
+        _server("http://a:9001/v1", role="decoder", group_id="g1", active_tokens=10_000.0)
+        b1 = _server("http://b:9001/v1", role="decoder", group_id="g1", active_tokens=10_000.0)
+        choices = []
+
+        def choose(options):
+            choices.append(list(options))
+            return options[1]
+
+        monkeypatch.setattr("router.repositories.servers.random.choice", choose)
+
+        d = ServerRepository.pick_least_tokens_decoder("g1")
+
+        assert d.base_url == b1.base_url
+        assert [s.base_url for s in choices[0]] == ["http://a:9001/v1", "http://b:9001/v1"]
+
+    def test_pick_event_carries_the_node_view(self, monkeypatch):
+        from router.observability.context import clear_request_id, set_request_id
+
+        _server("http://a:9001/v1", role="decoder", group_id="g1", active_tokens=30_000.0)
+        _server("http://a:9002/v1", role="decoder", group_id="g1", active_tokens=30_000.0)
+        b1 = _server("http://b:9001/v1", role="decoder", group_id="g1", active_tokens=0.0)
+        events = []
+        monkeypatch.setattr(
+            "router.repositories.servers.append_request_log",
+            lambda rid, msg: events.append(json.loads(msg)),
+        )
+        set_request_id(7)
+        try:
+            chosen = ServerRepository.pick_least_tokens_decoder("g1")
+        finally:
+            clear_request_id()
+
+        assert chosen is not None
+        assert chosen.id == b1.id
+        (event,) = (e for e in events if e["event"] == "pd_decoder_pick")
+        assert event["node_loads"] == {"a": 30000.0, "b": 0.0}
+        assert event["chosen_node"] == "b"
+        assert event["chosen_id"] == b1.id
 
 
 class TestRandomTieBreaking:

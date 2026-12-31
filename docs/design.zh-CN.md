@@ -95,7 +95,7 @@ router/
 │
 ├── governance/                      服务器池运行时状态：health.py（健康探测）· vip.py（VIP 池伸缩）· breaker.py（熔断策略）
 ├── observability/                   request_id contextvar · 按请求日志文件 · 日志 handler · events.py（事件日志辅助）· redact.py（日志脱敏）
-├── load.py                          effective_weight（容量归一化）· designed_workload（模型在外部溢出决策中的容量）
+├── load.py                          effective_weight（容量归一化）· designed_workload（模型在外部溢出决策中的容量）· decoder 节点助手（从 base_url 推导节点键、按节点汇总 token 负载）
 ├── repositories/                    纯持久化（servers、requests、external、models、user_ips、ips、whitelist、departments、…）
 ├── utils/                           纯辅助（headers、目标串编解码、token 估算、session id、加密）
 ├── api/ · management/               管理与统计 API、管理命令
@@ -214,7 +214,7 @@ prefill（eager，max_tokens=1，kv_transfer_params.do_remote_decode）
   ├─ ≥400 / 传输错误 / 客户端已断    → PathResult（Dispatch 决定重试：只换更大窗口，不走输出阶梯）
   └─ 成功：持久化 prompt/cached tokens、prefill 时延、TTFT（非流式）；释放 prefiller
 decode 循环（eager 或 stream）
-  ├─ decoder = ServerLedger.pick_decoder(cluster, tried)
+  ├─ decoder = ServerLedger.pick_decoder(cluster, tried)   # 节点感知：先按 Σ active_tokens / Σ weight 取最轻的节点，再在其中取最轻的行
   ├─ 预留 decoder workload + active_tokens(prompt_tokens)；记录 "P: <prefiller> -- D: <decoder>[ -- KV_TRANS_FAIL]"
   ├─ decode 请求体 = 原始请求体 + kv_transfer_params
   ├─ stop_reason == "recomputed" → 释放 decoder、把已生成文本拼回请求体、recompute_count++（≤ pd.recompute_max）→ 循环
@@ -376,6 +376,8 @@ ProxyService().ask(ctx, routing_model, payload, timeout=None) -> ProbeResponse  
 ### 6.2 `servers` 行
 
 `workload`（在途尝试数，由账本在每次发送前后预留/释放）、`active_tokens`（decoder 侧：以 prefiller 的精确 `prompt_tokens` 预留）、熔断列（`circuit_state`、`consecutive_failures`、`cooldown_seconds`、`last_state_change_at`）、VIP 池列（`vip`、`vip_cooldown`）、`role`（`mixed` / `prefiller` / `prefix-prefiller` / `decoder`）、`group_id`（集群）、`context_window`、`weight`、每服务器凭证（`api_key`、`csb_token`）。`recalculate_workload`（命令 `correct_workload`）根据在途行对账这些计数。
+
+一台 decode 服务器通常每个端口跑一个引擎实例，每个端口各是一行，所以 `active_tokens` 是按端口记账的。因此 decoder 选择是节点感知的：同一台物理服务器的行——`http(s)://$IP:$PORT/v1` 取同一 host，`http://*/engine/node-$N/$PORT/v1` 取同一 host 加 `/engine/node-$N` 段（`load.decoder_node_key`）——按 Σ`active_tokens` / Σ`weight`（`load.node_token_load`）排名，保留最轻的节点，再在其中取最轻的行。节点键由行即时推导，没有任何列存储它。
 
 ### 6.3 目标串协议（`requests.target_pod_ip`）
 
