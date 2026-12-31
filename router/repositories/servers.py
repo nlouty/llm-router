@@ -10,7 +10,7 @@ from django.db.models.functions import Greatest, Least
 from django.utils import timezone
 
 from router.config import APP_CONFIG
-from router.load import effective_weight
+from router.load import effective_weight, decoder_node_key, group_by_node, node_token_load
 from router.models import Server, is_prefiller_role
 from router.observability.context import get_request_id
 from router.observability.request_log import append_request_log
@@ -440,7 +440,20 @@ class ServerRepository:
 
     @staticmethod
     def pick_least_tokens_decoder(group_id: str, attempted_ids: set[int] | None = None) -> Server | None:
-        """Pick the routable decoder with the least weight-normalized active_tokens in a cluster."""
+        """Pick the routable decoder with the least weight-normalized active_tokens
+        among the lightest node(s) of a cluster.
+
+        Node-aware in two steps. Every port of a physical decode server is its
+        own row, so the rows are first grouped by node (``load.
+        decoder_node_key``: the ``base_url`` host, or its ``/engine/node-$N``
+        segment) and the nodes with the least summed ``active_tokens / weight``
+        are kept — ``load.node_token_load``; then the least row among them wins
+        (random among ties). A per-row ranking alone balances the instances
+        but not the machines: a node whose rows take the next requests after
+        one of them turns heavy, or one with more live rows, ends up carrying
+        far more tokens in total than its peers. With one row per node the two
+        steps collapse into the plain per-row pick.
+        """
         attempted_ids = attempted_ids or set()
         servers = ServerRepository.list_all_online()
         decoders = [
@@ -449,8 +462,14 @@ class ServerRepository:
             and s.group_id == group_id
             and s.id not in attempted_ids
         ]
+        nodes = group_by_node(decoders)
+        node_loads = {node: node_token_load(members) for node, members in nodes.items()}
+        lightest = min(node_loads.values(), default=0.0)
+        candidates = [
+            s for node, members in nodes.items() if node_loads[node] == lightest for s in members
+        ]
         chosen = ServerRepository._pick_random_min(
-            decoders,
+            candidates,
             lambda s: float(getattr(s, "active_tokens", 0.0) or 0.0) / effective_weight(s),
         )
         request_id = get_request_id()
@@ -463,6 +482,10 @@ class ServerRepository:
                 "all_decoder_ids": all_decoder_ids,
                 "available_count": len(decoders),
                 "chosen_id": chosen.id if chosen else None,
+                # The node view the pick was made on: summed tokens over
+                # summed weight per physical server.
+                "node_loads": {node: round(load, 1) for node, load in node_loads.items()},
+                "chosen_node": decoder_node_key(chosen) if chosen else None,
             }, ensure_ascii=False))
         return chosen
 

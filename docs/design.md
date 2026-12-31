@@ -95,7 +95,7 @@ router/
 │
 ├── governance/                      server-pool runtime state: health.py (health probe) · vip.py (VIP pool) · breaker.py (circuit-breaker policy)
 ├── observability/                   request-id contextvars · per-request log files · logging handlers · events.py (event-log helpers) · redact.py (log redaction)
-├── load.py                          effective_weight (capacity normalisation) · designed_workload (a model's capacity for the external overflow decision)
+├── load.py                          effective_weight (capacity normalisation) · designed_workload (a model's capacity for the external overflow decision) · decoder node helpers (node key from base_url, per-node token load)
 ├── repositories/                    persistence only (servers, requests, external, models, user_ips, ips, whitelist, departments, …)
 ├── utils/                           pure helpers (headers, target-string codec, token estimate, session id, encryption)
 ├── api/ · management/               management & statistics API, management commands
@@ -214,7 +214,7 @@ prefill (eager, max_tokens=1, kv_transfer_params.do_remote_decode)
   ├─ ≥400 / transport error / client gone        → PathResult (Dispatch decides retry: larger-window only, never the output ladder)
   └─ success: persist prompt/cached tokens, prefill latency, TTFT (non-stream); release prefiller
 decode loop (eager or stream)
-  ├─ decoder = ServerLedger.pick_decoder(cluster, tried)
+  ├─ decoder = ServerLedger.pick_decoder(cluster, tried)   # node-aware: lightest node(s) by Σ active_tokens / Σ weight, then the least row among them
   ├─ reserve decoder workload + active_tokens(prompt_tokens); record "P: <prefiller> -- D: <decoder>[ -- KV_TRANS_FAIL]"
   ├─ decode body = original body + kv_transfer_params
   ├─ stop_reason == "recomputed" → release decoder, extend body with generated text, recompute_count++ (≤ pd.recompute_max) → loop
@@ -376,6 +376,8 @@ It also owns the configuration attributes the kernel reads (`timeouts`, `opencod
 ### 6.2 `servers` row
 
 `workload` (in-flight attempts, reserved/released by the ledger around every send), `active_tokens` (decoder-side: reserved with the prefiller's exact `prompt_tokens`), breaker columns (`circuit_state`, `consecutive_failures`, `cooldown_seconds`, `last_state_change_at`), VIP pool columns (`vip`, `vip_cooldown`), `role` (`mixed` / `prefiller` / `prefix-prefiller` / `decoder`), `group_id` (cluster), `context_window`, `weight`, per-server credentials (`api_key`, `csb_token`). `recalculate_workload` (command `correct_workload`) reconciles the counters against in-flight rows.
+
+A decode server usually runs one engine per port and every port is its own row, so `active_tokens` is accounted per port. Decoder selection is therefore node-aware: the rows of one physical server — same `base_url` host for `http(s)://$IP:$PORT/v1`, same host and `/engine/node-$N` segment for `http://*/engine/node-$N/$PORT/v1` (`load.decoder_node_key`) — are ranked by Σ`active_tokens` / Σ`weight` (`load.node_token_load`), the lightest node(s) are kept, and the least row among them wins. The key is derived from the row on the fly; no column stores it.
 
 ### 6.3 Target string protocol (`requests.target_pod_ip`)
 

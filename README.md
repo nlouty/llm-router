@@ -28,7 +28,7 @@ client ──/v1/*──► llm-router ──► upstream servers (single-node o
 - Pluggable `ServerChooser`; the default `PrefixCachePrebleServerChooser` keeps a Redis index of request-text prefixes → the server that served them, so a conversation keeps hitting the same server's KV cache.
   - Match classes: cached (ratio above `primary_match_threshold`), partial (above `secondary_match_threshold`), cold.
   - The server that served the conversation's latest turn wins among cached holders; a holder is only left when it reaches its `weight` and a materially lighter server exists.
-  - PD-aware: n-prefillers take new prefills, p-prefillers take cached prefills, decoders are picked by weight-normalized `active_tokens` within the cluster; a cluster's decode pressure floors its prefillers' effective load.
+  - PD-aware: n-prefillers take new prefills, p-prefillers take cached prefills, decoders are picked node-aware within the cluster — the rows of one physical server (same `base_url` host, or the same `/engine/node-$N` segment) are ranked by their summed weight-normalized `active_tokens`, and the least row among the lightest node(s) wins, so the per-node token totals stay balanced and not only the per-port ones; a cluster's decode pressure floors its prefillers' effective load.
   - Small requests (fast estimate below 16k tokens) are placed on the least-loaded healthy p-prefiller instead of queueing behind long new prefills.
   - Consecutive cache misses evict the stale prefix entries so the next turn is placed afresh.
   - Prefix blocks are measured in Unicode characters, which keeps matching language-neutral.
